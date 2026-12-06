@@ -14,13 +14,13 @@ pub mod wire;
 
 pub use chain::{mine_block, AddResult, Chain, ChainLink, ZERO_HASH};
 pub use exec::{
-    block_apply, block_apply_with_mode, tx_apply, tx_apply_with_mode, ExecBackend, WORK_CALL,
-    WORK_HASH, WORK_INST, WORK_NODE, WORK_SEND,
+    block_apply, block_apply_with_mode, tx_apply, tx_apply_with_mode, tx_apply_with_stats,
+    ExecBackend, JitCompileStats, WORK_CALL, WORK_HASH, WORK_INST, WORK_NODE, WORK_SEND,
 };
 pub use kindliad_sha3::{SpecMode, U256};
 pub use net::{
-    validate_mempool_tx, NodeEndpoint, PeerEntry, PeerManager, Penalty, RequestBackoff,
-    SubnetBucket, TrafficClass, DEFAULT_RPC_PORT, DEFAULT_UDP_PORT, MAX_PEERS,
+    json_escape, validate_mempool_tx, NodeEndpoint, PeerEntry, PeerManager, Penalty,
+    RequestBackoff, SubnetBucket, TrafficClass, DEFAULT_RPC_PORT, DEFAULT_UDP_PORT, MAX_PEERS,
     MAX_PEERS_PER_SUBNET,
 };
 pub use state::{
@@ -1268,5 +1268,374 @@ mod tests {
             !chain_c.last_receipts[0].body_ok,
             "SpecMode::KindeliaC must reject μX. @0 == @0 body just like clang/nanobend.c"
         );
+    }
+
+    #[test]
+    fn incremental_jit_20_book_files_and_mid_tx_defn_compile_once() {
+        let start = 1_700_000_000u64;
+        let level = 8u32;
+        let s0 = wallet_secret(b"inc20-alice", start, level, 0);
+        let s1 = wallet_secret(b"inc20-alice", start, level, 1);
+        let alice = sign_key(s0);
+
+        let setup_side = || {
+            let mut book = Book::new();
+            let vt = vm_init(&mut book);
+            let mut heap = kindliad_jit::Heap::with_run_capacity(65_536, 262_144);
+            let mut root = map_none(&mut heap, &book, &vt);
+            let mut met = 0u64;
+
+            state_put(
+                &mut heap,
+                &book,
+                &vt,
+                &mut root,
+                alice,
+                Entry::User {
+                    key: alice,
+                    coin: 50_000_000,
+                },
+                &mut met,
+            );
+
+            // Load 20 separate BookFiles (Genesis already has @0 Hash, @1 Data, @2 Actn = 1 file at index 0).
+            // Each BookFile `k` (0..20) defines `init_k` and `main_k` (and for k > 0, `init_k` stays standalone
+            // so reaching contract `k` dynamically reaches ONLY file `k + 1` one by one!).
+            let mut addrs = Vec::with_capacity(20);
+            for k in 0..20u64 {
+                let bonus = k + 1;
+                let file_src = format!(
+                    "cinit{k} : @1 → U64 = λ-x. 0;\n\
+                     cmain{k} : U64 & @0 & U64 & U64 & @1 → (U64 & @1) | (@2 & U64) =\n\
+                       λ! λ+st. λ! λ-from. λ! λ-coin. λ! λ-h. λ{{\n\
+                         -: λ$ -([st + {bonus}], +([st + {bonus}], -$));\n\
+                         +: λ! λ+dx. λ-rest. -([[st + dx] + {bonus}], +([[st + dx] + {bonus}], -$));\n\
+                       }};\n"
+                );
+                let base_def = book.defs.len() as u64;
+                assert_eq!(kindliad_jit::book_load(&mut book, &file_src).unwrap(), 2);
+                let main_id = base_def + 1;
+                let c_addr = hash_with(alice, 1000 + k);
+                state_put(
+                    &mut heap,
+                    &book,
+                    &vt,
+                    &mut root,
+                    c_addr,
+                    Entry::Cont {
+                        coin: 0,
+                        main: main_id,
+                        stat: 10 * k,
+                    },
+                    &mut met,
+                );
+                addrs.push(c_addr);
+            }
+            heap.val_keep(&mut root, vt.map, &book, &[]);
+            (book, vt, heap, root, addrs)
+        };
+
+        let (mut book_jit, vt_jit, mut heap_jit, mut root_jit, addrs) = setup_side();
+        let (mut book_int, vt_int, mut heap_int, mut root_int, _) = setup_side();
+        assert_eq!(book_jit.files.len(), 21); // 1 genesis file + 20 contract files
+
+        // Also prepare a 21st BookFile to deploy MID-TX via `Defn`, instantiate via `Inst`, and call via `Send`!
+        let dyn_def_base = book_jit.defs.len() as u64; // @43 = dinit, @44 = dmain
+        let dyn_salt = 9999u64;
+        let dyn_addr = hash_with(alice, dyn_salt);
+        let dyn_src = "\
+            dinit : @1 → U64 = λ-x. 700;\n\
+            dmain : U64 & @0 & U64 & U64 & @1 → (U64 & @1) | (@2 & U64) =\n\
+              λ! λ+st. λ! λ-from. λ! λ-coin. λ! λ-h. λ-arg. -([st + 77], +([st + 77], -$));\n";
+
+        // Build a state-machine Tx body `S = ⊤ | U64` (`-$` on entry, `+step` for steps 0..=22):
+        // - Initial (`-$`): Send to contract 0, transition to `+1`
+        // - Step `1..=19`: Send to contract `step`, transition to `+(step + 1)`
+        // - Step `20`: Defn(`dyn_src`), transition to `+21`
+        // - Step `21`: Inst(`@44`, `@43`, `9999`), transition to `+22`
+        // - Step `22`: Send to `dyn_addr`, transition to `+23`
+        // - Step `>= 23`: Done!
+        let mut body_src = String::from("S = ⊤ | U64;\n");
+        body_src.push_str(&format!(
+            "done_step : U64 → (S & @1) | (@2 & S) = λs. -(+s, -$);\n\
+             step22 : U64 → (S & @1) | (@2 & S) = λ-s. +(++-({}, 5, -$), +23);\n\
+             step21 : U64 → (S & @1) | (@2 & S) = λ-s. +(+-( {}, {}, {dyn_salt}, -$), +22);\n\
+             step20 : U64 → (S & @1) | (@2 & S) = λ-s. +({}, +21);\n",
+            format_hash_tuple(dyn_addr),
+            dyn_def_base + 1,
+            dyn_def_base,
+            encode_defn_data_expr(dyn_src),
+        ));
+        for k in (1..20usize).rev() {
+            let next_fn = format!("step{}", k + 1);
+            body_src.push_str(&format!(
+                "disp{k} : (⊤ | ⊤) & U64 → (S & @1) | (@2 & S) = λ! λ{{\n\
+                   -: λ$ λs. {next_fn}(s);\n\
+                   +: λ$ λ-s. +(++-({}, 1, +({k}, -$)), +{});\n\
+                 }};\n\
+                 step{k} : U64 → (S & @1) | (@2 & S) = λ+s. disp{k}([s == {k}], s);\n",
+                format_hash_tuple(addrs[k]),
+                k + 1,
+            ));
+        }
+        for k in 20..=22usize {
+            let next_fn = if k == 22 {
+                "done_step".to_string()
+            } else {
+                format!("chk{}", k + 1)
+            };
+            body_src.push_str(&format!(
+                "cdisp{k} : (⊤ | ⊤) & U64 → (S & @1) | (@2 & S) = λ! λ{{\n\
+                   -: λ$ λs. {next_fn}(s);\n\
+                   +: λ$ λs. step{k}(s);\n\
+                 }};\n\
+                 chk{k} : U64 → (S & @1) | (@2 & S) = λ+s. cdisp{k}([s == {k}], s);\n"
+            ));
+        }
+        // Fix step19's fallback to jump into chk20!
+        let body_src = body_src.replace("-: λ$ λs. step20(s);", "-: λ$ λs. chk20(s);");
+        let full_body = format!(
+            "{body_src}\
+             main : S & @0 & U64 & U64 & @1 → (S & @1) | (@2 & S) = λ! λ{{\n\
+               -: λ$ λ! λ-from. λ! λ-coin. λ! λ-h. λ-arg. +(++-({}, 1, +(0, -$)), +1);\n\
+               +: λs. λ! λ-from. λ! λ-coin. λ! λ-h. λ-arg. step1(s);\n\
+             }};\n",
+            format_hash_tuple(addrs[0]),
+        );
+        assert!(full_body.len() < kindliad_jit::FILE_MOST);
+
+        let mut tx = Tx {
+            from: alice,
+            next: sign_key(s1),
+            fees: 5_000,
+            work: 20_000_000,
+            size: BLOCK_SIZE,
+            salt: 0,
+            body: full_body.into_bytes(),
+            sign: [0u8; 1024],
+        };
+        tx.sign_with(start, level, s0);
+
+        let (rec_jit, stats) = tx_apply_with_stats(
+            &mut book_jit,
+            &vt_jit,
+            &mut heap_jit,
+            &mut root_jit,
+            &tx,
+            start,
+            level,
+            0,
+            ExecBackend::Jit,
+        )
+        .expect("JIT tx_apply must succeed");
+
+        let rec_int = tx_apply(
+            &mut book_int,
+            &vt_int,
+            &mut heap_int,
+            &mut root_int,
+            &tx,
+            start,
+            level,
+            0,
+            ExecBackend::Interpreter,
+        )
+        .expect("Interpreter tx_apply must succeed");
+
+        assert!(rec_jit.body_ok, "body failed: {}", rec_jit.why);
+        assert_eq!(rec_jit, rec_int, "JIT vs Interpreter receipt mismatch");
+        assert_eq!(
+            state_root(&heap_jit, &book_jit, &vt_jit, root_jit),
+            state_root(&heap_int, &book_int, &vt_int, root_int)
+        );
+
+        // Verify ALL 20 pre-existing contracts + the 21st mid-Tx `Defn` contract updated state!
+        let mut met = 0u64;
+        for (k, &c_addr) in addrs.iter().enumerate() {
+            let expected_stat = 10 * (k as u64) + (k as u64) + (k as u64 + 1);
+            assert_eq!(
+                state_get(&heap_jit, &book_jit, &vt_jit, root_jit, c_addr, &mut met),
+                Entry::Cont {
+                    coin: 1,
+                    main: (3 + 2 * k + 1) as u64,
+                    stat: expected_stat,
+                }
+            );
+        }
+        assert_eq!(
+            state_get(&heap_jit, &book_jit, &vt_jit, root_jit, dyn_addr, &mut met),
+            Entry::Cont {
+                coin: 5,
+                main: dyn_def_base + 1,
+                stat: 777,
+            }
+        );
+
+        // Incremental `O(|code|)` compilation invariants:
+        // - `body` compiled AT MOST ONCE (`1`) across ~45 `run_entry` invocations!
+        // - Each of the 21 reached `BookFile`s (20 pre-deployed + 1 mid-Tx `Defn`) compiled ONCE (`21`),
+        //   instead of `1 + 2 + ... + 21 = 231` recompilations!
+        assert_eq!(stats.body_compiles, 1, "Tx body must be compiled exactly 1 time");
+        assert_eq!(
+            stats.book_file_compiles, 21,
+            "each of the 21 reached BookFiles must be compiled exactly 1 time (got {})",
+            stats.book_file_compiles
+        );
+    }
+
+    #[test]
+    fn http_rpc_slowloris_deadline_json_escape_and_udp_overflow_hardening() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        // 1. json_escape escaping invariants (`\\`, `"`, `\n`, `\r`, `\t`, `< 0x20` control chars)
+        let raw_err = "bad \"quote\" \\slash\\\nline\rret\ttab\x00nul\x07bell\x1funit";
+        let escaped = json_escape(raw_err);
+        assert_eq!(
+            escaped,
+            r#"bad \"quote\" \\slash\\\nline\rret\ttab\u0000nul\u0007bell\u001funit"#
+        );
+        let formatted = format!("{{\"ok\":false,\"error\":\"{escaped}\"}}");
+        // Verify no unescaped control chars or unescaped interior quotes exist
+        assert!(!formatted.bytes().any(|b| b < 0x20));
+
+        // 2. PeerManager::select_peers with degree = usize::MAX must never panic on capacity overflow
+        let pm = PeerManager::new(sha3_256(b"deg-max"));
+        let cands = [test_addr(10, 0, 0, 1, 42000), test_addr(10, 1, 0, 1, 42000)];
+        assert_eq!(pm.select_peers(&cands, usize::MAX).len(), 2);
+
+        // 3. Pre-handshake 1-packet UDP wrapping-length packet (`kind = 'a'`, `len = u64::MAX - 7`)
+        //    sent over a REAL UDP socket to `NodeEndpoint::poll_udp_once` MUST NOT panic!
+        let start = 1_700_000_000u64;
+        let level = 6u32;
+        let mut chain = Chain::new(start, level, ExecBackend::Jit);
+        let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut node = NodeEndpoint::bind(lo, lo, sha3_256(b"hardened-node")).unwrap();
+        let udp_dst = node.udp_local_addr().unwrap();
+        let rpc_dst = node.rpc_local_addr().unwrap();
+
+        let attacker_sock = std::net::UdpSocket::bind(lo).unwrap();
+        let mut crash_pkt = vec![b'a', 0x42, 0, 0, 0, 0, 1]; // single packet (count = 1)
+        crash_pkt.extend_from_slice(&(u64::MAX - 7).to_le_bytes());
+        attacker_sock.send_to(&crash_pkt, udp_dst).unwrap();
+
+        for _ in 0..5 {
+            if node.poll_udp_once(&mut chain, None, Instant::now(), start + 1).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // 4. Slow-loris HTTP RPC trickle attack: send 1 byte every 200ms (total > 500ms).
+        //    `poll_rpc_once` MUST enforce the 500ms total deadline rather than resetting 500ms per read!
+        let slow_client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(rpc_dst).unwrap();
+            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            for &b in b"GET /head" {
+                if s.write_all(&[b]).is_err() {
+                    break;
+                }
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(180));
+            }
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        });
+
+        let accept_start = Instant::now();
+        loop {
+            if node.poll_rpc_once(&chain).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let rpc_elapsed = accept_start.elapsed();
+        assert!(
+            rpc_elapsed < Duration::from_millis(900),
+            "slow-loris RPC connection must abort near 500ms deadline, took {rpc_elapsed:?}"
+        );
+        let slow_resp = slow_client.join().unwrap();
+        assert!(
+            slow_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request on slow-loris timeout, got: {slow_resp:?}"
+        );
+
+        // Node RPC listener remains immediately responsive after slow-loris abort!
+        let mut ok_conn = TcpStream::connect(rpc_dst).unwrap();
+        ok_conn
+            .write_all(b"GET /head HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        for _ in 0..10 {
+            if node.poll_rpc_once(&chain).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut ok_resp = String::new();
+        ok_conn.read_to_string(&mut ok_resp).unwrap();
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "resp={ok_resp}");
+
+        // 5. Slow-loris in POST body (valid headers immediately, then trickled body bytes > 500ms)
+        let slow_body_client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(rpc_dst).unwrap();
+            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = s.write_all(b"POST /tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n");
+            let _ = s.flush();
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(180));
+                if s.write_all(b"00").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+            }
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        });
+        let body_start_t = Instant::now();
+        loop {
+            if node.poll_rpc_once(&chain).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            body_start_t.elapsed() < Duration::from_millis(900),
+            "slow-loris POST body must abort near 500ms deadline"
+        );
+        let slow_body_resp = slow_body_client.join().unwrap();
+        assert!(slow_body_resp.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 6. POST /tx with valid wire encoding from unfunded account exercises `json_escape(reason)` path
+        let unfunded_tx = Tx {
+            from: [0x99u8; 32],
+            next: [0x88u8; 32],
+            fees: 100,
+            work: 1000,
+            size: TX_BYTES,
+            salt: 0,
+            body: Vec::new(),
+            sign: [0u8; 1024],
+        };
+        let tx_raw = unfunded_tx.encode();
+        let mut rej_conn = TcpStream::connect(rpc_dst).unwrap();
+        let hdr = format!(
+            "POST /tx HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            tx_raw.len()
+        );
+        rej_conn.write_all(hdr.as_bytes()).unwrap();
+        rej_conn.write_all(&tx_raw).unwrap();
+        rej_conn.flush().unwrap();
+        for _ in 0..10 {
+            if node.poll_rpc_once(&chain).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut rej_resp = String::new();
+        rej_conn.read_to_string(&mut rej_resp).unwrap();
+        assert!(rej_resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(rej_resp.contains(r#"{"ok":false,"error":"the account cannot pay the fee"}"#));
     }
 }

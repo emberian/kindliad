@@ -14,25 +14,28 @@ pub const VERDICT_OK: u64 = 0;
 pub const VERDICT_OUT_OF_WORK: u64 = 1;
 pub const VERDICT_OUT_OF_STACK: u64 = 2;
 pub const VERDICT_NO_ARM: u64 = 3;
+pub const VERDICT_INVALID_ENTRY: u64 = 4;
 
 /// `#[repr(C)]` execution context shared between Rust and native JIT code.
 #[repr(C)]
 pub struct JitContext {
-    pub flow_base: *mut u64,    // +0
-    pub flow_limit: *mut u64,   // +8
-    pub run_hp: usize,          // +16
-    pub kept_ptr: *const u64,   // +24
-    pub flags_ptr: *mut u8,     // +32
-    pub ring_ptr: *mut u32,     // +40
-    pub ring_pos: u64,          // +48
-    pub bump: u64,              // +56
-    pub fuel: u64,              // +64
-    pub left: u64,              // +72
-    pub verdict: u64,           // +80
-    pub halt_fun: u64,          // +88
-    pub halt_side: u64,         // +96
-    pub arg0: u64,              // +104
-    pub result: u64,            // +112
+    pub flow_base: *mut u64,            // +0
+    pub flow_limit: *mut u64,           // +8
+    pub run_hp: usize,                  // +16
+    pub kept_ptr: *const u64,           // +24
+    pub flags_ptr: *mut u8,             // +32
+    pub ring_ptr: *mut u32,             // +40
+    pub ring_pos: u64,                  // +48
+    pub bump: u64,                      // +56
+    pub fuel: u64,                      // +64
+    pub left: u64,                      // +72
+    pub verdict: u64,                   // +80
+    pub halt_fun: u64,                  // +88
+    pub halt_side: u64,                 // +96
+    pub arg0: u64,                      // +104
+    pub result: u64,                    // +112
+    pub book_dispatch_ptr: *const usize, // +120
+    pub book_dispatch_len: u64,         // +128
 }
 
 pub const CTX_OFF_FLOW_BASE: u32 = 0;
@@ -50,6 +53,8 @@ pub const CTX_OFF_HALT_FUN: u32 = 88;
 pub const CTX_OFF_HALT_SIDE: u32 = 96;
 pub const CTX_OFF_ARG0: u32 = 104;
 pub const CTX_OFF_RESULT: u32 = 112;
+pub const CTX_OFF_BOOK_DISPATCH: u32 = 120;
+pub const CTX_OFF_BOOK_DISPATCH_LEN: u32 = 128;
 
 // Compile-time verification of JitContext field offsets
 const _: () = {
@@ -68,7 +73,97 @@ const _: () = {
     assert!(core::mem::offset_of!(JitContext, halt_side) == CTX_OFF_HALT_SIDE as usize);
     assert!(core::mem::offset_of!(JitContext, arg0) == CTX_OFF_ARG0 as usize);
     assert!(core::mem::offset_of!(JitContext, result) == CTX_OFF_RESULT as usize);
+    assert!(
+        core::mem::offset_of!(JitContext, book_dispatch_ptr) == CTX_OFF_BOOK_DISPATCH as usize
+    );
+    assert!(
+        core::mem::offset_of!(JitContext, book_dispatch_len)
+            == CTX_OFF_BOOK_DISPATCH_LEN as usize
+    );
 };
+
+#[allow(clippy::too_many_arguments)]
+fn run_native_entry(
+    tramp_ptr: *const u8,
+    entry_ptr: *const u8,
+    book_dispatch: &[usize],
+    max_frame_slots: usize,
+    max_alloc_slack: u64,
+    fun_names: &[String],
+    arg: Val,
+    heap: &mut Heap,
+    fuel: u64,
+    cold_left: u64,
+) -> Verdict {
+    let slack = max_alloc_slack.max(65_536);
+    let Some(needed) = heap
+        .run_born
+        .checked_add(fuel)
+        .and_then(|x| x.checked_add(slack))
+        .filter(|&n| n <= MAX_RUN_CELLS)
+    else {
+        return Verdict::OutOfWork;
+    };
+    if !heap.try_ensure_run_capacity(needed) {
+        return Verdict::OutOfWork;
+    }
+    let reserve = max_frame_slots.max(4096).saturating_add(16);
+    if heap.flow_cap_words <= reserve {
+        return Verdict::OutOfStack;
+    }
+    let flow_base = heap.flow_arena.as_mut_ptr().cast::<u64>();
+    let flow_limit = unsafe { flow_base.add(heap.flow_cap_words - reserve) };
+
+    let mut ctx = JitContext {
+        flow_base,
+        flow_limit,
+        run_hp: heap.run_hp_offset(),
+        kept_ptr: heap.kept.as_ptr().cast::<u64>(),
+        flags_ptr: heap.flags.as_mut_ptr(),
+        ring_ptr: heap.ring.as_mut_ptr(),
+        ring_pos: heap.ring_pos,
+        bump: heap.bump_word(),
+        fuel,
+        left: cold_left,
+        verdict: VERDICT_OK,
+        halt_fun: 0,
+        halt_side: 0,
+        arg0: arg,
+        result: 0,
+        book_dispatch_ptr: book_dispatch.as_ptr(),
+        book_dispatch_len: book_dispatch.len() as u64,
+    };
+
+    let tramp: extern "C" fn(*mut JitContext, *const u8) =
+        unsafe { core::mem::transmute(tramp_ptr) };
+
+    tramp(&mut ctx, entry_ptr);
+
+    heap.set_bump_word(ctx.bump);
+    heap.ring_pos = ctx.ring_pos;
+
+    match ctx.verdict {
+        VERDICT_OK => Verdict::Ok {
+            value: ctx.result,
+            fuel_left: ctx.fuel,
+            cold_left: ctx.left,
+        },
+        VERDICT_OUT_OF_WORK => Verdict::OutOfWork,
+        VERDICT_OUT_OF_STACK => Verdict::OutOfStack,
+        VERDICT_INVALID_ENTRY => Verdict::InvalidEntry,
+        VERDICT_NO_ARM => {
+            let name = fun_names
+                .get(ctx.halt_fun as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("fun#{}", ctx.halt_fun));
+            Verdict::NoArm {
+                fun_name: name,
+                side: ctx.halt_side as u8,
+            }
+        }
+        _ => Verdict::InvalidEntry,
+    }
+}
 
 /// A compiled native JIT bundle ready to execute functions in `body` and any reached `Book` files.
 pub struct CompiledJit {
@@ -76,8 +171,10 @@ pub struct CompiledJit {
     trampoline_off: usize,
     body_entries: Vec<usize>,
     book_entries: HashMap<u32, usize>,
+    book_dispatch: Vec<usize>,
     valid_entry_offs: Vec<usize>,
     max_frame_slots: usize,
+    max_alloc_slack: u64,
     fun_names: Vec<String>,
     pub code_bytes: usize,
 }
@@ -194,13 +291,25 @@ impl CompiledJit {
             .map_err(|e| format!("jit publish: {e}"))?;
 
         let mut max_frame_slots: usize = 4096;
+        let mut max_alloc_slack: u64 = 65_536;
         for ir_file in &ir_files {
             for fun in &ir_file.funs {
                 let slots = (fun.max_slot as usize).saturating_add(4);
                 if slots > max_frame_slots {
                     max_frame_slots = slots;
                 }
+                if (fun.max_unpaid_cells as u64) > max_alloc_slack {
+                    max_alloc_slack = fun.max_unpaid_cells as u64;
+                }
             }
+        }
+
+        let max_bid = book_entries.keys().copied().max().map_or(0, |m| m as usize + 1);
+        let dispatch_len = book.defs.len().max(max_bid);
+        let mut book_dispatch = vec![0usize; dispatch_len];
+        let base_addr = code_buf.base_ptr() as usize;
+        for (&bid, &off) in &book_entries {
+            book_dispatch[bid as usize] = base_addr.wrapping_add(off);
         }
 
         let body_entries = match body_slot {
@@ -209,7 +318,7 @@ impl CompiledJit {
         };
 
         let mut valid_entry_offs: Vec<usize> =
-            Vec::with_capacity(body_entries.len() + book_entries.len());
+            Vec::with_capacity(body_entries.len().saturating_add(book_entries.len()));
         valid_entry_offs.extend(body_entries.iter().copied());
         valid_entry_offs.extend(book_entries.values().copied());
         valid_entry_offs.sort_unstable();
@@ -220,8 +329,10 @@ impl CompiledJit {
             trampoline_off,
             body_entries,
             book_entries,
+            book_dispatch,
             valid_entry_offs,
             max_frame_slots,
+            max_alloc_slack,
             fun_names,
             code_bytes,
         })
@@ -250,74 +361,238 @@ impl CompiledJit {
         if self.valid_entry_offs.binary_search(&entry_off).is_err() {
             return Verdict::InvalidEntry;
         }
-        // A < 65,536-byte function can execute up to ~32,768 allocations before hitting Pay.
-        let Some(needed) = heap
-            .run_born
-            .checked_add(fuel)
-            .and_then(|x| x.checked_add(65_536))
-            .filter(|&n| n <= MAX_RUN_CELLS)
-        else {
-            return Verdict::OutOfWork;
-        };
-        if !heap.try_ensure_run_capacity(needed) {
-            return Verdict::OutOfWork;
-        }
-        let reserve = self.max_frame_slots.max(4096).saturating_add(16);
-        if heap.flow_cap_words <= reserve {
-            return Verdict::OutOfStack;
-        }
-        let flow_base = heap.flow_arena.as_mut_ptr().cast::<u64>();
-        let flow_limit = unsafe { flow_base.add(heap.flow_cap_words - reserve) };
-
-        let mut ctx = JitContext {
-            flow_base,
-            flow_limit,
-            run_hp: heap.run_hp_offset(),
-            kept_ptr: heap.kept.as_ptr().cast::<u64>(),
-            flags_ptr: heap.flags.as_mut_ptr(),
-            ring_ptr: heap.ring.as_mut_ptr(),
-            ring_pos: heap.ring_pos,
-            bump: heap.bump_word(),
-            fuel,
-            left: cold_left,
-            verdict: VERDICT_OK,
-            halt_fun: 0,
-            halt_side: 0,
-            arg0: arg,
-            result: 0,
-        };
-
         let tramp_ptr = unsafe { self.code_buf.base_ptr().add(self.trampoline_off) };
         let entry_ptr = unsafe { self.code_buf.base_ptr().add(entry_off) };
-        let tramp: extern "C" fn(*mut JitContext, *const u8) =
-            unsafe { core::mem::transmute(tramp_ptr) };
+        run_native_entry(
+            tramp_ptr,
+            entry_ptr,
+            &self.book_dispatch,
+            self.max_frame_slots,
+            self.max_alloc_slack,
+            &self.fun_names,
+            arg,
+            heap,
+            fuel,
+            cold_left,
+        )
+    }
+}
 
-        tramp(&mut ctx, entry_ptr);
+struct CompiledFileUnit {
+    code_buf: JitCodeBuffer,
+    trampoline_off: usize,
+    entry_offs: Vec<usize>,
+}
 
-        heap.set_bump_word(ctx.bump);
-        heap.ring_pos = ctx.ring_pos;
+fn compile_single_ir_unit(ir: &IrFile) -> Result<(CompiledFileUnit, usize), String> {
+    #[cfg(target_arch = "aarch64")]
+    let (bytes, trampoline_off, file_entries) = {
+        let unit = compile_aarch64(std::slice::from_ref(ir), &[])?;
+        (unit.bytes, unit.trampoline_off, unit.file_entries)
+    };
 
-        match ctx.verdict {
-            VERDICT_OK => Verdict::Ok {
-                value: ctx.result,
-                fuel_left: ctx.fuel,
-                cold_left: ctx.left,
-            },
-            VERDICT_OUT_OF_WORK => Verdict::OutOfWork,
-            VERDICT_OUT_OF_STACK => Verdict::OutOfStack,
-            VERDICT_NO_ARM => {
-                let name = self
-                    .fun_names
-                    .get(ctx.halt_fun as usize)
-                    .cloned()
-                    .unwrap_or_else(|| format!("fun#{}", ctx.halt_fun));
-                Verdict::NoArm {
-                    fun_name: name,
-                    side: ctx.halt_side as u8,
-                }
-            }
-            _ => Verdict::InvalidEntry,
+    #[cfg(target_arch = "x86_64")]
+    let (bytes, trampoline_off, file_entries) = {
+        let unit = compile_x86_64(std::slice::from_ref(ir), &[])?;
+        (unit.bytes, unit.trampoline_off, unit.file_entries)
+    };
+
+    let code_bytes = bytes.len();
+    let mut code_buf =
+        JitCodeBuffer::new(code_bytes.max(16384)).map_err(|e| format!("jit mmap: {e}"))?;
+    code_buf
+        .publish(&bytes)
+        .map_err(|e| format!("jit publish: {e}"))?;
+    let entry_offs = file_entries[0].iter().map(|&(b, _)| b).collect();
+    Ok((
+        CompiledFileUnit {
+            code_buf,
+            trampoline_off,
+            entry_offs,
+        },
+        code_bytes,
+    ))
+}
+
+/// True `O(|code|)` incremental native JIT session (`JitEngine.Claim.linearCompileOnMachine`):
+/// compiles `body` at most once and compiles each newly reached `BookFile` at most once,
+/// dispatching cross-file `@N` calls indirectly through `book_dispatch`.
+pub struct IncrementalJit {
+    body_unit: Option<CompiledFileUnit>,
+    book_units: Vec<CompiledFileUnit>,
+    compiled_book_files: HashSet<usize>,
+    book_dispatch: Vec<usize>,
+    fun_names: Vec<String>,
+    max_frame_slots: usize,
+    max_alloc_slack: u64,
+    pub body_compile_count: usize,
+    pub book_file_compile_count: usize,
+    pub total_code_bytes: usize,
+}
+
+impl Default for IncrementalJit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IncrementalJit {
+    pub fn new() -> Self {
+        Self {
+            body_unit: None,
+            book_units: Vec::new(),
+            compiled_book_files: HashSet::new(),
+            book_dispatch: Vec::new(),
+            fun_names: Vec::new(),
+            max_frame_slots: 4096,
+            max_alloc_slack: 65_536,
+            body_compile_count: 0,
+            book_file_compile_count: 0,
+            total_code_bytes: 0,
         }
+    }
+
+    fn absorb_ir_meta(&mut self, ir: &IrFile) {
+        for fun in &ir.funs {
+            self.fun_names.push(fun.name.clone());
+            let slots = (fun.max_slot as usize).saturating_add(4);
+            if slots > self.max_frame_slots {
+                self.max_frame_slots = slots;
+            }
+            if (fun.max_unpaid_cells as u64) > self.max_alloc_slack {
+                self.max_alloc_slack = fun.max_unpaid_cells as u64;
+            }
+        }
+    }
+
+    /// Compile `body` if not already compiled in this session (`<= 1` compilation total).
+    pub fn ensure_body_compiled(&mut self, book: &Book, body: &LoadedFile) -> Result<(), String> {
+        if self.body_unit.is_some() {
+            return Ok(());
+        }
+        let base = self.fun_names.len() as u32;
+        let ir = lower_file(book, body, base);
+        self.absorb_ir_meta(&ir);
+        let (unit, code_bytes) = compile_single_ir_unit(&ir)?;
+        if self.book_dispatch.len() < book.defs.len() {
+            self.book_dispatch.resize(book.defs.len(), 0);
+        }
+        self.body_compile_count += 1;
+        self.total_code_bytes = self.total_code_bytes.saturating_add(code_bytes);
+        self.body_unit = Some(unit);
+        Ok(())
+    }
+
+    /// Compile `book.files[file_idx]` if not already compiled in this session (`<= 1` compilation
+    /// per reached `BookFile`), populating `self.book_dispatch[bid]` with absolute native entry
+    /// pointers.
+    pub fn ensure_book_file_compiled(
+        &mut self,
+        book: &Book,
+        file_idx: usize,
+    ) -> Result<(), String> {
+        if self.compiled_book_files.contains(&file_idx) {
+            return Ok(());
+        }
+        let bf = book
+            .files
+            .get(file_idx)
+            .ok_or_else(|| format!("missing BookFile index {file_idx}"))?;
+        let base = self.fun_names.len() as u32;
+        let ir = lower_file(book, &bf.parsed, base);
+        self.absorb_ir_meta(&ir);
+        let (unit, code_bytes) = compile_single_ir_unit(&ir)?;
+
+        if self.book_dispatch.len() < book.defs.len() {
+            self.book_dispatch.resize(book.defs.len(), 0);
+        }
+        let end_def = if file_idx + 1 < book.files.len() {
+            book.files[file_idx + 1].book_start
+        } else {
+            book.defs.len() as u32
+        };
+        let base_addr = unit.code_buf.base_ptr() as usize;
+        for bid in bf.book_start..end_def {
+            let d = &book.defs[bid as usize];
+            if d.alias_type == 0 {
+                let entry_off = *unit
+                    .entry_offs
+                    .get(d.fun_idx as usize)
+                    .ok_or_else(|| format!("missing fun_idx {} in BookFile {file_idx}", d.fun_idx))?;
+                self.book_dispatch[bid as usize] = base_addr.wrapping_add(entry_off);
+            }
+        }
+
+        self.compiled_book_files.insert(file_idx);
+        self.book_file_compile_count += 1;
+        self.total_code_bytes = self.total_code_bytes.saturating_add(code_bytes);
+        self.book_units.push(unit);
+        Ok(())
+    }
+
+    /// Execute function `fun_idx` of the compiled `body`.
+    pub fn run_body(
+        &self,
+        fun_idx: usize,
+        arg: Val,
+        heap: &mut Heap,
+        fuel: u64,
+        cold_left: u64,
+    ) -> Verdict {
+        let Some(unit) = self.body_unit.as_ref() else {
+            return Verdict::InvalidEntry;
+        };
+        let Some(&entry_off) = unit.entry_offs.get(fun_idx) else {
+            return Verdict::InvalidEntry;
+        };
+        let tramp_ptr = unsafe { unit.code_buf.base_ptr().add(unit.trampoline_off) };
+        let entry_ptr = unsafe { unit.code_buf.base_ptr().add(entry_off) };
+        run_native_entry(
+            tramp_ptr,
+            entry_ptr,
+            &self.book_dispatch,
+            self.max_frame_slots,
+            self.max_alloc_slack,
+            &self.fun_names,
+            arg,
+            heap,
+            fuel,
+            cold_left,
+        )
+    }
+
+    /// Execute compiled Book entry `book_id` via `self.book_dispatch`.
+    pub fn run_book(
+        &self,
+        book_id: u32,
+        arg: Val,
+        heap: &mut Heap,
+        fuel: u64,
+        cold_left: u64,
+    ) -> Verdict {
+        let Some(&abs_entry) = self
+            .book_dispatch
+            .get(book_id as usize)
+            .filter(|&&addr| addr != 0)
+        else {
+            return Verdict::InvalidEntry;
+        };
+        let Some(tramp_unit) = self.body_unit.as_ref().or_else(|| self.book_units.first()) else {
+            return Verdict::InvalidEntry;
+        };
+        let tramp_ptr = unsafe { tramp_unit.code_buf.base_ptr().add(tramp_unit.trampoline_off) };
+        run_native_entry(
+            tramp_ptr,
+            abs_entry as *const u8,
+            &self.book_dispatch,
+            self.max_frame_slots,
+            self.max_alloc_slack,
+            &self.fun_names,
+            arg,
+            heap,
+            fuel,
+            cold_left,
+        )
     }
 }
 

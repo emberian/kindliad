@@ -6,8 +6,8 @@
 use std::collections::HashSet;
 
 use kindliad_jit::{
-    body_load_bytes, book_load_bytes, eval_function, Book, CompiledJit, Heap, LoadedFile, Val,
-    Verdict, FILE_MOST, REACH_BYTE, REACH_WORK, UNIT,
+    body_load_bytes, book_load_bytes, eval_function, Book, CompiledJit, Heap, IncrementalJit,
+    LoadedFile, Val, Verdict, FILE_MOST, REACH_BYTE, REACH_WORK, UNIT,
 };
 use kindliad_sha3::{hash_numb, hash_with, sha3_256, Hash, SpecMode};
 
@@ -48,6 +48,14 @@ enum ActnOutcome {
     Called(Val),
 }
 
+/// Per-transaction JIT compilation counters verifying `O(|code|)` single-compilation behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitCompileStats {
+    pub body_compiles: usize,
+    pub book_file_compiles: usize,
+    pub total_code_bytes: usize,
+}
+
 struct ExecCtx<'a> {
     book: &'a mut Book,
     vt: &'a VmTypes,
@@ -56,8 +64,8 @@ struct ExecCtx<'a> {
     body_last_fun: usize,
     backend: ExecBackend,
     reached_files: HashSet<usize>,
-    reached_order: Vec<usize>,
-    compiled: Option<CompiledJit>,
+    pending_book_files: Vec<usize>,
+    jit: IncrementalJit,
     root: Val,
     height: u64,
     work: u64,
@@ -91,16 +99,17 @@ impl<'a> ExecCtx<'a> {
         })?;
         self.work = fuel;
         if !newly.is_empty() {
-            self.reached_order.extend(newly);
-            self.compiled = None; // invalidate compiled bundle so new Book files are linked in
+            self.pending_book_files.extend(newly);
         }
         Ok(())
     }
 
     fn ensure_compiled(&mut self) -> Result<(), String> {
-        if self.backend == ExecBackend::Jit && self.compiled.is_none() {
-            let c = CompiledJit::compile(self.book, Some(self.body), &self.reached_order)?;
-            self.compiled = Some(c);
+        if self.backend == ExecBackend::Jit {
+            self.jit.ensure_body_compiled(self.book, self.body)?;
+            for file_idx in std::mem::take(&mut self.pending_book_files) {
+                self.jit.ensure_book_file_compiled(self.book, file_idx)?;
+            }
         }
         Ok(())
     }
@@ -132,17 +141,18 @@ impl<'a> ExecCtx<'a> {
             ),
             ExecBackend::Jit => {
                 self.ensure_compiled()?;
-                let compiled = self.compiled.as_ref().unwrap();
-                let entry_off = if let Some(bid) = book_id {
-                    compiled
-                        .book_entry_offset(bid)
-                        .ok_or_else(|| format!("missing compiled book entry @{bid}"))?
+                if let Some(bid) = book_id {
+                    self.jit
+                        .run_book(bid, arg, self.heap, self.work, self.cold_left)
                 } else {
-                    compiled
-                        .body_entry_offset(self.body_last_fun)
-                        .ok_or_else(|| "missing compiled body entry".to_string())?
-                };
-                compiled.run(entry_off, arg, self.heap, self.work, self.cold_left)
+                    self.jit.run_body(
+                        self.body_last_fun,
+                        arg,
+                        self.heap,
+                        self.work,
+                        self.cold_left,
+                    )
+                }
             }
         };
         match verdict {
@@ -492,6 +502,7 @@ impl<'a> ExecCtx<'a> {
 /// - `Err(reason)` if the transaction is **invalid** (nothing mutated; block containing it is invalid).
 /// - `Ok(TxReceipt)` if the transaction **landed** (fee paid & key rotated; if body failed,
 ///   `receipt.body_ok == false` and all body state/Book changes were rolled back).
+#[allow(clippy::too_many_arguments)]
 pub fn tx_apply(
     book: &mut Book,
     vt: &VmTypes,
@@ -503,6 +514,22 @@ pub fn tx_apply(
     height: u64,
     backend: ExecBackend,
 ) -> Result<TxReceipt, String> {
+    tx_apply_with_stats(book, vt, heap, root, tx, start, level, height, backend).map(|(r, _)| r)
+}
+
+/// Apply a single transaction to `*root` and also return incremental JIT compilation counters.
+#[allow(clippy::too_many_arguments)]
+pub fn tx_apply_with_stats(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    tx: &Tx,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<(TxReceipt, JitCompileStats), String> {
     if tx.work > BLOCK_WORK {
         return Err("transaction work exceeds BLOCK_WORK".to_string());
     }
@@ -562,6 +589,7 @@ pub fn tx_apply(
     let mut code_cells = 0u64;
     let mut next_root = paid;
     let mut body_err: Option<String> = None;
+    let mut jit_stats = JitCompileStats::default();
 
     match body_load_bytes(book, &tx.body) {
         Err(e) => {
@@ -620,8 +648,8 @@ pub fn tx_apply(
                                 body_last_fun: last_fun,
                                 backend,
                                 reached_files,
-                                reached_order,
-                                compiled: None,
+                                pending_book_files: reached_order,
+                                jit: IncrementalJit::new(),
                                 root: paid,
                                 height,
                                 work: work_left,
@@ -647,6 +675,11 @@ pub fn tx_apply(
                             cold_left = ctx.cold_left;
                             code_cells = ctx.code_cells;
                             next_root = ctx.root;
+                            jit_stats = JitCompileStats {
+                                body_compiles: ctx.jit.body_compile_count,
+                                book_file_compiles: ctx.jit.book_file_compile_count,
+                                total_code_bytes: ctx.jit.total_code_bytes,
+                            };
                             if let Err(e) = run_res {
                                 body_err = Some(e);
                             }
@@ -691,23 +724,26 @@ pub fn tx_apply(
     }
 
     let post_root = state_root(heap, book, vt, *root);
-    Ok(TxReceipt {
-        tx_hash,
-        height,
-        from: tx.from,
-        fees: tx.fees,
-        work_limit: tx.work,
-        work_used: tx.work.saturating_sub(work_left),
-        work_left,
-        size_limit: tx.size,
-        cells_before,
-        cells_after,
-        book_cells_added: code_cells,
-        body_ok,
-        why: body_err.unwrap_or_default(),
-        pre_state_root: pre_root,
-        post_state_root: post_root,
-    })
+    Ok((
+        TxReceipt {
+            tx_hash,
+            height,
+            from: tx.from,
+            fees: tx.fees,
+            work_limit: tx.work,
+            work_used: tx.work.saturating_sub(work_left),
+            work_left,
+            size_limit: tx.size,
+            cells_before,
+            cells_after,
+            book_cells_added: code_cells,
+            body_ok,
+            why: body_err.unwrap_or_default(),
+            pre_state_root: pre_root,
+            post_state_root: post_root,
+        },
+        jit_stats,
+    ))
 }
 
 /// Apply all transactions of `block` at `height` atomically, then credit `block_reward(height) + fees`

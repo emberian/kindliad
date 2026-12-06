@@ -552,7 +552,7 @@ pub struct TxReceipt {
 impl TxReceipt {
     /// Deterministic SHA3-256 commitment over all fields of this transaction telemetry record.
     pub fn digest(&self) -> Hash {
-        let mut buf = Vec::with_capacity(192 + self.why.len());
+        let mut buf = Vec::with_capacity(192usize.saturating_add(self.why.len()));
         buf.push(0x54); // 'T'
         buf.extend_from_slice(&self.tx_hash);
         buf.extend_from_slice(&self.height.to_le_bytes());
@@ -579,7 +579,8 @@ pub fn effects_root(tx_receipts: &[TxReceipt]) -> Hash {
     if tx_receipts.is_empty() {
         return sha3_256(&EMPTY_CHAIN_TAG);
     }
-    let mut buf = Vec::with_capacity(9 + 32 * tx_receipts.len());
+    let mut buf =
+        Vec::with_capacity(9usize.saturating_add(tx_receipts.len().saturating_mul(32)));
     buf.push(0x01);
     buf.extend_from_slice(&(tx_receipts.len() as u64).to_le_bytes());
     for r in tx_receipts {

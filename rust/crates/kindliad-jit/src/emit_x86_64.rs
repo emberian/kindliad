@@ -15,10 +15,11 @@
 use std::collections::HashMap;
 
 use crate::jit::{
-    CTX_OFF_ARG0, CTX_OFF_BUMP, CTX_OFF_FLAGS_PTR, CTX_OFF_FLOW_BASE, CTX_OFF_FLOW_LIMIT,
-    CTX_OFF_FUEL, CTX_OFF_HALT_FUN, CTX_OFF_HALT_SIDE, CTX_OFF_KEPT_PTR, CTX_OFF_LEFT,
-    CTX_OFF_RESULT, CTX_OFF_RING_POS, CTX_OFF_RING_PTR, CTX_OFF_RUN_HP, CTX_OFF_VERDICT,
-    VERDICT_NO_ARM, VERDICT_OK, VERDICT_OUT_OF_STACK, VERDICT_OUT_OF_WORK,
+    CTX_OFF_ARG0, CTX_OFF_BOOK_DISPATCH, CTX_OFF_BOOK_DISPATCH_LEN, CTX_OFF_BUMP,
+    CTX_OFF_FLAGS_PTR, CTX_OFF_FLOW_BASE, CTX_OFF_FLOW_LIMIT, CTX_OFF_FUEL, CTX_OFF_HALT_FUN,
+    CTX_OFF_HALT_SIDE, CTX_OFF_KEPT_PTR, CTX_OFF_LEFT, CTX_OFF_RESULT, CTX_OFF_RING_POS,
+    CTX_OFF_RING_PTR, CTX_OFF_RUN_HP, CTX_OFF_VERDICT, VERDICT_INVALID_ENTRY, VERDICT_NO_ARM,
+    VERDICT_OK, VERDICT_OUT_OF_STACK, VERDICT_OUT_OF_WORK,
 };
 use crate::lower::{IrFile, IrFun, IrOp, IrTarget};
 use crate::runtime::{CELL_PAGE, COLD_WORK, FULL, HOT, KEPT_WORK, ROW, ROW2, RUN_BASE_CELL, WINDOW};
@@ -61,6 +62,7 @@ struct X86Asm {
     epilogue_off: usize,
     oow_off: usize,
     oos_off: usize,
+    invalid_entry_off: usize,
     rt_old_off: usize,
     rt_signs_off: usize,
 }
@@ -72,6 +74,7 @@ impl X86Asm {
             epilogue_off: 0,
             oow_off: 0,
             oos_off: 0,
+            invalid_entry_off: 0,
             rt_old_off: 0,
             rt_signs_off: 0,
         }
@@ -442,6 +445,28 @@ impl X86Asm {
         self.jcc_to(CC_B, self.oow_off)
     }
 
+    /// Resolve `IrTarget::Book(bid)` into `RAX` via `ctx.book_dispatch_ptr` / `ctx.book_dispatch_len`,
+    /// jumping to `self.invalid_entry_off` if out-of-bounds or null (`0`).
+    /// Clobbers only `RAX` and `RDX` (preserves `R8..R11`, `RBX`, `R12..R15`).
+    fn emit_load_book_target(&mut self, bid: u32) -> Result<(), String> {
+        self.ldr_u64(RDX, RBX, CTX_OFF_BOOK_DISPATCH_LEN as i32);
+        self.mov_imm64(RAX, bid as u64);
+        self.cmp_rr(RAX, RDX);
+        self.jcc_to(CC_AE, self.invalid_entry_off)?;
+
+        self.ldr_u64(RDX, RBX, CTX_OFF_BOOK_DISPATCH as i32);
+        // mov rax, qword ptr [rdx + rax*8]
+        self.rex(true, RAX, RAX, RDX);
+        self.b(0x8B);
+        self.modrm_sib(RAX, RDX, RAX, 3, 0);
+
+        // test rax, rax -> je invalid_entry_off
+        self.rex(true, RAX, 0, RAX);
+        self.b(0x85);
+        self.modrm_rr(RAX, RAX);
+        self.jcc_to(CC_E, self.invalid_entry_off)
+    }
+
     /// Resolve `val_reg` to cell pointer in `RDI`, jumping to `rt_old_off` if old or kept.
     fn emit_cell_ptr(&mut self, val_reg: u8) -> Result<(), String> {
         self.mov_rr(RDI, val_reg);
@@ -489,6 +514,13 @@ impl X86Asm {
         // ---- OutOfStack ----
         self.oos_off = self.here();
         self.mov_imm64(RAX, VERDICT_OUT_OF_STACK);
+        self.str_u64(RAX, RBX, CTX_OFF_VERDICT as i32);
+        self.mov_imm64(R14, 0);
+        self.jmp_to(self.epilogue_off)?;
+
+        // ---- InvalidEntry ----
+        self.invalid_entry_off = self.here();
+        self.mov_imm64(RAX, VERDICT_INVALID_ENTRY);
         self.str_u64(RAX, RBX, CTX_OFF_VERDICT as i32);
         self.mov_imm64(R14, 0);
         self.jmp_to(self.epilogue_off)?;
@@ -995,11 +1027,21 @@ impl X86Asm {
                     for j in 1..=load_args {
                         self.ldr_u64(SLOT_REGS[(j - 1) as usize], R12, (8 * j) as i32);
                     }
-                    // Store return address into [R12 + 0] and jump directly to target
+                    // Store return address into [R12 + 0] and jump to local or indirect Book target
                     let ret_lea = self.lea_rip_placeholder(RAX);
                     self.str_u64(RAX, R12, 0);
-                    let site = self.jmp_placeholder();
-                    call_patches.push((site, file_idx, target));
+                    match target {
+                        IrTarget::Local { .. } => {
+                            let site = self.jmp_placeholder();
+                            call_patches.push((site, file_idx, target));
+                        }
+                        IrTarget::Book(bid) => {
+                            self.emit_load_book_target(bid)?;
+                            // jmp rax
+                            self.b(0xFF);
+                            self.modrm_rr(4, RAX);
+                        }
+                    }
                     let after_call = self.here();
                     self.patch_rel32(ret_lea, after_call)?;
                     // Restore FP and caller's live slots 1..=min(up, 4)
@@ -1012,8 +1054,18 @@ impl X86Asm {
                 }
                 IrOp::TailCall { target, work, .. } => {
                     self.emit_spend(work)?;
-                    let site = self.jmp_placeholder();
-                    call_patches.push((site, file_idx, target));
+                    match target {
+                        IrTarget::Local { .. } => {
+                            let site = self.jmp_placeholder();
+                            call_patches.push((site, file_idx, target));
+                        }
+                        IrTarget::Book(bid) => {
+                            self.emit_load_book_target(bid)?;
+                            // jmp rax
+                            self.b(0xFF);
+                            self.modrm_rr(4, RAX);
+                        }
+                    }
                 }
                 IrOp::Ret { slot, work } => {
                     let r = self.load_slot(slot, RAX);
@@ -1092,9 +1144,7 @@ pub fn compile_x86_64(
                 let (b, u) = file_entries[fi][fun_idx as usize];
                 if unboxed { u } else { b }
             }
-            IrTarget::Book(bid) => *book_entries
-                .get(&bid)
-                .ok_or_else(|| format!("missing book entry @{bid} in x86_64 patch"))?,
+            IrTarget::Book(_) => unreachable!("Book calls dispatch indirectly via JitContext"),
         };
         asm.patch_rel32(site, dst)?;
     }

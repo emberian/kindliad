@@ -19,10 +19,11 @@
 use std::collections::HashMap;
 
 use crate::jit::{
-    CTX_OFF_ARG0, CTX_OFF_BUMP, CTX_OFF_FLAGS_PTR, CTX_OFF_FLOW_BASE, CTX_OFF_FLOW_LIMIT,
-    CTX_OFF_FUEL, CTX_OFF_HALT_FUN, CTX_OFF_HALT_SIDE, CTX_OFF_KEPT_PTR, CTX_OFF_LEFT,
-    CTX_OFF_RESULT, CTX_OFF_RING_POS, CTX_OFF_RING_PTR, CTX_OFF_RUN_HP, CTX_OFF_VERDICT,
-    VERDICT_NO_ARM, VERDICT_OK, VERDICT_OUT_OF_STACK, VERDICT_OUT_OF_WORK,
+    CTX_OFF_ARG0, CTX_OFF_BOOK_DISPATCH, CTX_OFF_BOOK_DISPATCH_LEN, CTX_OFF_BUMP,
+    CTX_OFF_FLAGS_PTR, CTX_OFF_FLOW_BASE, CTX_OFF_FLOW_LIMIT, CTX_OFF_FUEL, CTX_OFF_HALT_FUN,
+    CTX_OFF_HALT_SIDE, CTX_OFF_KEPT_PTR, CTX_OFF_LEFT, CTX_OFF_RESULT, CTX_OFF_RING_POS,
+    CTX_OFF_RING_PTR, CTX_OFF_RUN_HP, CTX_OFF_VERDICT, VERDICT_INVALID_ENTRY, VERDICT_NO_ARM,
+    VERDICT_OK, VERDICT_OUT_OF_STACK, VERDICT_OUT_OF_WORK,
 };
 use crate::lower::{IrFile, IrFun, IrOp, IrTarget};
 use crate::runtime::{CELL_PAGE, COLD_WORK, FULL, HOT, KEPT_WORK, ROW, ROW2, RUN_BASE_CELL, WINDOW};
@@ -69,6 +70,7 @@ struct Aarch64Asm {
     buf: Vec<u8>,
     oow_label: usize,
     oos_label: usize,
+    invalid_entry_label: usize,
 }
 
 impl Aarch64Asm {
@@ -77,6 +79,7 @@ impl Aarch64Asm {
             buf: Vec::with_capacity(16384),
             oow_label: 0,
             oos_label: 0,
+            invalid_entry_label: 0,
         }
     }
 
@@ -387,6 +390,26 @@ impl Aarch64Asm {
         self.patch_branch(br, self.oow_label)
     }
 
+    /// Resolve `IrTarget::Book(bid)` into `X16` via `ctx.book_dispatch_ptr` / `ctx.book_dispatch_len`,
+    /// branching via 26-bit `b` to `self.invalid_entry_label` if out-of-bounds or null (`0`).
+    /// Clobbers only `X16` and `X17` (preserves `LR` and all `SLOT_REGS`).
+    fn emit_load_book_target(&mut self, bid: u32) -> Result<(), String> {
+        self.ldr_u64(X16, CTX, CTX_OFF_BOOK_DISPATCH_LEN);
+        self.mov_imm(X17, bid as u64);
+        self.cmp_reg(X17, X16);
+        self.emit(0x5400_0000 | (2 << 5) | COND_LO);
+        let bad_len = self.b();
+        self.patch_branch(bad_len, self.invalid_entry_label)?;
+
+        self.ldr_u64(X16, CTX, CTX_OFF_BOOK_DISPATCH);
+        // LDR X16, [X16, X17, LSL #3]
+        self.emit(0xF860_7800 | (X17 << 16) | (X16 << 5) | X16);
+        // CBNZ X16, +8
+        self.emit(0xB500_0000 | (2 << 5) | X16);
+        let bad_null = self.b();
+        self.patch_branch(bad_null, self.invalid_entry_label)
+    }
+
     /// Emit fast-path fresh cell pointer resolution into `X16`, calling `RT_OLD_REG` if old/kept.
     /// Input `val_reg` must NOT be `X16` or `X17`.
     fn emit_cell_ptr(&mut self, val_reg: u32) -> Result<(), String> {
@@ -444,6 +467,13 @@ impl Aarch64Asm {
         // ---- OutOfStack exit ----
         self.oos_label = self.here();
         self.mov_imm(X1, VERDICT_OUT_OF_STACK);
+        self.str_u64(X1, CTX, CTX_OFF_VERDICT);
+        self.mov_imm(FL, 0);
+        self.br(EXIT_REG);
+
+        // ---- InvalidEntry exit ----
+        self.invalid_entry_label = self.here();
+        self.mov_imm(X1, VERDICT_INVALID_ENTRY);
         self.str_u64(X1, CTX, CTX_OFF_VERDICT);
         self.mov_imm(FL, 0);
         self.br(EXIT_REG);
@@ -875,9 +905,17 @@ impl Aarch64Asm {
                     for j in 1..=load_args {
                         self.ldr_u64(SLOT_REGS[(j - 1) as usize], FP, 8 * j);
                     }
-                    // Direct BL to target
-                    let call_site = self.bl();
-                    call_patches.push((call_site, file_idx, target));
+                    // Direct BL to local target, or indirect BLR via `ctx.book_dispatch_ptr`
+                    match target {
+                        IrTarget::Local { .. } => {
+                            let call_site = self.bl();
+                            call_patches.push((call_site, file_idx, target));
+                        }
+                        IrTarget::Book(bid) => {
+                            self.emit_load_book_target(bid)?;
+                            self.blr(X16);
+                        }
+                    }
                     // Restore FP, LR, and caller's live slots 1..=min(up, 12)
                     self.sub_imm(FP, FP, 8 * (up as u64));
                     self.ldr_u64(LR, FP, 0);
@@ -890,8 +928,16 @@ impl Aarch64Asm {
                 }
                 IrOp::TailCall { target, work, .. } => {
                     self.emit_spend(work)?;
-                    let jump_site = self.b();
-                    call_patches.push((jump_site, file_idx, target));
+                    match target {
+                        IrTarget::Local { .. } => {
+                            let jump_site = self.b();
+                            call_patches.push((jump_site, file_idx, target));
+                        }
+                        IrTarget::Book(bid) => {
+                            self.emit_load_book_target(bid)?;
+                            self.br(X16);
+                        }
+                    }
                 }
                 IrOp::Ret { slot, work } => {
                     let r = self.load_slot(slot, X0);
@@ -965,9 +1011,7 @@ pub fn compile_aarch64(
                 let (b, u) = file_entries[fi][fun_idx as usize];
                 if unboxed { u } else { b }
             }
-            IrTarget::Book(bid) => *book_entries
-                .get(&bid)
-                .ok_or_else(|| format!("missing book entry @{bid} in aarch64 patch"))?,
+            IrTarget::Book(_) => unreachable!("Book calls dispatch indirectly via JitContext"),
         };
         asm.patch_branch(site, dst)?;
     }

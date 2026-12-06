@@ -714,12 +714,12 @@ fn diff_lean_eval_and_ledger_against_rust_interp_and_jit() {
     } else {
         let bin_path = repo_root.join(".lake/build/bin/kindliad-eval");
         let cli_lean = repo_root.join("Kindliad/Cli.lean");
-        if !bin_path.is_file() && !cli_lean.is_file() {
-            eprintln!(
-                "Note: Kindliad/Cli.lean not yet merged in worktree; skipping live kindliad-eval subprocess run."
-            );
-            return;
-        }
+        assert!(
+            bin_path.is_file() || cli_lean.is_file(),
+            "neither KINDLIAD_EVAL_BIN, {}, nor {} exists",
+            bin_path.display(),
+            cli_lean.display()
+        );
         let needs_build = if !bin_path.is_file() {
             true
         } else if cli_lean.is_file() {
@@ -732,7 +732,7 @@ fn diff_lean_eval_and_ledger_against_rust_interp_and_jit() {
         };
         if needs_build {
             let lake = find_lake_bin()
-                .expect("Kindliad/Cli.lean is present; `lake` must be installed to build kindliad-eval");
+                .expect("`lake` must be installed to build kindliad-eval (or set KINDLIAD_EVAL_BIN)");
             let build_out = Command::new(&lake)
                 .arg("build")
                 .arg("kindliad-eval")

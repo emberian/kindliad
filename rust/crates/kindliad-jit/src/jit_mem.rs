@@ -52,9 +52,12 @@ unsafe extern "C" {
 }
 
 #[inline]
-fn page_align_up(len: usize) -> usize {
+fn page_align_up(len: usize) -> io::Result<usize> {
     let page = 16384usize; // safe multiple of both 4 KiB and 16 KiB pages
-    (len.max(1) + page - 1) & !(page - 1)
+    len.max(1)
+        .checked_add(page - 1)
+        .map(|n| n & !(page - 1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mmap length overflow"))
 }
 
 /// Demand-paged read-write anonymous `mmap` arena (automatically `munmap`ped on drop).
@@ -70,7 +73,7 @@ unsafe impl Send for MmapArena {}
 
 impl MmapArena {
     pub fn new(min_bytes: usize) -> io::Result<Self> {
-        let len = page_align_up(min_bytes);
+        let len = page_align_up(min_bytes)?;
         let raw = unsafe {
             mmap(
                 core::ptr::null_mut(),
@@ -127,7 +130,7 @@ unsafe impl Sync for JitCodeBuffer {}
 impl JitCodeBuffer {
     /// Allocate a W^X-safe executable buffer of at least `min_bytes`.
     pub fn new(min_bytes: usize) -> io::Result<Self> {
-        let cap = page_align_up(min_bytes);
+        let cap = page_align_up(min_bytes)?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let (prot, flags) = (
             PROT_READ | PROT_WRITE | PROT_EXEC,

@@ -406,7 +406,7 @@ impl PeerManager {
         if degree == 0 || candidates.is_empty() {
             return Vec::new();
         }
-        let mut chosen = Vec::with_capacity(degree);
+        let mut chosen = Vec::with_capacity(degree.min(candidates.len()));
         let mut per_subnet: HashMap<SubnetBucket, usize> = HashMap::new();
 
         // (1) Pin non-graylisted trusted anchors first
@@ -769,11 +769,12 @@ impl NodeEndpoint {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
         };
+        let deadline = Instant::now() + Duration::from_millis(500);
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_millis(500)))?;
         stream.set_write_timeout(Some(Duration::from_millis(500)))?;
 
-        let Some((method, path, body)) = read_http_request(&mut stream) else {
+        let Some((method, path, body)) = read_http_request(&mut stream, deadline) else {
             let _ = write_http_json(&mut stream, 400, "Bad Request", r#"{"ok":false,"error":"malformed http request"}"#);
             return Ok(true);
         };
@@ -819,7 +820,8 @@ impl NodeEndpoint {
                             let _ = write_http_json(&mut stream, 200, "OK", &json);
                         }
                         Err(reason) => {
-                            let json = format!("{{\"ok\":false,\"error\":\"{reason}\"}}");
+                            let escaped = json_escape(reason);
+                            let json = format!("{{\"ok\":false,\"error\":\"{escaped}\"}}");
                             let _ = write_http_json(&mut stream, 400, "Bad Request", &json);
                         }
                     },
@@ -838,7 +840,31 @@ impl NodeEndpoint {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+/// Escape a string for safe inclusion inside a JSON string literal (`\\`, `"`, `\n`, `\r`, `\t`,
+/// and `< 0x20` control characters as `\u00XX`).
+pub fn json_escape(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let b = c as u8;
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Option<(String, String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     let hdr_end = loop {
@@ -848,10 +874,17 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
         if buf.len() >= 8192 {
             return None;
         }
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
+        let rem = deadline.checked_duration_since(Instant::now())?;
+        if rem.is_zero() {
             return None;
         }
+        stream.set_read_timeout(Some(rem)).ok()?;
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         buf.extend_from_slice(&chunk[..n]);
     };
 
@@ -874,15 +907,26 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
         return None;
     }
 
-    let body_start = hdr_end + 4;
-    let already = buf.len() - body_start;
-    let mut body = Vec::with_capacity(content_len);
-    body.extend_from_slice(&buf[body_start..body_start + already.min(content_len)]);
-    if body.len() < content_len {
-        let rem = content_len - body.len();
-        let cur = body.len();
-        body.resize(content_len, 0);
-        stream.read_exact(&mut body[cur..cur + rem]).ok()?;
+    let body_start = hdr_end.checked_add(4)?;
+    let already = buf.len().checked_sub(body_start)?;
+    let initial_take = already.min(content_len);
+    let initial_end = body_start.checked_add(initial_take)?;
+    let mut body = Vec::with_capacity(content_len.min(4096));
+    body.extend_from_slice(&buf[body_start..initial_end]);
+    while body.len() < content_len {
+        let rem = deadline.checked_duration_since(Instant::now())?;
+        if rem.is_zero() {
+            return None;
+        }
+        stream.set_read_timeout(Some(rem)).ok()?;
+        let want = (content_len - body.len()).min(chunk.len());
+        let n = match stream.read(&mut chunk[..want]) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        body.extend_from_slice(&chunk[..n]);
     }
     Some((method, path, body))
 }

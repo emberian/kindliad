@@ -110,6 +110,9 @@ pub struct IrFun {
     /// Index in `ops` where the unboxed entry begins (right after shape `Get`s).
     pub unboxed_op_idx: usize,
     pub max_slot: u32,
+    /// Exact upper bound on run-heap cells allocated (`Tup` + `Inj`) along any path before hitting
+    /// a `Pay` / `Call` / `TailCall` / `Ret` / `RetOne` / `Halt` boundary (`<= 65_536`).
+    pub max_unpaid_cells: u32,
     pub ops: Vec<IrOp>,
 }
 
@@ -728,6 +731,45 @@ pub fn lower_file(book: &Book, lf: &LoadedFile, fun_id_base: u32) -> IrFile {
         };
         fl.lower_tree(fdef.tree, path);
 
+        // Linear-time verification of:
+        // 1. `max_unpaid_cells <= 65_536`: `lower_tree` is a loop-free DAG whose leaf arms emit
+        //    straight-line expression ops ending in `Pay`/`Call`/`TailCall`/`Ret`/`RetOne`/`Halt`,
+        //    and each `Tup` or `Inj` (`n <= 16`) allocates at most 1 run cell before a `Pay`.
+        // 2. `max_slot <= 2 * lf.terms.len() + 8`: substantiates D2's slot-per-work stack bound.
+        let mut cur_unpaid: u32 = 0;
+        let mut max_unpaid_cells: u32 = 0;
+        let mut max_alloc_ops: usize = 0;
+        for op in &fl.ops {
+            match op {
+                IrOp::Tup { .. } | IrOp::Inj { .. } => {
+                    max_alloc_ops += 1;
+                    cur_unpaid = cur_unpaid.saturating_add(1);
+                    if cur_unpaid > max_unpaid_cells {
+                        max_unpaid_cells = cur_unpaid;
+                    }
+                }
+                IrOp::Pay { .. }
+                | IrOp::Call { .. }
+                | IrOp::TailCall { .. }
+                | IrOp::Ret { .. }
+                | IrOp::RetOne { .. }
+                | IrOp::Halt { .. } => {
+                    cur_unpaid = 0;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            max_alloc_ops <= 65_536 && max_unpaid_cells <= 65_536,
+            "lower_file unpaid cell bound exceeded: max_alloc_ops={max_alloc_ops}, max_unpaid_cells={max_unpaid_cells}"
+        );
+        debug_assert!(
+            fl.max_slot as usize <= 2 * lf.terms.len() + 8,
+            "lower_file slot bound exceeded: max_slot={}, terms={}",
+            fl.max_slot,
+            lf.terms.len()
+        );
+
         funs.push(IrFun {
             name: fdef.name.clone(),
             fun_id: fun_id_base + idx as u32,
@@ -735,6 +777,7 @@ pub fn lower_file(book: &Book, lf: &LoadedFile, fun_id_base: u32) -> IrFile {
             shape_pairs: pair_count as u32,
             unboxed_op_idx,
             max_slot: fl.max_slot,
+            max_unpaid_cells,
             ops: fl.ops,
         });
     }

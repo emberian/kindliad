@@ -771,7 +771,7 @@ fn diff_and_bench_against_kindelia_c() {
         };\n\
         go : U64 & U64 → U64 = λ! λ+n. λacc. step([0 < n], (n, acc));\n\
         main : U64 → U64 = λn. go(n, 0);\n";
-    let mut book = Book::new();
+    let mut book = Book::with_spec_mode(SpecMode::KindeliaC);
     let body = body_load(&mut book, loop_src).unwrap();
     let last = body.last_fun.unwrap() as usize;
     let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();

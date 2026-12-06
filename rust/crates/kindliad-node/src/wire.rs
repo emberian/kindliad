@@ -72,7 +72,8 @@ impl Tx {
 
     /// Encode full wire bytes (`from | next | fees | work | size | salt | body_len | body | sign`).
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.wire_bytes() as usize);
+        let cap = usize::try_from(self.wire_bytes()).unwrap_or(1128);
+        let mut out = Vec::with_capacity(cap);
         self.push_head(&mut out);
         out.extend_from_slice(&self.sign);
         out
@@ -80,6 +81,9 @@ impl Tx {
 
     /// Decode a transaction from a reader slice, advancing `pos`.
     pub fn decode_from(data: &[u8], pos: &mut usize) -> Option<(Self, Hash)> {
+        if *pos > data.len() {
+            return None;
+        }
         let start = *pos;
         let from = read_hash(data, pos)?;
         let next = read_hash(data, pos)?;
@@ -87,16 +91,15 @@ impl Tx {
         let work = read_u64(data, pos)?;
         let size = read_u64(data, pos)?;
         let salt = read_u64(data, pos)?;
-        let body_len = read_u64(data, pos)? as usize;
-        if *pos + body_len + 1024 > data.len() {
-            return None;
-        }
-        let body = data[*pos..*pos + body_len].to_vec();
-        *pos += body_len;
+        let body_len_u64 = read_u64(data, pos)?;
+        let body_len = usize::try_from(body_len_u64).ok()?;
+        let body_end = pos.checked_add(body_len)?;
+        let tx_end = body_end.checked_add(1024).filter(|&e| e <= data.len())?;
+        let body = data[*pos..body_end].to_vec();
         let mut sign = [0u8; 1024];
-        sign.copy_from_slice(&data[*pos..*pos + 1024]);
-        *pos += 1024;
-        let hash = sha3_256(&data[start..*pos]);
+        sign.copy_from_slice(&data[body_end..tx_end]);
+        *pos = tx_end;
+        let hash = sha3_256(&data[start..tx_end]);
         Some((
             Self {
                 from,
@@ -129,7 +132,7 @@ impl Tx {
 
     /// Network-bound signing digest: `H(start 8 | level 8 | head_before_sign)`.
     pub fn digest(&self, start: u64, level: u32) -> Hash {
-        let mut buf = Vec::with_capacity(16 + 104 + self.body.len());
+        let mut buf = Vec::with_capacity(120usize.saturating_add(self.body.len()));
         buf.extend_from_slice(&start.to_le_bytes());
         buf.extend_from_slice(&(level as u64).to_le_bytes());
         self.push_head(&mut buf);
@@ -148,7 +151,7 @@ impl Tx {
         prefix.extend_from_slice(&self.size.to_le_bytes());
         debug_assert_eq!(prefix.len(), 104);
 
-        let mut suffix = Vec::with_capacity(8 + self.body.len());
+        let mut suffix = Vec::with_capacity(8usize.saturating_add(self.body.len()));
         suffix.extend_from_slice(&(self.body.len() as u64).to_le_bytes());
         suffix.extend_from_slice(&self.body);
 
@@ -197,8 +200,8 @@ impl Head {
         let mut mine = [0u8; 32];
         let mut pack = [0u8; 32];
         prev.copy_from_slice(&data[0..32]);
-        let time = u64::from_le_bytes(data[32..40].try_into().unwrap());
-        let nonc = u64::from_le_bytes(data[40..48].try_into().unwrap());
+        let time = u64::from_le_bytes(data[32..40].try_into().ok()?);
+        let nonc = u64::from_le_bytes(data[40..48].try_into().ok()?);
         mine.copy_from_slice(&data[48..80]);
         pack.copy_from_slice(&data[80..112]);
         Some(Self {
@@ -238,7 +241,8 @@ pub struct Block {
 
 impl Block {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(BLOCK_BYTES as usize + self.txns.len() * 1200);
+        let cap = (BLOCK_BYTES as usize).saturating_add(self.txns.len().saturating_mul(1200));
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&self.prev);
         out.extend_from_slice(&self.time.to_le_bytes());
         out.extend_from_slice(&self.nonc.to_le_bytes());
@@ -265,10 +269,15 @@ impl Block {
         if count > BLOCK_SIZE / TX_BYTES {
             return None;
         }
-        let mut txns = Vec::with_capacity(count as usize);
+        let count_usize = usize::try_from(count).ok()?;
+        let max_by_remaining = data.len().checked_sub(pos)? / (TX_BYTES as usize);
+        if count_usize > max_by_remaining {
+            return None;
+        }
+        let mut txns = Vec::with_capacity(count_usize.min(max_by_remaining));
         let mut sum_work = 0u64;
         let mut sum_size = 0u64;
-        for _ in 0..count {
+        for _ in 0..count_usize {
             let (tx, _) = Tx::decode_from(data, &mut pos)?;
             if tx.work > BLOCK_WORK || tx.size > BLOCK_SIZE {
                 return None;
@@ -435,10 +444,11 @@ impl NetMsg {
             }
             b'n' | b'g' => {
                 let yours = read_u64(data, &mut pos)?;
-                if (data.len() - pos) % 32 != 0 {
+                let rem = data.len().checked_sub(pos)?;
+                if rem % 32 != 0 {
                     return None;
                 }
-                let mut hashes = Vec::new();
+                let mut hashes = Vec::with_capacity((rem / 32).min(256));
                 while pos < data.len() {
                     hashes.push(read_hash(data, &mut pos)?);
                 }
@@ -452,21 +462,20 @@ impl NetMsg {
                 if data.len() % HEAD_BYTES != 0 {
                     return None;
                 }
-                let mut heads = Vec::with_capacity(data.len() / HEAD_BYTES);
+                let mut heads = Vec::with_capacity((data.len() / HEAD_BYTES).min(256));
                 for chunk in data.chunks_exact(HEAD_BYTES) {
                     heads.push(Head::decode(chunk)?);
                 }
                 Some(NetMsg::Heads { heads })
             }
             b'a' => {
-                let mut blocks = Vec::new();
+                let mut blocks = Vec::with_capacity((data.len() / (BLOCK_BYTES as usize)).min(256));
                 while pos < data.len() {
-                    let len = read_u64(data, &mut pos)? as usize;
-                    if pos + len > data.len() {
-                        return None;
-                    }
-                    blocks.push(data[pos..pos + len].to_vec());
-                    pos += len;
+                    let len_u64 = read_u64(data, &mut pos)?;
+                    let len = usize::try_from(len_u64).ok()?;
+                    let end = pos.checked_add(len).filter(|&e| e <= data.len())?;
+                    blocks.push(data[pos..end].to_vec());
+                    pos = end;
                 }
                 Some(NetMsg::Blocks { blocks })
             }
@@ -485,9 +494,12 @@ impl NetMsg {
         }
         let mut packets = Vec::with_capacity(count);
         for i in 0..count {
-            let from = i * CHUNK_MAX;
-            let end = (from + CHUNK_MAX).min(payload.len());
-            let mut pkt = Vec::with_capacity(7 + (end - from));
+            let from = i.checked_mul(CHUNK_MAX)?;
+            let end = from
+                .checked_add(CHUNK_MAX)
+                .map_or(payload.len(), |e| e.min(payload.len()));
+            let chunk_len = end.checked_sub(from)?;
+            let mut pkt = Vec::with_capacity(7usize.saturating_add(chunk_len));
             pkt.push(self.kind());
             pkt.extend_from_slice(&msg_name.to_le_bytes());
             pkt.push(i as u8);
@@ -592,22 +604,27 @@ impl PeerReassembler {
             slot.have_mask = 0;
             slot.last_len = 0;
         }
-        let needed = (count as usize) * CHUNK_MAX;
+        let needed = (count as usize).checked_mul(CHUNK_MAX)?;
         if slot.data.len() < needed {
             slot.data.resize(needed, 0);
         }
-        self.seq += 1;
+        self.seq = self.seq.wrapping_add(1);
         slot.seen_seq = self.seq;
         slot.have_mask |= 1u32 << (index as u32);
-        let off = (index as usize) * CHUNK_MAX;
-        slot.data[off..off + chunk.len()].copy_from_slice(chunk);
+        let off = (index as usize).checked_mul(CHUNK_MAX)?;
+        let end = off.checked_add(chunk.len())?;
+        if end > slot.data.len() {
+            return None;
+        }
+        slot.data[off..end].copy_from_slice(chunk);
         if index + 1 == count {
             slot.last_len = chunk.len();
         }
         let full_mask = ((1u64 << (count as u32)) - 1) as u32;
         if slot.have_mask == full_mask {
-            let total_len = ((count as usize) - 1) * CHUNK_MAX + slot.last_len;
-            let out = slot.data[..total_len].to_vec();
+            let prefix_len = ((count as usize) - 1).checked_mul(CHUNK_MAX)?;
+            let total_len = prefix_len.checked_add(slot.last_len)?;
+            let out = slot.data.get(..total_len)?.to_vec();
             slot.count = 0;
             slot.seen_seq = 0;
             slot.data = Vec::new();
@@ -620,21 +637,131 @@ impl PeerReassembler {
 
 #[inline]
 fn read_u64(data: &[u8], pos: &mut usize) -> Option<u64> {
-    if *pos + 8 > data.len() {
-        return None;
-    }
-    let v = u64::from_le_bytes(data[*pos..*pos + 8].try_into().unwrap());
-    *pos += 8;
+    let end = pos.checked_add(8).filter(|&e| e <= data.len())?;
+    let v = u64::from_le_bytes(data[*pos..end].try_into().ok()?);
+    *pos = end;
     Some(v)
 }
 
 #[inline]
 fn read_hash(data: &[u8], pos: &mut usize) -> Option<Hash> {
-    if *pos + 32 > data.len() {
-        return None;
-    }
+    let end = pos.checked_add(32).filter(|&e| e <= data.len())?;
     let mut h = [0u8; 32];
-    h.copy_from_slice(&data[*pos..*pos + 32]);
-    *pos += 32;
+    h.copy_from_slice(&data[*pos..end]);
+    *pos = end;
     Some(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adversarial_overflow_lengths_never_panic_across_wire_decoders() {
+        let adversarial_lengths: [u64; 8] = [
+            u64::MAX,
+            u64::MAX - 7,
+            u64::MAX - 8,
+            u64::MAX - 1023,
+            u64::MAX - 1024,
+            u64::MAX - 1128,
+            (usize::MAX - 4) as u64,
+            (usize::MAX / 2) as u64,
+        ];
+
+        // 1. NetMsg::Blocks (`b'a'`) with wrapping 64-bit length prefixes
+        for &bad_len in &adversarial_lengths {
+            let mut payload = Vec::with_capacity(24);
+            payload.extend_from_slice(&bad_len.to_le_bytes());
+            assert!(
+                NetMsg::decode_payload(b'a', &payload).is_none(),
+                "NetMsg::Blocks must reject 8-byte payload with len={bad_len:#x}"
+            );
+            payload.extend_from_slice(&[0xAAu8; 16]);
+            assert!(
+                NetMsg::decode_payload(b'a', &payload).is_none(),
+                "NetMsg::Blocks must reject 24-byte payload with len={bad_len:#x}"
+            );
+
+            // Also test through single-packet PeerReassembler (`count == 1`, pre-handshake path!)
+            let mut pkt = vec![b'a', 1, 0, 0, 0, 0, 1];
+            pkt.extend_from_slice(&bad_len.to_le_bytes());
+            let mut reasm = PeerReassembler::new();
+            let (kind, assembled) = reasm.ingest(&pkt, false).expect("single packet reassembles");
+            assert!(NetMsg::decode_payload(kind, &assembled).is_none());
+        }
+
+        // 2. Tx::decode_from / Tx::decode_exact with adversarial `body_len` and near-MAX `pos`
+        for &bad_body_len in &adversarial_lengths {
+            let mut raw = Vec::with_capacity(1200);
+            raw.extend_from_slice(&[0x11u8; 32]); // from
+            raw.extend_from_slice(&[0x22u8; 32]); // next
+            raw.extend_from_slice(&0u64.to_le_bytes()); // fees
+            raw.extend_from_slice(&0u64.to_le_bytes()); // work
+            raw.extend_from_slice(&TX_BYTES.to_le_bytes()); // size
+            raw.extend_from_slice(&0u64.to_le_bytes()); // salt
+            raw.extend_from_slice(&bad_body_len.to_le_bytes()); // body_len
+            raw.extend_from_slice(&[0x33u8; 1024]); // sign-sized tail
+            assert!(
+                Tx::decode_exact(&raw).is_none(),
+                "Tx::decode_exact must reject body_len={bad_body_len:#x}"
+            );
+            let mut pos = 0usize;
+            assert!(Tx::decode_from(&raw, &mut pos).is_none());
+        }
+
+        for near_max_pos in [usize::MAX, usize::MAX - 1, usize::MAX - 7, usize::MAX - 31] {
+            let mut p1 = near_max_pos;
+            assert!(read_u64(&[0u8; 64], &mut p1).is_none());
+            let mut p2 = near_max_pos;
+            assert!(read_hash(&[0u8; 64], &mut p2).is_none());
+            let mut p3 = near_max_pos;
+            assert!(Tx::decode_from(&[0u8; 1200], &mut p3).is_none());
+        }
+
+        // 3. Block::decode with huge `tx_count` (`u64::MAX`, `usize::MAX`, and count > remaining bytes)
+        for &bad_count in &[
+            u64::MAX,
+            u64::MAX - 7,
+            (usize::MAX - 4) as u64,
+            1_000_000u64,
+            14u64, // <= BLOCK_SIZE / TX_BYTES (14), yet data has 0 tx bytes!
+            1u64,  // claims 1 tx in an 88-byte empty block!
+        ] {
+            let mut blk_bytes = Vec::with_capacity(88);
+            blk_bytes.extend_from_slice(&[0u8; 32]); // prev
+            blk_bytes.extend_from_slice(&0u64.to_le_bytes()); // time
+            blk_bytes.extend_from_slice(&0u64.to_le_bytes()); // nonc
+            blk_bytes.extend_from_slice(&[0u8; 32]); // mine
+            blk_bytes.extend_from_slice(&bad_count.to_le_bytes()); // count
+            assert_eq!(blk_bytes.len(), BLOCK_BYTES as usize);
+            assert!(
+                Block::decode(&blk_bytes).is_none(),
+                "Block::decode must reject count={bad_count:#x} on 88-byte buffer without panic"
+            );
+        }
+
+        // 4. Block::decode where single Tx has overflowing `body_len` inside valid-sized block buffer
+        for &bad_body_len in &adversarial_lengths {
+            let mut blk_bytes = Vec::with_capacity(88 + 1128);
+            blk_bytes.extend_from_slice(&[0u8; 32]); // prev
+            blk_bytes.extend_from_slice(&0u64.to_le_bytes()); // time
+            blk_bytes.extend_from_slice(&0u64.to_le_bytes()); // nonc
+            blk_bytes.extend_from_slice(&[0u8; 32]); // mine
+            blk_bytes.extend_from_slice(&1u64.to_le_bytes()); // count = 1
+            blk_bytes.extend_from_slice(&[0x11u8; 64]); // from + next
+            blk_bytes.extend_from_slice(&[0u8; 32]); // fees, work, size, salt
+            blk_bytes.extend_from_slice(&bad_body_len.to_le_bytes());
+            blk_bytes.extend_from_slice(&[0u8; 1024]);
+            assert!(Block::decode(&blk_bytes).is_none());
+        }
+
+        // 5. NetMsg `b'n'`, `b'g'`, `b'd'` truncated / unaligned buffers
+        for kind in [b'n', b'g', b'd', b'h', b'p'] {
+            for len in [0usize, 1, 7, 8, 9, 31, 33, 47, 49, 111, 113] {
+                let buf = vec![0u8; len];
+                let _ = NetMsg::decode_payload(kind, &buf);
+            }
+        }
+    }
 }

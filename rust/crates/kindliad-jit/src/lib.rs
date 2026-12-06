@@ -13,7 +13,7 @@ pub mod runtime;
 pub mod types;
 
 pub use interp::eval_function;
-pub use jit::CompiledJit;
+pub use jit::{CompiledJit, IncrementalJit};
 pub use kindliad_sha3::SpecMode;
 pub use parser::{
     body_load, body_load_bytes, body_load_bytes_with_mode, body_load_with_mode, book_load,
@@ -968,5 +968,98 @@ mod tests {
         let (vi_d21, vj_d21) = run_both(&deep_sp_src, 10, 1000);
         assert_eq!(vi_d21, vj_d21);
         assert!(matches!(vj_d21, Verdict::Ok { value: 30, .. }));
+    }
+
+    #[test]
+    fn incremental_jit_indirect_book_dispatch_no_arm_and_invalid_entry() {
+        let mut book = Book::new();
+        // File 0 (@0): tail-recursive helper + base op
+        assert_eq!(
+            book_load(&mut book, "add10 : U64 → U64 = λx. [x + 10];\n").unwrap(),
+            1
+        );
+        // File 1 (@1): calls @0 non-tail AND tail-calls local helper
+        assert_eq!(
+            book_load(
+                &mut book,
+                "mul2 : U64 → U64 = λx. [x * 2];\n\
+                 step1 : U64 → U64 = λx. mul2(@0(x));\n"
+            )
+            .unwrap(),
+            2
+        );
+        // File 2 (@3): tail-calls @2 (`step1`) and also has a partial-match function (@4)
+        assert_eq!(
+            book_load(
+                &mut book,
+                "chain_tail : U64 → U64 = λx. @2([x + 3]);\n\
+                 partial_in_file2 : (⊤ | ⊤) → U64 = λ{ +: λ$ 99; };\n"
+            )
+            .unwrap(),
+            2
+        );
+
+        let body_src = "\
+            call_chain : U64 → U64 = λ+x. [@3(x) + @0(x)];\n\
+            trigger_no_arm : U64 → U64 = λx. @4([x == 12345]);\n";
+        let body = body_load(&mut book, body_src).unwrap();
+
+        let mut inc = IncrementalJit::new();
+        inc.ensure_body_compiled(&book, &body).unwrap();
+        assert_eq!(inc.body_compile_count, 1);
+
+        // 1. Before reaching File 0..2, calling @3 via body must return Verdict::InvalidEntry cleanly!
+        let mut heap = Heap::with_run_capacity(4096, 16384);
+        assert_eq!(
+            inc.run_body(0, 5, &mut heap, 10_000, 10_000),
+            Verdict::InvalidEntry,
+            "calling unreached @3 with empty dispatch slot must yield InvalidEntry"
+        );
+
+        // 2. Incrementally compile File 2 ONLY (leaving @0/@2 uncompiled) -> @3 jumps to @2 which is 0 -> InvalidEntry!
+        inc.ensure_book_file_compiled(&book, 2).unwrap();
+        assert_eq!(inc.book_file_compile_count, 1);
+        assert_eq!(
+            inc.run_body(0, 5, &mut heap, 10_000, 10_000),
+            Verdict::InvalidEntry,
+            "calling @3 whose transitive target @2 is uncompiled must yield InvalidEntry"
+        );
+
+        // 3. Compile File 0 and File 1 incrementally (each compiled at most once!)
+        inc.ensure_book_file_compiled(&book, 0).unwrap();
+        inc.ensure_book_file_compiled(&book, 1).unwrap();
+        // Idempotent re-calls must NOT recompile!
+        inc.ensure_body_compiled(&book, &body).unwrap();
+        inc.ensure_book_file_compiled(&book, 0).unwrap();
+        inc.ensure_book_file_compiled(&book, 1).unwrap();
+        inc.ensure_book_file_compiled(&book, 2).unwrap();
+        assert_eq!(inc.body_compile_count, 1);
+        assert_eq!(inc.book_file_compile_count, 3);
+
+        // 4. Execute `call_chain(5)` = ((5 + 3 + 10) * 2) + (5 + 10) = 36 + 15 = 51; verify exact parity!
+        let mut heap_j = Heap::with_run_capacity(4096, 16384);
+        let mut heap_i = Heap::with_run_capacity(4096, 16384);
+        let vj = inc.run_body(0, 5, &mut heap_j, 10_000, 10_000);
+        let vi = eval_function(&book, Some(&body), None, Some(0), Some(5), &mut heap_i, 10_000, 10_000);
+        assert_eq!(vi, vj);
+        assert!(matches!(vj, Verdict::Ok { value: 51, .. }));
+
+        // Direct `run_book` on @3(5) = 36 also matches Interpreter!
+        let vj_b = inc.run_book(3, 5, &mut heap_j, 10_000, 10_000);
+        let vi_b = eval_function(&book, Some(&body), Some(3), None, Some(5), &mut heap_i, 10_000, 10_000);
+        assert_eq!(vi_b, vj_b);
+        assert!(matches!(vj_b, Verdict::Ok { value: 36, .. }));
+
+        // 5. `NoArm` inside independently compiled File 2 must report exact `partial_in_file2` name!
+        let vj_na = inc.run_body(1, 0, &mut heap_j, 10_000, 10_000);
+        let vi_na = eval_function(&book, Some(&body), None, Some(1), Some(0), &mut heap_i, 10_000, 10_000);
+        assert_eq!(vi_na, vj_na);
+        assert_eq!(
+            vj_na,
+            Verdict::NoArm {
+                fun_name: "partial_in_file2".to_string(),
+                side: 0,
+            }
+        );
     }
 }

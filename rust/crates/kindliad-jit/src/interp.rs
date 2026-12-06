@@ -8,9 +8,9 @@ use crate::check::head_walk;
 use crate::runtime::{val_peel, val_wrap, Heap, Val, Verdict, FULL, HIGH, MAX_RUN_CELLS, UNIT};
 use crate::types::{Book, CallTarget, LoadedFile, Op, TermKind, TypeNode, TypeTag, VarMark};
 
-/// Maximum explicit call-frame depth (`> BLOCK_WORK = 2^28`, so `OutOfStack` is unreachable
-/// within consensus block work per `DIVERGENCE.md` D2).
-const MAX_CALL_DEPTH: usize = (1usize << 28) + 4096;
+/// Safe host-heap ceiling on active non-tail `Frame` boxes in the AST reference interpreter
+/// (`1 << 20` = 1,048,576 active frames, additionally bounded by `heap.flow_cap_words / 4`).
+const MAX_CALL_DEPTH: usize = 1usize << 20;
 
 #[derive(Clone, Copy)]
 enum FileRef {
@@ -143,6 +143,10 @@ pub fn eval_function(
         }
     };
 
+    let max_call_depth = (heap.flow_cap_words / 4).min(MAX_CALL_DEPTH);
+    if max_call_depth == 0 {
+        return Verdict::OutOfStack;
+    }
     let mut frame = Frame {
         file: init_file,
         fun_idx: init_fun,
@@ -151,6 +155,7 @@ pub fn eval_function(
         conts: Vec::new(),
     };
     let mut call_depth: usize = 1;
+    let mut slots: Vec<Val> = Vec::new();
 
     // Initial boxed entry arguments
     let mut entry_vals: Vec<Val> = match arg {
@@ -170,8 +175,15 @@ pub fn eval_function(
             (vec![1], Vec::new(), Vec::new(), 0)
         };
 
-        // Slot storage for pattern matching (`1`-indexed slots like `nanobend.c`)
-        let mut slots: Vec<Val> = vec![0; (2 * pair_count + 2).max(entry_vals.len() + 1)];
+        // Slot storage for pattern matching (`1`-indexed slots like `nanobend.c`), bounded to
+        // actual entry + `Get` slot usage without retaining bloated tail-call capacity.
+        let init_slots_len = (2 * pair_count + 2).max(entry_vals.len() + 1);
+        slots.clear();
+        slots.resize(init_slots_len, 0);
+        let max_slot_cap = (2 * lf.terms.len() + 8).max(init_slots_len);
+        if slots.capacity() > max_slot_cap * 2 {
+            slots.shrink_to(max_slot_cap);
+        }
         if entry_unboxed {
             for (i, &v) in entry_vals.iter().enumerate() {
                 slots[i + 1] = v;
@@ -583,7 +595,7 @@ pub fn eval_function(
                             continue 'enter_fn;
                         } else {
                             call_depth += 1;
-                            if call_depth > MAX_CALL_DEPTH {
+                            if call_depth > max_call_depth {
                                 return Verdict::OutOfStack;
                             }
                             let caller = std::mem::replace(
@@ -741,7 +753,7 @@ pub fn eval_function(
                             continue 'enter_fn;
                         } else {
                             call_depth += 1;
-                            if call_depth > MAX_CALL_DEPTH {
+                            if call_depth > max_call_depth {
                                 return Verdict::OutOfStack;
                             }
                             let caller = std::mem::replace(

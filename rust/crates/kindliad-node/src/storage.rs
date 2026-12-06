@@ -197,20 +197,30 @@ impl BlockStore {
 
         let mut pos = 8u64;
         let mut blocks = Vec::new();
-        while pos + 8 <= total_len {
+        while pos.checked_add(8).is_some_and(|end| end <= total_len) {
             let mut len_buf = [0u8; 8];
             if file.read_exact(&mut len_buf).is_err() {
                 break;
             }
             let blen = u64::from_le_bytes(len_buf);
             // Sanity bound: a Kindelia block is at most BLOCK_BYTES + BLOCK_SIZE (16,472 bytes)
+            let Some(record_end) = pos
+                .checked_add(8)
+                .and_then(|p| p.checked_add(blen))
+                .and_then(|p| p.checked_add(8))
+            else {
+                break;
+            };
             if blen < BLOCK_BYTES
                 || blen > BLOCK_BYTES + BLOCK_SIZE
-                || pos + 8 + blen + 8 > total_len
+                || record_end > total_len
             {
                 break;
             }
-            let mut raw = vec![0u8; blen as usize];
+            let Ok(blen_usize) = usize::try_from(blen) else {
+                break;
+            };
+            let mut raw = vec![0u8; blen_usize];
             if file.read_exact(&mut raw).is_err() {
                 break;
             }
@@ -223,10 +233,10 @@ impl BlockStore {
                 break;
             }
             blocks.push(raw);
-            pos += 8 + blen + 8;
+            pos = record_end;
         }
 
-        let truncated = total_len - pos;
+        let truncated = total_len.saturating_sub(pos);
         if truncated > 0 {
             file.set_len(pos)?;
             full_fsync(&file)?;
@@ -283,14 +293,21 @@ impl BlockStore {
 
     /// Append one block record durably (`F_FULLFSYNC` / `fdatasync`).
     pub fn append_block(&mut self, raw: &[u8]) -> io::Result<()> {
-        let len_le = (raw.len() as u64).to_le_bytes();
+        let raw_len_u64 = raw.len() as u64;
+        let added = 16u64.checked_add(raw_len_u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "block record length overflow")
+        })?;
+        let new_valid_len = self.valid_len.checked_add(added).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "block store offset overflow")
+        })?;
+        let len_le = raw_len_u64.to_le_bytes();
         let csum = record_checksum(raw);
         self.file.seek(SeekFrom::Start(self.valid_len))?;
         self.file.write_all(&len_le)?;
         self.file.write_all(raw)?;
         self.file.write_all(&csum)?;
         full_fsync(&self.file)?;
-        self.valid_len += 8 + raw.len() as u64 + 8;
+        self.valid_len = new_valid_len;
         Ok(())
     }
 
@@ -305,7 +322,7 @@ fn record_checksum(raw: &[u8]) -> [u8; 8] {
 }
 
 fn tx_log_checksum(idx: u64, raw: &[u8]) -> [u8; 8] {
-    let mut buf = Vec::with_capacity(8 + raw.len());
+    let mut buf = Vec::with_capacity(8usize.saturating_add(raw.len()));
     buf.extend_from_slice(&idx.to_le_bytes());
     buf.extend_from_slice(raw);
     let h = sha3_256(&buf);
@@ -474,27 +491,48 @@ impl WalletLatch {
         let mut latched_log: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut pos = 88usize;
         while pos < all.len() {
-            if pos + 24 > all.len() {
+            let Some(min_end) = pos.checked_add(24) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated wallet signed-tx log record",
+                ));
+            };
+            if min_end > all.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "truncated wallet signed-tx log record",
                 ));
             }
-            let idx = u64::from_le_bytes(all[pos..pos + 8].try_into().unwrap());
-            let tlen = u64::from_le_bytes(all[pos + 8..pos + 16].try_into().unwrap());
-            if tlen < TX_BYTES
-                || tlen > BLOCK_SIZE
-                || pos + 16 + (tlen as usize) + 8 > all.len()
-            {
+            let mid = pos + 8;
+            let raw_start = pos + 16;
+            let idx = u64::from_le_bytes(all[pos..mid].try_into().unwrap());
+            let tlen = u64::from_le_bytes(all[mid..raw_start].try_into().unwrap());
+            let Ok(tlen_usize) = usize::try_from(tlen) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid wallet signed-tx log length",
+                ));
+            };
+            let Some(raw_end) = raw_start.checked_add(tlen_usize) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid wallet signed-tx log length",
+                ));
+            };
+            let Some(rec_end) = raw_end.checked_add(8) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid wallet signed-tx log length",
+                ));
+            };
+            if tlen < TX_BYTES || tlen > BLOCK_SIZE || rec_end > all.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid wallet signed-tx log length",
                 ));
             }
-            let raw_start = pos + 16;
-            let raw_end = raw_start + (tlen as usize);
             let raw = all[raw_start..raw_end].to_vec();
-            let csum: [u8; 8] = all[raw_end..raw_end + 8].try_into().unwrap();
+            let csum: [u8; 8] = all[raw_end..rec_end].try_into().unwrap();
             if csum != tx_log_checksum(idx, &raw)
                 || Tx::decode_exact(&raw).is_none()
                 || idx >= next_index
@@ -506,7 +544,7 @@ impl WalletLatch {
                 ));
             }
             latched_log.push((idx, raw));
-            pos = raw_end + 8;
+            pos = rec_end;
         }
 
         Ok(Self {
@@ -558,7 +596,9 @@ impl WalletLatch {
         tmp_name.push(".tmp");
         let tmp_path: PathBuf = tmp_name.into();
 
-        let mut out = Vec::with_capacity(88 + self.latched_log.len() * 1200);
+        let mut out = Vec::with_capacity(
+            88usize.saturating_add(self.latched_log.len().saturating_mul(1200)),
+        );
         let mut hdr = [0u8; 88];
         hdr[0..8].copy_from_slice(WALLET_STATE_MAGIC);
         hdr[8..16].copy_from_slice(&self.seal);
