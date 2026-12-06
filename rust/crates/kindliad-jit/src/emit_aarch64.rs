@@ -378,16 +378,22 @@ impl Aarch64Asm {
         }
     }
 
-    /// Emit `FL -= work` with 26-bit (±128 MiB) branch to shared `OutOfWork` exit.
+    /// Emit `FL -= work` with direct not-taken 19-bit `b.lo` when within ±1 MiB, falling back
+    /// to `b.hs +8; b oow_label` (26-bit ±128 MiB) for >1 MiB multi-file code units.
     fn emit_spend(&mut self, work: u64) -> Result<(), String> {
         if work == 0 {
             return Ok(());
         }
         self.subs_imm(FL, FL, work);
-        // `b.hs +8` skips the 26-bit unconditional `b oow_label` on the fast non-underflow path.
-        self.emit(0x5400_0000 | (2 << 5) | COND_HS);
-        let br = self.b();
-        self.patch_branch(br, self.oow_label)
+        let diff = (self.oow_label as isize - self.here() as isize) >> 2;
+        if (-(1isize << 18)..(1isize << 18)).contains(&diff) {
+            let br = self.b_cond(COND_LO);
+            self.patch_branch(br, self.oow_label)
+        } else {
+            self.emit(0x5400_0000 | (2 << 5) | COND_HS);
+            let br = self.b();
+            self.patch_branch(br, self.oow_label)
+        }
     }
 
     /// Resolve `IrTarget::Book(bid)` into `X16` via `ctx.book_dispatch_ptr` / `ctx.book_dispatch_len`,
@@ -881,6 +887,9 @@ impl Aarch64Asm {
                 }
                 IrOp::Pay { work } => {
                     self.emit_spend(work)?;
+                }
+                IrOp::BumpCells { cells } => {
+                    self.add_imm(BP, BP, 2 * (cells as u64));
                 }
                 IrOp::Call {
                     target,

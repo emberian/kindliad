@@ -1009,6 +1009,9 @@ impl X86Asm {
                 IrOp::Pay { work } => {
                     self.emit_spend(work)?;
                 }
+                IrOp::BumpCells { cells } => {
+                    self.add_imm(R15, (2 * cells) as i32);
+                }
                 IrOp::Call {
                     target,
                     up,

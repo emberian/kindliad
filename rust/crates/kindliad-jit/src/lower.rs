@@ -73,6 +73,8 @@ pub enum IrOp {
     },
     /// Charge `work` interactions from `FL` (or exit `OutOfWork`).
     Pay { work: u64 },
+    /// Advance `BP` (`run_born`) by `cells` virtual unboxed spine pairs (`2 * cells` words).
+    BumpCells { cells: u32 },
     /// Non-tail call: child frame starts at `up` slots above current `FP`, with `arity` argument
     /// slots already placed at `up + 1 ..= up + arity`; store return value into `ret_slot`.
     Call {
@@ -352,27 +354,25 @@ impl<'a> FunLower<'a> {
             p.way = up;
         }
 
-        let unbox_plan = if self.book.spec_mode == crate::SpecMode::KindeliaC {
-            match target {
-                CallTarget::Local(fid) if arg != 0 => {
-                    let shape = &self.lf.funs[fid as usize].shape;
-                    if shape.pair_count() > 0 {
-                        head_walk(shape, &self.lf.terms, Some(arg))
-                    } else {
-                        None
-                    }
+        let unbox_plan = match target {
+            CallTarget::Local(fid) if arg != 0 => {
+                let shape = &self.lf.funs[fid as usize].shape;
+                if shape.pair_count() > 0 {
+                    head_walk(shape, &self.lf.terms, Some(arg))
+                } else {
+                    None
                 }
-                _ => None,
             }
-        } else {
-            None
+            _ => None,
         };
 
         let (ir_target, pair_count, arity, mut src_slots): (IrTarget, usize, u32, Vec<u32>) =
             if let Some((at, of, _pair_slots, pc)) = unbox_plan {
                 let ar = (2 * pc + 1) as u32;
                 let mut src: Vec<u32> = (0..ar).map(|i| up + 1 + i).collect();
-                p.itrs += (pc as u64) + u64::from(!tail);
+                if self.book.spec_mode == crate::SpecMode::KindeliaC {
+                    p.itrs += (pc as u64) + u64::from(!tail);
+                }
                 // Evaluate all parts in left-to-right order (including the last)
                 let last_idx = at.len() - 1;
                 for i in 0..last_idx {
@@ -387,6 +387,9 @@ impl<'a> FunLower<'a> {
                 if at[last_idx] != 0 {
                     src[(at[last_idx] - 1) as usize] = self.lower_term(of[last_idx], p);
                 }
+                if self.book.spec_mode == crate::SpecMode::Kindliad {
+                    p.itrs += (pc as u64) + u64::from(!tail);
+                }
                 let CallTarget::Local(fid) = target else { unreachable!() };
                 (
                     IrTarget::Local {
@@ -398,7 +401,9 @@ impl<'a> FunLower<'a> {
                     src,
                 )
             } else {
-                p.itrs += u64::from(!tail);
+                if self.book.spec_mode == crate::SpecMode::KindeliaC {
+                    p.itrs += u64::from(!tail);
+                }
                 let ir_t = match target {
                     CallTarget::Local(fid) => IrTarget::Local {
                         fun_idx: fid,
@@ -408,12 +413,18 @@ impl<'a> FunLower<'a> {
                 };
                 if arg != 0 {
                     let s = self.lower_term(arg, p);
+                    if self.book.spec_mode == crate::SpecMode::Kindliad {
+                        p.itrs += u64::from(!tail);
+                    }
                     if p.top <= up + 1 {
                         p.top = up + 2;
                         self.note_slot(p.top);
                     }
                     (ir_t, 0, 1, vec![s])
                 } else {
+                    if self.book.spec_mode == crate::SpecMode::Kindliad {
+                        p.itrs += u64::from(!tail);
+                    }
                     if p.top <= up + 1 {
                         p.top = up + 2;
                         self.note_slot(p.top);
@@ -421,7 +432,6 @@ impl<'a> FunLower<'a> {
                     (ir_t, 0, 0, Vec::new())
                 }
             };
-        let _ = pair_count;
 
         Self::drop_free_slots_above(p, p.way, mark_len);
         p.way = old_way;
@@ -432,6 +442,15 @@ impl<'a> FunLower<'a> {
         self.note_slot(up + arity);
 
         if tail {
+            if self.book.spec_mode == crate::SpecMode::Kindliad && pair_count > 0 {
+                if p.itrs > 0 {
+                    self.ops.push(IrOp::Pay { work: p.itrs });
+                    p.itrs = 0;
+                }
+                self.ops.push(IrOp::BumpCells {
+                    cells: pair_count as u32,
+                });
+            }
             self.ops.push(IrOp::TailCall {
                 target: ir_target,
                 work: p.itrs,
@@ -443,6 +462,11 @@ impl<'a> FunLower<'a> {
             if p.itrs > 0 {
                 self.ops.push(IrOp::Pay { work: p.itrs });
                 p.itrs = 0;
+            }
+            if self.book.spec_mode == crate::SpecMode::Kindliad && pair_count > 0 {
+                self.ops.push(IrOp::BumpCells {
+                    cells: pair_count as u32,
+                });
             }
             let ret_slot = up + 1;
             self.note_slot(ret_slot);
@@ -684,11 +708,7 @@ impl<'a> FunLower<'a> {
 pub fn lower_file(book: &Book, lf: &LoadedFile, fun_id_base: u32) -> IrFile {
     let mut funs = Vec::with_capacity(lf.funs.len());
     for (idx, fdef) in lf.funs.iter().enumerate() {
-        let (at, _of, pair_slots, pair_count) = if book.spec_mode == crate::SpecMode::KindeliaC {
-            head_walk(&fdef.shape, &lf.terms, None).unwrap()
-        } else {
-            (vec![1], Vec::new(), Vec::new(), 0)
-        };
+        let (at, _of, pair_slots, pair_count) = head_walk(&fdef.shape, &lf.terms, None).unwrap();
         let n = 2 * pair_count;
         let mut fl = FunLower {
             book,
@@ -744,6 +764,13 @@ pub fn lower_file(book: &Book, lf: &LoadedFile, fun_id_base: u32) -> IrFile {
                 IrOp::Tup { .. } | IrOp::Inj { .. } => {
                     max_alloc_ops += 1;
                     cur_unpaid = cur_unpaid.saturating_add(1);
+                    if cur_unpaid > max_unpaid_cells {
+                        max_unpaid_cells = cur_unpaid;
+                    }
+                }
+                IrOp::BumpCells { cells } => {
+                    max_alloc_ops += *cells as usize;
+                    cur_unpaid = cur_unpaid.saturating_add(*cells);
                     if cur_unpaid > max_unpaid_cells {
                         max_unpaid_cells = cur_unpaid;
                     }

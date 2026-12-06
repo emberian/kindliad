@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use kindliad_sha3::SpecMode;
 
-use crate::check::{check_file_with_mode, compute_head_shape};
+use crate::check::{check_file_with_mode, compute_head_shape_with_mode};
 use crate::types::{
     Book, BookDef, BookFile, CallTarget, FunDef, HeadShape, LoadedFile, Op, Term, TermKind,
     TypeNode, TypeTag, VarMark, BODY_TYPE_BIT, FILE_MOST,
@@ -646,7 +646,13 @@ pub fn book_load_bytes_with_mode(
         };
         check_file_with_mode(p.book, &mut loaded, false, types_from, mode)?;
         for f in &mut loaded.funs {
-            f.shape = compute_head_shape(&loaded.terms, f.tree);
+            f.shape = compute_head_shape_with_mode(
+                p.book,
+                &loaded.body_types,
+                &loaded.terms,
+                f.tree,
+                mode,
+            );
         }
         let file_idx = p.book.files.len() as u32;
         for (name, alias_type, fun_idx) in pending_defs {
@@ -758,7 +764,13 @@ pub fn body_load_bytes_with_mode(
     };
     check_file_with_mode(p.book, &mut loaded, true, 0, mode)?;
     for f in &mut loaded.funs {
-        f.shape = compute_head_shape(&loaded.terms, f.tree);
+        f.shape = compute_head_shape_with_mode(
+            p.book,
+            &loaded.body_types,
+            &loaded.terms,
+            f.tree,
+            mode,
+        );
     }
     Ok(loaded)
 }

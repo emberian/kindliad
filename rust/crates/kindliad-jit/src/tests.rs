@@ -1,0 +1,1178 @@
+use super::*;
+use std::collections::HashSet;
+use std::time::Instant;
+
+fn run_both(src: &str, arg: Val, fuel: u64) -> (Verdict, Verdict) {
+    let mut book = Book::new();
+    let body = body_load(&mut book, src).expect("body_load failed");
+    let last = body.last_fun.expect("no last fun") as usize;
+
+    let mut heap_i = Heap::new();
+    let vi = eval_function(
+        &book,
+        Some(&body),
+        None,
+        Some(last),
+        if body.funs[last].arg_type != 0 {
+            Some(arg)
+        } else {
+            None
+        },
+        &mut heap_i,
+        fuel,
+        fuel,
+    );
+
+    let mut heap_j = Heap::new();
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).expect("jit compile failed");
+    let entry = jit.body_entry_offset(last).unwrap();
+    let vj = jit.run(entry, arg, &mut heap_j, fuel, fuel);
+
+    // Also ensure both architectures emit cleanly in 1 pass
+    let (arm_bytes, x86_bytes) = jit::compile_both_arches_for_test(&book, &body);
+    assert!(!arm_bytes.is_empty());
+    assert!(!x86_bytes.is_empty());
+
+    (vi, vj)
+}
+
+#[test]
+fn parity_all_13_u64_ops_and_edge_cases() {
+    let cases: &[(&str, u64, u64)] = &[
+        ("f : U64 → U64 = λx. [x + 17];", 25, 42),
+        ("f : U64 → U64 = λx. [x - 10];", 3, 3u64.wrapping_sub(10)),
+        ("f : U64 → U64 = λx. [x * 13];", 7, 91),
+        (
+            "f : U64 → U64 = λx. [x *^ 0xffffffffffffffff];",
+            0x8000_0000_0000_0000,
+            (((0x8000_0000_0000_0000u128) * (u64::MAX as u128)) >> 64) as u64,
+        ),
+        ("f : U64 → U64 = λx. [x / 0];", 12345, 0),
+        ("f : U64 → U64 = λx. [x / 7];", 100, 14),
+        ("f : U64 → U64 = λx. [x % 0];", 12345, 0),
+        ("f : U64 → U64 = λx. [x % 7];", 100, 2),
+        ("f : U64 → U64 = λx. [x & 0x0f0f];", 0x1234, 0x0204),
+        ("f : U64 → U64 = λx. [x | 0x0f00];", 0x1034, 0x1f34),
+        ("f : U64 → U64 = λx. [x ^ 0xffff];", 0x1234, 0xedcb),
+        ("f : U64 → U64 = λx. [x << 64];", 1, 0),
+        ("f : U64 → U64 = λx. [x << 100];", 1, 0),
+        ("f : U64 → U64 = λx. [x << 5];", 3, 96),
+        ("f : U64 → U64 = λx. [x >> 64];", u64::MAX, 0),
+        ("f : U64 → U64 = λx. [x >> 4];", 0x1230, 0x123),
+        // Variable-shift edge cases (both operands non-literal)
+        (
+            "g : U64 & U64 → U64 = λ! λa. λb. [a << b]; f : U64 → U64 = λx. g(1, x);",
+            64,
+            0,
+        ),
+        (
+            "g : U64 & U64 → U64 = λ! λa. λb. [a >> b]; f : U64 → U64 = λx. g(0xff, x);",
+            64,
+            0,
+        ),
+        (
+            "g : U64 & U64 → U64 = λ! λa. λb. [a % b]; f : U64 → U64 = λx. g(99, x);",
+            0,
+            0,
+        ),
+        (
+            "g : U64 & U64 → U64 = λ! λa. λb. [a / b]; f : U64 → U64 = λx. g(99, x);",
+            0,
+            0,
+        ),
+        // Comparisons: == and < return -$ (2) or +$ (3)
+        ("f : U64 → ⊤ | ⊤ = λx. [x == 42];", 42, 3),
+        ("f : U64 → ⊤ | ⊤ = λx. [x == 42];", 41, 2),
+        ("f : U64 → ⊤ | ⊤ = λx. [x < 42];", 41, 3),
+        ("f : U64 → ⊤ | ⊤ = λx. [x < 42];", 42, 2),
+    ];
+
+    for &(src, arg, expect) in cases {
+        let (vi, vj) = run_both(src, arg, 1_000_000);
+        assert_eq!(vi, vj, "interp vs JIT mismatch on: {src}");
+        match vj {
+            Verdict::Ok { value, .. } => assert_eq!(value, expect, "wrong value on: {src}"),
+            other => panic!("expected Ok, got {other:?} on: {src}"),
+        }
+    }
+}
+
+#[test]
+fn parity_recursion_pairs_sums_sharing_and_verdicts() {
+    // 1. Tail-recursive sum 1..=100 using λ+ sharing and shape unboxing
+    let sum_src = r#"
+        step : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
+            -: λ$ λ! λ-n. λacc. acc;
+            +: λ$ λ! λ+n. λacc. loop([n - 1], [acc + n]);
+        };
+        loop : U64 & U64 → U64 = λ! λ+n. λacc. step([0 < n], (n, acc));
+        main : U64 → U64 = λn. loop(n, 0);
+    "#;
+    let (vi, vj) = run_both(sum_src, 100, 100_000);
+    assert_eq!(vi, vj);
+    match vj {
+        Verdict::Ok { value, .. } => assert_eq!(value, 5050),
+        other => panic!("expected Ok(5050), got {other:?}"),
+    }
+
+    // 2. Non-tail recursive Fibonacci(15) = 610 (tests explicit call stack + non-tail calls!)
+    let fib_src = r#"
+        fib_branch : (⊤ | ⊤) & U64 → U64 = λ! λ{
+            -: λ$ λ+n. [fib([n - 1]) + fib([n - 2])];
+            +: λ$ λn. n;
+        };
+        fib : U64 → U64 = λ+n. fib_branch([n < 2], n);
+    "#;
+    let (vi, vj) = run_both(fib_src, 15, 1_000_000);
+    assert_eq!(vi, vj);
+    match vj {
+        Verdict::Ok { value, .. } => assert_eq!(value, 610),
+        other => panic!("expected Ok(610), got {other:?}"),
+    }
+
+    // 3. Equi-recursive μ-list construction & fold (Data = μX. ⊤ | U64 & X)
+    let list_src = r#"
+        List = μX. ⊤ | U64 & X;
+        build_go : (⊤ | ⊤) & U64 & List → List = λ! λ{
+            -: λ$ λ! λ-n. λxs. xs;
+            +: λ$ λ! λ+n. λxs. build([n - 1], +(n, xs));
+        };
+        build : U64 & List → List = λ! λ+n. λxs. build_go([0 < n], (n, xs));
+        sum_list : List & U64 → U64 = λ! λ{
+            -: λ$ λacc. acc;
+            +: λ! λx. λxs. λacc. sum_list(xs, [acc + x]);
+        };
+        main : U64 → U64 = λn. sum_list(build(n, -$), 0);
+    "#;
+    let (vi, vj) = run_both(list_src, 50, 1_000_000);
+    assert_eq!(vi, vj);
+    match vj {
+        Verdict::Ok { value, .. } => assert_eq!(value, 1275),
+        other => panic!("expected Ok(1275), got {other:?}"),
+    }
+
+    // 4. Deep sign chain (> 20 signs -> ROW2 inline box; > 40 signs -> heap box cell!)
+    let deep_sign_src = r#"
+        S = μX. ⊤ | X;
+        push_go : (⊤ | ⊤) & U64 & S → S = λ! λ{
+            -: λ$ λ! λ-n. λs. s;
+            +: λ$ λ! λn. λs. push([n - 1], +s);
+        };
+        push : U64 & S → S = λ! λ+n. λs. push_go([0 < n], (n, s));
+        pop : S & U64 → U64 = λ! λ{
+            -: λ$ λacc. acc;
+            +: λs. λacc. pop(s, [acc + 1]);
+        };
+        main : U64 → U64 = λn. pop(push(n, -$), 0);
+    "#;
+    for depth in [1u64, 19, 20, 21, 40, 41, 65] {
+        let (vi, vj) = run_both(deep_sign_src, depth, 1_000_000);
+        assert_eq!(vi, vj, "sign chain mismatch at depth={depth}");
+        match vj {
+            Verdict::Ok { value, .. } => assert_eq!(value, depth),
+            other => panic!("expected Ok({depth}), got {other:?}"),
+        }
+    }
+
+    // 5. Missing arm verdict (`NoArm`)
+    let no_arm_src = r#"
+        only_pos : (⊤ | ⊤) → U64 = λ{ +: λ$ 1; };
+        main : U64 → U64 = λx. only_pos([x == 99]);
+    "#;
+    let (vi, vj) = run_both(no_arm_src, 0, 1000);
+    assert_eq!(vi, vj);
+    assert!(matches!(vj, Verdict::NoArm { side: 0, .. }));
+
+    // 6. Out of work verdict (`OutOfWork`) — exact boundary parity!
+    let (vi_ok, vj_ok) = run_both(sum_src, 100, 10_000);
+    let used = match (&vi_ok, &vj_ok) {
+        (Verdict::Ok { fuel_left: fi, .. }, Verdict::Ok { fuel_left: fj, .. }) => {
+            assert_eq!(fi, fj);
+            10_000 - *fi
+        }
+        _ => panic!("expected Ok"),
+    };
+    // Exact work `used` must succeed with fuel_left == 0; `used - 1` must OutOfWork!
+    let (vi_exact, vj_exact) = run_both(sum_src, 100, used);
+    assert_eq!(vi_exact, vj_exact);
+    assert!(matches!(vj_exact, Verdict::Ok { value: 5050, fuel_left: 0, .. }));
+
+    let (vi_short, vj_short) = run_both(sum_src, 100, used - 1);
+    assert_eq!(vi_short, vj_short);
+    assert_eq!(vj_short, Verdict::OutOfWork);
+}
+
+#[test]
+fn linearity_and_cross_file_type_rejection() {
+    let mut book = Book::new();
+    // Linear variable used twice -> refused
+    assert!(body_load(&mut book, "f : U64 → U64 = λx. [x + x];").is_err());
+    // Linear variable unused -> refused
+    assert!(body_load(&mut book, "f : U64 → U64 = λx. 1;").is_err());
+    // Erased variable used -> refused
+    assert!(body_load(&mut book, "f : U64 → U64 = λ-x. x;").is_err());
+    // Direct unguarded fixed point μX. X -> refused
+    assert!(body_load(&mut book, "Bad = μX. X;").is_err());
+
+    // Cross-file nominal equality: Bool defined in file 1 != local (⊤ | ⊤) in file 2!
+    assert_eq!(book_load(&mut book, "Bool = ⊤ | ⊤; id : Bool → Bool = λx. x;").unwrap(), 2);
+    // Calling @1 with local variable of type (⊤ | ⊤) must fail
+    assert!(body_load(&mut book, "f : (⊤ | ⊤) → @0 = λx. @1(x);").is_err());
+    // Calling @1 with @0 variable succeeds and executes via cross-file Book call!
+    let body = body_load(&mut book, "f : @0 → @0 = λx. @1(x);").unwrap();
+    let mut reached = HashSet::new();
+    let mut fuel = 100_000u64;
+    let new_files = CompiledJit::reach_book_files(&book, &mut reached, &body.book_deps, &mut fuel).unwrap();
+    let jit = CompiledJit::compile(&book, Some(&body), &new_files).unwrap();
+    let mut heap_i = Heap::new();
+    let mut heap_j = Heap::new();
+    let vi = eval_function(&book, Some(&body), None, Some(0), Some(3), &mut heap_i, fuel, fuel);
+    let vj = jit.run(jit.body_entry_offset(0).unwrap(), 3, &mut heap_j, fuel, fuel);
+    assert_eq!(vi, vj);
+    assert!(matches!(vj, Verdict::Ok { value: 3, .. }));
+}
+
+#[test]
+fn parity_kept_cells_and_far_reads() {
+    // Test kept-cell read pricing (128 work per read!) between interpreter and JIT
+    let mut book = Book::new();
+    assert_eq!(book_load(&mut book, "Pair = U64 & U64;").unwrap(), 1);
+    let pair_ty = book.defs[0].alias_type;
+    let src = "sum_pair : @0 → U64 = λ! λa. λb. [a + b];";
+    let body = body_load(&mut book, src).unwrap();
+
+    let mut heap_i = Heap::new();
+    let mut p_i = heap_i.val_pair(123, 456);
+    heap_i.val_keep(&mut p_i, pair_ty, &book, &[]);
+
+    let mut heap_j = Heap::new();
+    let mut p_j = heap_j.val_pair(123, 456);
+    heap_j.val_keep(&mut p_j, pair_ty, &book, &[]);
+
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+    let vi = eval_function(&book, Some(&body), None, Some(0), Some(p_i), &mut heap_i, 1000, 1000);
+    let vj = jit.run(jit.body_entry_offset(0).unwrap(), p_j, &mut heap_j, 1000, 1000);
+    assert_eq!(vi, vj);
+    match vj {
+        Verdict::Ok {
+            value, fuel_left, ..
+        } => {
+            assert_eq!(value, 579);
+            // 128 kept read + (1 λ! + 1 λa + 1 λb + 1 +) = 132 work!
+            assert_eq!(1000 - fuel_left, 132);
+        }
+        other => panic!("expected Ok(579), got {other:?}"),
+    }
+
+    // Far-read working-set test: allocate > WINDOW (2^18) cells in a list, then walk back!
+    // With 300,000 list nodes, oldest nodes fall past WINDOW (262,144) and trigger cold page loads!
+    let far_src = r#"
+        List = μX. ⊤ | U64 & X;
+        build_go : (⊤ | ⊤) & U64 & List → List = λ! λ{
+            -: λ$ λ! λ-n. λxs. xs;
+            +: λ$ λ! λ+n. λxs. build([n - 1], +(n, xs));
+        };
+        build : U64 & List → List = λ! λ+n. λxs. build_go([0 < n], (n, xs));
+        walk : List & U64 → U64 = λ! λ{
+            -: λ$ λacc. acc;
+            +: λ! λx. λxs. λacc. walk(xs, [acc + x]);
+        };
+        main : U64 → U64 = λn. walk(build(n, -$), 0);
+    "#;
+    let (vi, vj) = run_both(far_src, 300_000, 100_000_000);
+    assert_eq!(vi, vj);
+    match vj {
+        Verdict::Ok {
+            value, cold_left, ..
+        } => {
+            assert_eq!(value, 300_000u64 * 300_001 / 2);
+            // Must have charged cold page reads!
+            assert!(cold_left < 100_000_000, "expected cold page reads past WINDOW");
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+}
+
+#[test]
+fn bench_jit_2_28_work() {
+    let loop_src = r#"
+        step : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
+            -: λ$ λ! λ-n. λacc. acc;
+            +: λ$ λ! λ+n. λacc. go([n - 1], [acc + n]);
+        };
+        go : U64 & U64 → U64 = λ! λ+n. λacc. step([0 < n], (n, acc));
+        main : U64 → U64 = λn. go(n, 0);
+    "#;
+    let mut book = Book::new();
+    let body = body_load(&mut book, loop_src).unwrap();
+    let last = body.last_fun.unwrap() as usize;
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+    let entry = jit.body_entry_offset(last).unwrap();
+
+    let block_work: u64 = 1 << 28;
+    // Each iteration of `go` + `step` costs ~19 work -> 14,000,000 iters ≈ 2^28 work
+    let iters: u64 = 14_000_000;
+    let mut heap = Heap::new();
+    // Pre-warm single stack page once so timing reflects pure JIT execution
+    let _ = jit.run(entry, 1, &mut heap, block_work, block_work);
+    heap.heap_back();
+
+    let t0 = Instant::now();
+    let v = jit.run(entry, iters, &mut heap, block_work, block_work);
+    let dt = t0.elapsed().as_secs_f64();
+    match v {
+        Verdict::Ok {
+            value,
+            fuel_left,
+            cold_left,
+        } => {
+            assert_eq!(value, 98_000_007_000_000);
+            let work_done = block_work - fuel_left;
+            assert_eq!(work_done, 266_000_017);
+            assert_eq!(cold_left, block_work);
+            // Exact D6 cell birth count: 1 (`main` -> `go(n, 0)`) + 3 * 14,000,000 + 2 (`go(0, acc)` -> `step`)!
+            assert_eq!(heap.run_born, 3 * iters + 3);
+            let work_per_sec = (work_done as f64) / dt / 1e9;
+            eprintln!(
+                "[kindliad-jit bench] 1-pass native JIT (SpecMode::Kindliad D6, {} virtual births): work={work_done} ({:.2}x 2^28) in {:.4}s ({:.2} Gwork/s, code={}B)",
+                heap.run_born,
+                (work_done as f64) / (block_work as f64),
+                dt,
+                work_per_sec,
+                jit.code_bytes
+            );
+            #[cfg(all(target_arch = "aarch64", not(debug_assertions)))]
+            assert!(
+                dt < 0.025,
+                "expected SpecMode::Kindliad 2^28-work unboxed loop < 25ms on native aarch64 release, took {:.4}s",
+                dt
+            );
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+}
+
+#[test]
+fn d3_mu_book_type_unfolding_kindliad_vs_kindelia_c() {
+    // Default Book MUST be SpecMode::Kindliad.
+    let mut book_k = Book::new();
+    assert_eq!(book_k.spec_mode, SpecMode::Kindliad);
+    let mut book_c = Book::with_spec_mode(SpecMode::KindeliaC);
+
+    // File 0 in both Books: compound nominal type `@0` (`Pair = U64 & U64`) and recursive `@1` (`Data`).
+    let prelude = "Pair = U64 & U64; Data = μZ. ⊤ | U64 & Z;";
+    assert_eq!(book_load(&mut book_k, prelude).unwrap(), 2);
+    assert_eq!(book_load(&mut book_c, prelude).unwrap(), 2);
+
+    // 1. `f : (μX. @0) → @0 = λx. x;` and `g : (μY. @1) → @1 = λx. x;`:
+    //    - SpecMode::Kindliad: ACCEPTED (`μ` equals its unrolling per SPEC.md §6 & TypeEq.lean!)
+    //    - SpecMode::KindeliaC: REJECTED (`clang/nanobend.c` copies @N into a file-owned node != @N)
+    let unfold_to_book_src = "\
+        id_pair : (μX. @0) → @0 = λx. x;\n\
+        id_data : (μY. @1) → @1 = λx. x;\n";
+    let loaded_k = body_load(&mut book_k, unfold_to_book_src)
+        .expect("SpecMode::Kindliad must unfold intra-file μX. @N to @N");
+    assert!(
+        body_load(&mut book_c, unfold_to_book_src).is_err(),
+        "SpecMode::KindeliaC must preserve clang/nanobend.c rejection of (μX. @N) == @N"
+    );
+
+    // Execute `id_pair` in both Interpreter and Native JIT under SpecMode::Kindliad!
+    let mut heap_i = Heap::new();
+    let p_i = heap_i.val_pair(77, 88);
+    let vi = eval_function(&book_k, Some(&loaded_k), None, Some(0), Some(p_i), &mut heap_i, 1000, 1000);
+    let mut heap_j = Heap::new();
+    let p_j = heap_j.val_pair(77, 88);
+    let jit = CompiledJit::compile(&book_k, Some(&loaded_k), &[]).unwrap();
+    let vj = jit.run(jit.body_entry_offset(0).unwrap(), p_j, &mut heap_j, 1000, 1000);
+    assert!(matches!(vi, Verdict::Ok { .. }));
+    assert!(matches!(vj, Verdict::Ok { .. }));
+    if let (Verdict::Ok { value: out_i, fuel_left: fl_i, .. }, Verdict::Ok { value: out_j, fuel_left: fl_j, .. }) = (vi, vj) {
+        assert_eq!(fl_i, fl_j);
+        assert_eq!(heap_i.val_open(out_i), (77, 88));
+        assert_eq!(heap_j.val_open(out_j), (77, 88));
+    }
+
+    // 2. Cross-file nominality preservation: `bad : (μX. @0) → (U64 & U64) = λx. x;`
+    //    - SpecMode::Kindliad: REJECTED (compound `@0` MUST remain nominal across files —
+    //      wrapping dummy `μX.` around `@0` cannot launder `@0` into structural `U64 & U64`!)
+    //    - SpecMode::KindeliaC: ACCEPTED (`clang/nanobend.c` treats `μX. @0` as local `U64 & U64`)
+    let launder_src = "launder : (μX. @0) → (U64 & U64) = λx. x;";
+    assert!(
+        body_load(&mut book_k, launder_src).is_err(),
+        "SpecMode::Kindliad must keep compound @0 nominal across files under μX. @0"
+    );
+    assert!(
+        body_load(&mut book_c, launder_src).is_ok(),
+        "SpecMode::KindeliaC reproduces clang/nanobend.c structural copy quirk"
+    );
+
+    // 3. Structural shape elimination/introduction on `μX. @0` works in BOTH modes:
+    let shape_src = "sum_mu_pair : (μX. @0) → U64 = λ! λa. λb. [a + b];";
+    assert!(body_load(&mut book_k, shape_src).is_ok());
+    assert!(body_load(&mut book_c, shape_src).is_ok());
+}
+
+#[test]
+fn post_nul_non_utf8_bytes_load_cleanly_from_slice() {
+    let mut book = Book::new();
+
+    // Book file followed by NUL (0x00) and invalid UTF-8 bytes (0xFF, 0xFE, 0x80, 0xC0)
+    let valid_book_prefix = b"inc : U64 \xe2\x86\x92 U64 = \xce\xbbx. [x + 1];";
+    let mut raw_book = valid_book_prefix.to_vec();
+    raw_book.extend_from_slice(&[0x00, 0xFF, 0xFE, 0x80, 0xC0, 0xFF]);
+    assert!(
+        std::str::from_utf8(&raw_book).is_err(),
+        "test vector must contain invalid UTF-8 after NUL"
+    );
+
+    let added = book_load_bytes(&mut book, &raw_book)
+        .expect("book_load_bytes must truncate at first 0x00 before UTF-8/ASCII scanning");
+    assert_eq!(added, 1);
+    assert_eq!(book.files[0].byte_len, valid_book_prefix.len());
+
+    // Body file calling @0 followed by NUL (0x00) and raw 0xFF 0xFE garbage
+    let valid_body_prefix = b"main : U64 \xe2\x86\x92 U64 = \xce\xbbx. @0(x);";
+    let mut raw_body = valid_body_prefix.to_vec();
+    raw_body.extend_from_slice(&[0x00, 0xFF, 0xFE, 0xFD]);
+    let body = body_load_bytes(&mut book, &raw_body)
+        .expect("body_load_bytes must truncate at first 0x00 before UTF-8/ASCII scanning");
+    assert_eq!(body.byte_len, valid_body_prefix.len());
+
+    let mut reached = HashSet::new();
+    let mut fuel = 100_000u64;
+    let files =
+        CompiledJit::reach_book_files(&book, &mut reached, &body.book_deps, &mut fuel).unwrap();
+    let jit = CompiledJit::compile(&book, Some(&body), &files).unwrap();
+    let mut heap = Heap::new();
+    let v = jit.run(jit.body_entry_offset(0).unwrap(), 41, &mut heap, fuel, fuel);
+    assert!(matches!(v, Verdict::Ok { value: 42, .. }));
+}
+
+#[test]
+fn heap_default_supports_above_2_24_cells_under_block_work() {
+    // Default Heap::new() must cover full BLOCK_WORK = 2^28 runs without hitting a 2^24 cap.
+    let heap_chk = Heap::new();
+    assert!(heap_chk.run_cap_cells >= (1u64 << 28) + 4096);
+    assert!(heap_chk.flow_cap_words >= (1usize << 30) + 4096);
+    drop(heap_chk);
+
+    // Allocate 8 real heap cells per iteration under SpecMode::Kindliad D6 (`iters * 8 + 3` = 48,000,003 cells,
+    // > 2^24 = 16,777,216) within a single BLOCK_WORK = 2^28 native JIT run!
+    let alloc_src = r#"
+        Sink = (U64 & U64) & (U64 & U64);
+        step : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
+            -: λ$ λ! λ-n. λacc. acc;
+            +: λ$ λ! λn. λacc. eat(((0, 0), (0, 0)), ([n - 1], [acc + 1]));
+        };
+        eat : Sink & (U64 & U64) → U64 = λ! λ-dead. λ! λn. λacc. go(n, acc);
+        go : U64 & U64 → U64 = λ! λ+n. λacc. step([0 < n], (n, acc));
+        main : U64 → U64 = λn. go(n, 0);
+    "#;
+    let mut book = Book::new();
+    let body = body_load(&mut book, alloc_src).unwrap();
+    let last = body.last_fun.unwrap() as usize;
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+    let entry = jit.body_entry_offset(last).unwrap();
+
+    let block_work: u64 = 1 << 28;
+    let iters: u64 = 6_000_000;
+    let mut heap = Heap::new();
+    let v = jit.run(entry, iters, &mut heap, block_work, block_work);
+    match v {
+        Verdict::Ok { value, .. } => {
+            assert_eq!(value, iters);
+            assert_eq!(heap.run_born, iters * 8 + 3);
+            assert!(
+                heap.run_born > (1u64 << 24),
+                "expected > 2^24 cells allocated in single run, got {}",
+                heap.run_born
+            );
+        }
+        other => panic!("expected Ok on >2^24-cell run within 2^28 work, got {other:?}"),
+    }
+}
+
+#[test]
+fn jit_fuel_zero_tiny_heap_pre_pay_alloc_and_live_cell_resize() {
+    // Build a balanced binary tree of depth 12 (`Tree = μX. U64 | X & X;`), allocating
+    // (2^12 - 1) internal pair cells + 2^12 boxed-U64 leaf cells = 8,191 run cells (> 4096)
+    // BEFORE hitting `IrOp::Ret` `Pay`!
+    fn build_tree_expr(depth: usize) -> String {
+        if depth == 0 {
+            "-42".to_string()
+        } else {
+            let sub = build_tree_expr(depth - 1);
+            format!("+({sub},{sub})")
+        }
+    }
+    let tree_expr = build_tree_expr(12);
+    let src = format!("Tree = μX. U64 | X & X;\nmain : U64 → Tree = λ-x. {tree_expr};\n");
+    assert!(src.len() < FILE_MOST);
+
+    let mut book = Book::new();
+    let body = body_load(&mut book, &src).expect("body_load tree");
+    let last = body.last_fun.unwrap() as usize;
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).expect("compile tree");
+    let entry = jit.body_entry_offset(last).unwrap();
+
+    // Tiny initial run arena (4096 cells < 8191 allocations) AND pre-existing live cell!
+    let mut heap = Heap::with_run_capacity(4096, 8192);
+    let sentinel = heap.alloc_run_pair(0xDEAD_BEEF_CAFE_0001, 0x1234_5678_9ABC_DEF0);
+    assert_eq!(heap.run_born, 1);
+
+    // With fuel = 0: must resize safely preserving live sentinel, execute pre-Pay allocations
+    // without OOB, and return OutOfWork at Ret's Pay!
+    let v_zero = jit.run(entry, 0, &mut heap, 0, 0);
+    assert_eq!(v_zero, Verdict::OutOfWork);
+    assert!(heap.run_cap_cells >= 65_536);
+    assert_eq!(
+        heap.read_cell_raw(sentinel),
+        [0xDEAD_BEEF_CAFE_0001, 0x1234_5678_9ABC_DEF0],
+        "live run cell must survive run_arena growth"
+    );
+
+    // Now run with sufficient fuel on another tiny heap with a live sentinel and compare with interpreter!
+    let mut heap_j = Heap::with_run_capacity(4096, 8192);
+    let sent_j = heap_j.alloc_run_pair(111, 222);
+    let vj = jit.run(entry, 0, &mut heap_j, 100_000, 100_000);
+
+    let mut heap_i = Heap::with_run_capacity(4096, 8192);
+    let sent_i = heap_i.alloc_run_pair(111, 222);
+    let vi = eval_function(&book, Some(&body), None, Some(last), Some(0), &mut heap_i, 100_000, 100_000);
+
+    assert_eq!(heap_j.read_cell_raw(sent_j), [111, 222]);
+    assert_eq!(heap_i.read_cell_raw(sent_i), [111, 222]);
+    match (vi, vj) {
+        (
+            Verdict::Ok { value: val_i, fuel_left: fl_i, .. },
+            Verdict::Ok { value: val_j, fuel_left: fl_j, .. },
+        ) => {
+            assert_eq!(fl_i, fl_j);
+            assert_eq!(val_i, val_j);
+        }
+        other => panic!("expected Ok parity, got {other:?}"),
+    }
+}
+
+#[test]
+fn jit_invalid_entry_flow_guard_and_heap_overflow_rejection() {
+    let mut book = Book::new();
+    let body = body_load(&mut book, "main : U64 → U64 = λx. [x + 1];").unwrap();
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+    let valid_entry = jit.body_entry_offset(0).unwrap();
+
+    let mut heap = Heap::with_run_capacity(4096, 8192);
+    // Arbitrary / unaligned / out-of-range entry_off must be rejected cleanly without jumping!
+    assert_eq!(jit.run(0, 5, &mut heap, 1000, 1000), Verdict::InvalidEntry);
+    assert_eq!(
+        jit.run(valid_entry + 4, 5, &mut heap, 1000, 1000),
+        Verdict::InvalidEntry
+    );
+    assert_eq!(
+        jit.run(usize::MAX, 5, &mut heap, 1000, 1000),
+        Verdict::InvalidEntry
+    );
+
+    // Overflowing fuel (`u64::MAX` / `1 << 60`) returns OutOfWork cleanly
+    assert_eq!(
+        jit.run(valid_entry, 5, &mut heap, u64::MAX, 1000),
+        Verdict::OutOfWork
+    );
+    assert_eq!(
+        jit.run(valid_entry, 5, &mut heap, 1u64 << 60, 1000),
+        Verdict::OutOfWork
+    );
+
+    // Undersized flow_arena (< reserve) returns OutOfStack cleanly before entering trampoline!
+    let mut tiny_flow = Heap::with_run_capacity(4096, 64);
+    assert_eq!(
+        jit.run(valid_entry, 5, &mut tiny_flow, 1000, 1000),
+        Verdict::OutOfStack
+    );
+
+    // Fallible Heap capacity overflow guards
+    assert!(Heap::try_with_run_capacity(1u64 << 60, 8192).is_err());
+    assert!(Heap::try_with_run_capacity(MAX_RUN_CELLS + 1, 8192).is_err());
+    assert!(Heap::try_with_run_capacity(4096, MAX_FLOW_WORDS + 1).is_err());
+    assert!(Heap::try_with_run_capacity(4096, usize::MAX / 4).is_err());
+    assert!(!heap.try_ensure_run_capacity(1u64 << 60));
+}
+
+#[test]
+#[should_panic(expected = "Heap::with_run_capacity")]
+fn heap_with_run_capacity_panics_cleanly_on_overflow() {
+    let _ = Heap::with_run_capacity(1u64 << 60, 8192);
+}
+
+#[test]
+fn multi_file_jit_exceeding_1_2_mib_emitted_code_compiles_and_executes() {
+    // Reproduces Opus P0-6: compile multiple <64 KiB Book files into a single JIT unit
+    // exceeding 1.2 MiB (> ±1 MiB 19-bit ARM64 `b.cond` range from `oow_label` at offset 0)
+    // and verify both `aarch64` and `x86_64` backends emit and execute cleanly!
+    let mut book = Book::new();
+    let num_files = 22usize;
+    let funs_per_file = 60usize;
+
+    for fi in 0..num_files {
+        let mut src = String::with_capacity(60_000);
+        for k in 0..funs_per_file {
+            let mut expr = if k == 0 {
+                if fi == 0 {
+                    String::from("[x + 1]")
+                } else {
+                    let prev_book_entry = (fi * funs_per_file - 1) as u32;
+                    // Repeat @N reference in an addition pair to also exercise O(1) book_deps dedup
+                    format!("[@{prev_book_entry}(x) + 1]")
+                }
+            } else {
+                format!("[f{}(x) + 1]", k - 1)
+            };
+            for step in 0..40u32 {
+                let m = 1_000_003 + step;
+                expr = format!("[{expr}%{m}]");
+            }
+            src.push_str(&format!("f{k} : U64 → U64 = λx. {expr};\n"));
+        }
+        assert!(
+            src.len() < FILE_MOST,
+            "file {fi} len {} >= FILE_MOST",
+            src.len()
+        );
+        let added = book_load(&mut book, &src).expect("book_load large file");
+        assert_eq!(added as usize, funs_per_file);
+    }
+
+    let last_book_id = (num_files * funs_per_file - 1) as u32;
+    // Also test O(1) deduplication of repeated `@N` mentions in body_load
+    let body_src = format!(
+        "main : U64 → U64 = λ+x. [@{last_book_id}(x) + @{last_book_id}(x)];\n"
+    );
+    let body = body_load(&mut book, &body_src).expect("body_load");
+    assert_eq!(body.book_deps, vec![last_book_id]);
+
+    let mut reached = HashSet::new();
+    let mut reach_fuel = 1u64 << 28;
+    let reached_files =
+        CompiledJit::reach_book_files(&book, &mut reached, &body.book_deps, &mut reach_fuel)
+            .expect("reach all 22 files");
+    assert_eq!(reached_files.len(), num_files);
+
+    // Explicitly verify BOTH aarch64 and x86_64 1-pass emitters produce > 1.2 MiB without error!
+    {
+        let mut ir_files = vec![lower::lower_file(&book, &body, 0)];
+        let mut fun_base = body.funs.len() as u32;
+        let mut book_map = Vec::new();
+        for &bf_idx in &reached_files {
+            let bf = &book.files[bf_idx];
+            let ir = lower::lower_file(&book, &bf.parsed, fun_base);
+            fun_base += ir.funs.len() as u32;
+            let fi = ir_files.len();
+            ir_files.push(ir);
+            let end_def = if bf_idx + 1 < book.files.len() {
+                book.files[bf_idx + 1].book_start
+            } else {
+                book.defs.len() as u32
+            };
+            for bid in bf.book_start..end_def {
+                book_map.push((bid, fi, book.defs[bid as usize].fun_idx as usize));
+            }
+        }
+        let arm_unit =
+            emit_aarch64::compile_aarch64(&ir_files, &book_map).expect("aarch64 >1.2MiB");
+        let x86_unit =
+            emit_x86_64::compile_x86_64(&ir_files, &book_map).expect("x86_64 >1.2MiB");
+        assert!(
+            arm_unit.bytes.len() > 1_258_291,
+            "expected > 1.2 MiB of aarch64 code, got {} bytes",
+            arm_unit.bytes.len()
+        );
+        assert!(
+            x86_unit.bytes.len() > 1_258_291,
+            "expected > 1.2 MiB of x86_64 code, got {} bytes",
+            x86_unit.bytes.len()
+        );
+    }
+
+    // Compile executable native JIT bundle and execute BOTH Ok and OutOfWork (>1.2 MiB jump to oow_label!)
+    let jit = CompiledJit::compile(&book, Some(&body), &reached_files)
+        .expect("CompiledJit >1.2MiB");
+    assert!(jit.code_bytes > 1_258_291);
+    let entry = jit.body_entry_offset(0).unwrap();
+
+    let mut heap_oow = Heap::with_run_capacity(4096, 65_536);
+    let v_oow = jit.run(entry, 7, &mut heap_oow, 50, 50);
+    assert_eq!(
+        v_oow,
+        Verdict::OutOfWork,
+        "distant >1.2 MiB Pay must jump to oow_label cleanly"
+    );
+
+    let mut heap_j = Heap::with_run_capacity(4096, 65_536);
+    let mut heap_i = Heap::with_run_capacity(4096, 65_536);
+    let vj = jit.run(entry, 7, &mut heap_j, 5_000_000, 5_000_000);
+    let vi = eval_function(
+        &book,
+        Some(&body),
+        None,
+        Some(0),
+        Some(7),
+        &mut heap_i,
+        5_000_000,
+        5_000_000,
+    );
+    assert_eq!(vi, vj);
+    assert!(matches!(vj, Verdict::Ok { .. }));
+}
+
+#[test]
+fn type_one_coinductive_equirecursive_bisimulation_kindliad_vs_kindelia_c() {
+    let mut book_k = Book::new();
+    let mut book_c = Book::with_spec_mode(SpecMode::KindeliaC);
+
+    // File 0: `@0` is recursive `List = μL. ⊤ | U64 & L;`
+    // File 1: `@1` is 1-step `Stream1 = μY. U64 | Y;`, `@2` is 2-unrolled `Stream2 = μX. U64 | (U64 | X);`,
+    //         and `@3` is mismatched `BadStream = μZ. U64 | (⊤ | Z);`
+    let file0 = "List = μL. ⊤ | U64 & L;";
+    let file1 = "\
+        Stream1 = μY. U64 | Y;\n\
+        Stream2 = μX. U64 | (U64 | X);\n\
+        BadStream = μZ. U64 | (⊤ | Z);\n";
+    assert_eq!(book_load(&mut book_k, file0).unwrap(), 1);
+    assert_eq!(book_load(&mut book_k, file1).unwrap(), 3);
+    assert_eq!(book_load(&mut book_c, file0).unwrap(), 1);
+    assert_eq!(book_load(&mut book_c, file1).unwrap(), 3);
+
+    let list_ty_k = book_k.defs[0].alias_type;
+    let stream1_k = book_k.defs[1].alias_type;
+    let stream2_k = book_k.defs[2].alias_type;
+    let bad_stream_k = book_k.defs[3].alias_type;
+
+    let list_ty_c = book_c.defs[0].alias_type;
+    let stream1_c = book_c.defs[1].alias_type;
+    let stream2_c = book_c.defs[2].alias_type;
+
+    // Body file defining `MuList = μX. @0;`, `UnrolledList = ⊤ | (U64 & @0);`, and local `BodyStream2 = μW. U64 | (U64 | W);`
+    let body_src = "\
+        id_ml : (μX. @0) → (μX. @0) = λx. x;\n\
+        id_ul : (⊤ | (U64 & @0)) → (⊤ | (U64 & @0)) = λx. x;\n\
+        id_s2 : (μW. U64 | (U64 | W)) → (μW. U64 | (U64 | W)) = λx. x;\n";
+    let body_k = body_load(&mut book_k, body_src).unwrap();
+    let body_c = body_load(&mut book_c, body_src).unwrap();
+
+    let mu_list_k = body_k.funs[0].arg_type;
+    let unrolled_list_k = body_k.funs[1].arg_type;
+    let body_stream2_k = body_k.funs[2].arg_type;
+
+    let mu_list_c = body_c.funs[0].arg_type;
+    let unrolled_list_c = body_c.funs[1].arg_type;
+    let body_stream2_c = body_c.funs[2].arg_type;
+
+    // 1. Cross-file imported `@List` unrolling (`μX. @List` and `⊤ | U64 & @List` vs `@List`):
+    assert!(book_k.type_one(mu_list_k, list_ty_k, &body_k.body_types));
+    assert!(book_k.type_one(unrolled_list_k, list_ty_k, &body_k.body_types));
+    assert!(!book_c.type_one(mu_list_c, list_ty_c, &body_c.body_types));
+    assert!(!book_c.type_one(unrolled_list_c, list_ty_c, &body_c.body_types));
+
+    // 2. Multi-step / 2-unrolled equirecursive structural equality (`μX. U64 | (U64 | X)` vs `μY. U64 | Y`):
+    assert!(
+        book_k.type_one(stream2_k, stream1_k, &[]),
+        "SpecMode::Kindliad must unify 2-unrolled μX. U64 | (U64 | X) with μY. U64 | Y"
+    );
+    assert!(
+        book_k.type_one(body_stream2_k, stream1_k, &body_k.body_types),
+        "SpecMode::Kindliad must unify body 2-unrolled stream with Book Stream1"
+    );
+    assert!(
+        !book_c.type_one(stream2_c, stream1_c, &[]),
+        "SpecMode::KindeliaC must preserve nominal inequality on distinct μ nodes"
+    );
+    assert!(!book_c.type_one(body_stream2_c, stream1_c, &body_c.body_types));
+
+    // 3. Soundness negative checks: structurally distinct cycles and invalid/open Nil IDs MUST reject!
+    assert!(!book_k.type_one(bad_stream_k, stream1_k, &[]));
+    assert!(!book_k.type_one(bad_stream_k, stream2_k, &[]));
+    assert!(!book_k.type_one(0, 999_999, &[]));
+    assert!(book_k.type_one(0, 0, &[]));
+}
+
+#[test]
+fn d6_semantic_value_provenance_kindliad_vs_kindelia_c() {
+    // 1. Same-file vs `@N` Book call parity in `SpecMode::Kindliad` (`DIVERGENCE.md` D6):
+    //    Calling local `g((x, 5))` MUST materialize the pair cell (`cells_born == 1`) and
+    //    charge identical work to calling `@0((x, 5))` across files, whereas `SpecMode::KindeliaC`
+    //    passes `(x, 5)` unborn (`cells_born == 0`) on same-file calls.
+    let book_fn_src = "g_book : U64 & U64 → U64 = λ! λa. λb. [a + b];\n";
+    let call_parity_src = "\
+        g : U64 & U64 → U64 = λ! λa. λb. [a + b];\n\
+        f_local : U64 → U64 = λx. g((x, 5));\n\
+        f_book  : U64 → U64 = λx. @0((x, 5));\n";
+
+    let mut book_k = Book::with_spec_mode(SpecMode::Kindliad);
+    assert_eq!(book_load(&mut book_k, book_fn_src).unwrap(), 1);
+    let body_k = body_load(&mut book_k, call_parity_src).unwrap();
+    let jit_k = CompiledJit::compile(&book_k, Some(&body_k), &[0]).unwrap();
+
+    let mut hi_loc_k = Heap::with_run_capacity(4096, 16384);
+    let mut hj_loc_k = Heap::with_run_capacity(4096, 16384);
+    let mut hi_bk_k = Heap::with_run_capacity(4096, 16384);
+    let mut hj_bk_k = Heap::with_run_capacity(4096, 16384);
+
+    let vi_loc_k = eval_function(&book_k, Some(&body_k), None, Some(1), Some(37), &mut hi_loc_k, 1000, 1000);
+    let vj_loc_k = jit_k.run(jit_k.body_entry_offset(1).unwrap(), 37, &mut hj_loc_k, 1000, 1000);
+    let vi_bk_k = eval_function(&book_k, Some(&body_k), None, Some(2), Some(37), &mut hi_bk_k, 1000, 1000);
+    let vj_bk_k = jit_k.run(jit_k.body_entry_offset(2).unwrap(), 37, &mut hj_bk_k, 1000, 1000);
+
+    assert_eq!(vi_loc_k, vj_loc_k);
+    assert_eq!(vi_bk_k, vj_bk_k);
+    assert_eq!(
+        vi_loc_k, vi_bk_k,
+        "SpecMode::Kindliad must give identical fuel_left for local g((x, 5)) vs @0((x, 5))"
+    );
+    assert!(matches!(vj_loc_k, Verdict::Ok { value: 42, .. }));
+    assert_eq!(hi_loc_k.run_born, 1);
+    assert_eq!(hj_loc_k.run_born, 1);
+    assert_eq!(hi_bk_k.run_born, 1);
+    assert_eq!(hj_bk_k.run_born, 1);
+
+    // Contrast with SpecMode::KindeliaC: local `g((x, 5))` has `run_born == 0`!
+    let mut book_c = Book::with_spec_mode(SpecMode::KindeliaC);
+    assert_eq!(book_load(&mut book_c, book_fn_src).unwrap(), 1);
+    let body_c = body_load(&mut book_c, call_parity_src).unwrap();
+    let jit_c = CompiledJit::compile(&book_c, Some(&body_c), &[0]).unwrap();
+    let mut hi_loc_c = Heap::with_run_capacity(4096, 16384);
+    let mut hj_loc_c = Heap::with_run_capacity(4096, 16384);
+    let vi_loc_c = eval_function(&book_c, Some(&body_c), None, Some(1), Some(37), &mut hi_loc_c, 1000, 1000);
+    let vj_loc_c = jit_c.run(jit_c.body_entry_offset(1).unwrap(), 37, &mut hj_loc_c, 1000, 1000);
+    assert_eq!(vi_loc_c, vj_loc_c);
+    assert_eq!(hi_loc_c.run_born, 0);
+    assert_eq!(hj_loc_c.run_born, 0);
+
+    // 2. Branch-local `λ!` lazy cell read on a kept pair (`128` work) vs erased branch (`0` kept work):
+    let lazy_src = "\
+        f : (⊤ | ⊤) & (U64 & U64) → U64 = λ! λ{\n\
+          -: λ-u. λ-p. 7;\n\
+          +: λ-u. λ! λa. λb. [a + b];\n\
+        };\n";
+    let mut lazy_book_k = Book::with_spec_mode(SpecMode::Kindliad);
+    let lazy_body_k = body_load(&mut lazy_book_k, lazy_src).unwrap();
+    let lazy_jit_k = CompiledJit::compile(&lazy_book_k, Some(&lazy_body_k), &[]).unwrap();
+    let (arm_b, x86_b) = jit::compile_both_arches_for_test(&lazy_book_k, &lazy_body_k);
+    assert!(!arm_b.is_empty() && !x86_b.is_empty());
+
+    let make_outer_with_kept_pair = |side: Val| -> (Heap, Val) {
+        let mut h = Heap::with_run_capacity(4096, 16384);
+        let idx = h.kept.len() as u64;
+        h.kept.push([10, 20]);
+        h.kept_refs.push((1u32 << 31) | 1);
+        h.kept_size.push(1);
+        let kept_p = runtime::encode_kept_cell(idx);
+        let outer = h.val_pair(side, kept_p);
+        (h, outer)
+    };
+
+    // In SpecMode::Kindliad, `-:` erases `p` without executing `λ!` -> 0 kept-read work (only 5 step work)!
+    let (mut hi_neg_k, arg_i_neg_k) = make_outer_with_kept_pair(2);
+    let (mut hj_neg_k, arg_j_neg_k) = make_outer_with_kept_pair(2);
+    let vi_neg_k = eval_function(&lazy_book_k, Some(&lazy_body_k), None, Some(0), Some(arg_i_neg_k), &mut hi_neg_k, 1000, 1000);
+    let vj_neg_k = lazy_jit_k.run(lazy_jit_k.body_entry_offset(0).unwrap(), arg_j_neg_k, &mut hj_neg_k, 1000, 1000);
+    assert_eq!(vi_neg_k, vj_neg_k);
+    assert_eq!(
+        vj_neg_k,
+        Verdict::Ok {
+            value: 7,
+            fuel_left: 995,
+            cold_left: 1000,
+        }
+    );
+
+    // In SpecMode::Kindliad, `+:` executes `λ!` on `p` -> charges 128 kept-read work + 7 step work = 135!
+    let (mut hi_pos_k, arg_i_pos_k) = make_outer_with_kept_pair(3);
+    let (mut hj_pos_k, arg_j_pos_k) = make_outer_with_kept_pair(3);
+    let vi_pos_k = eval_function(&lazy_book_k, Some(&lazy_body_k), None, Some(0), Some(arg_i_pos_k), &mut hi_pos_k, 1000, 1000);
+    let vj_pos_k = lazy_jit_k.run(lazy_jit_k.body_entry_offset(0).unwrap(), arg_j_pos_k, &mut hj_pos_k, 1000, 1000);
+    assert_eq!(vi_pos_k, vj_pos_k);
+    assert_eq!(
+        vj_pos_k,
+        Verdict::Ok {
+            value: 30,
+            fuel_left: 865,
+            cold_left: 1000,
+        }
+    );
+
+    // Contrast with SpecMode::KindeliaC: `head_walk` eagerly opens `kept_pair(10, 20)` at entry even on `-:`!
+    let mut lazy_book_c = Book::with_spec_mode(SpecMode::KindeliaC);
+    let lazy_body_c = body_load(&mut lazy_book_c, lazy_src).unwrap();
+    let lazy_jit_c = CompiledJit::compile(&lazy_book_c, Some(&lazy_body_c), &[]).unwrap();
+    let (mut hi_neg_c, arg_i_neg_c) = make_outer_with_kept_pair(2);
+    let (mut hj_neg_c, arg_j_neg_c) = make_outer_with_kept_pair(2);
+    let vi_neg_c = eval_function(&lazy_book_c, Some(&lazy_body_c), None, Some(0), Some(arg_i_neg_c), &mut hi_neg_c, 1000, 1000);
+    let vj_neg_c = lazy_jit_c.run(lazy_jit_c.body_entry_offset(0).unwrap(), arg_j_neg_c, &mut hj_neg_c, 1000, 1000);
+    assert_eq!(vi_neg_c, vj_neg_c);
+    assert_eq!(
+        vj_neg_c,
+        Verdict::Ok {
+            value: 7,
+            fuel_left: 867, // 1000 - 128 (eager kept read!) - 5 = 867
+            cold_left: 1000,
+        }
+    );
+
+    // 3. Sign-wrapped pair `-(10, 20)` matched directly by `λ{ -: λ! λa. λb. [a + b]; +: λ-x. 0 }` in SpecMode::Kindliad:
+    let sign_pair_src = "\
+        match_sp : ((U64 & U64) | ⊤) → U64 = λ{\n\
+          -: λ! λa. λb. [a + b];\n\
+          +: λ-x. 0;\n\
+        };\n\
+        main : U64 → U64 = λx. match_sp(-(x, 20));\n";
+    let (vi_sp, vj_sp) = run_both(sign_pair_src, 10, 1000);
+    assert_eq!(vi_sp, vj_sp);
+    assert_eq!(
+        vj_sp,
+        Verdict::Ok {
+            value: 30,
+            fuel_left: 991, // 4 in main (tail call) + 5 in match_sp = 9 work
+            cold_left: 1000,
+        }
+    );
+
+    // Also test >20 signs (`21` signs -> heap box cell!) over a pair in SpecMode::Kindliad:
+    let mut ty21 = String::from("(U64 & U64)");
+    let mut pat21 = String::from("λ! λa. λb. [a + b]");
+    let mut inj21 = String::from("(x, 20)");
+    for _ in 0..21 {
+        ty21 = format!("({ty21} | ⊤)");
+        pat21 = format!("λ{{ -: {pat21}; +: λ-z. 0; }}");
+        inj21 = format!("-{inj21}");
+    }
+    let deep_sp_src = format!(
+        "match21 : {ty21} → U64 = {pat21};\nmain : U64 → U64 = λx. match21({inj21});\n"
+    );
+    let (vi_d21, vj_d21) = run_both(&deep_sp_src, 10, 1000);
+    assert_eq!(vi_d21, vj_d21);
+    assert!(matches!(vj_d21, Verdict::Ok { value: 30, .. }));
+}
+
+#[test]
+fn incremental_jit_indirect_book_dispatch_no_arm_and_invalid_entry() {
+    let mut book = Book::new();
+    // File 0 (@0): tail-recursive helper + base op
+    assert_eq!(
+        book_load(&mut book, "add10 : U64 → U64 = λx. [x + 10];\n").unwrap(),
+        1
+    );
+    // File 1 (@1): calls @0 non-tail AND tail-calls local helper
+    assert_eq!(
+        book_load(
+            &mut book,
+            "mul2 : U64 → U64 = λx. [x * 2];\n\
+             step1 : U64 → U64 = λx. mul2(@0(x));\n"
+        )
+        .unwrap(),
+        2
+    );
+    // File 2 (@3): tail-calls @2 (`step1`) and also has a partial-match function (@4)
+    assert_eq!(
+        book_load(
+            &mut book,
+            "chain_tail : U64 → U64 = λx. @2([x + 3]);\n\
+             partial_in_file2 : (⊤ | ⊤) → U64 = λ{ +: λ$ 99; };\n"
+        )
+        .unwrap(),
+        2
+    );
+
+    let body_src = "\
+        call_chain : U64 → U64 = λ+x. [@3(x) + @0(x)];\n\
+        trigger_no_arm : U64 → U64 = λx. @4([x == 12345]);\n";
+    let body = body_load(&mut book, body_src).unwrap();
+
+    let mut inc = IncrementalJit::new();
+    inc.ensure_body_compiled(&book, &body).unwrap();
+    assert_eq!(inc.body_compile_count, 1);
+
+    // 1. Before reaching File 0..2, calling @3 via body must return Verdict::InvalidEntry cleanly!
+    let mut heap = Heap::with_run_capacity(4096, 16384);
+    assert_eq!(
+        inc.run_body(0, 5, &mut heap, 10_000, 10_000),
+        Verdict::InvalidEntry,
+        "calling unreached @3 with empty dispatch slot must yield InvalidEntry"
+    );
+
+    // 2. Incrementally compile File 2 ONLY (leaving @0/@2 uncompiled) -> @3 jumps to @2 which is 0 -> InvalidEntry!
+    inc.ensure_book_file_compiled(&book, 2).unwrap();
+    assert_eq!(inc.book_file_compile_count, 1);
+    assert_eq!(
+        inc.run_body(0, 5, &mut heap, 10_000, 10_000),
+        Verdict::InvalidEntry,
+        "calling @3 whose transitive target @2 is uncompiled must yield InvalidEntry"
+    );
+
+    // 3. Compile File 0 and File 1 incrementally (each compiled at most once!)
+    inc.ensure_book_file_compiled(&book, 0).unwrap();
+    inc.ensure_book_file_compiled(&book, 1).unwrap();
+    // Idempotent re-calls must NOT recompile!
+    inc.ensure_body_compiled(&book, &body).unwrap();
+    inc.ensure_book_file_compiled(&book, 0).unwrap();
+    inc.ensure_book_file_compiled(&book, 1).unwrap();
+    inc.ensure_book_file_compiled(&book, 2).unwrap();
+    assert_eq!(inc.body_compile_count, 1);
+    assert_eq!(inc.book_file_compile_count, 3);
+
+    // 4. Execute `call_chain(5)` = ((5 + 3 + 10) * 2) + (5 + 10) = 36 + 15 = 51; verify exact parity!
+    let mut heap_j = Heap::with_run_capacity(4096, 16384);
+    let mut heap_i = Heap::with_run_capacity(4096, 16384);
+    let vj = inc.run_body(0, 5, &mut heap_j, 10_000, 10_000);
+    let vi = eval_function(&book, Some(&body), None, Some(0), Some(5), &mut heap_i, 10_000, 10_000);
+    assert_eq!(vi, vj);
+    assert!(matches!(vj, Verdict::Ok { value: 51, .. }));
+
+    // Direct `run_book` on @3(5) = 36 also matches Interpreter!
+    let vj_b = inc.run_book(3, 5, &mut heap_j, 10_000, 10_000);
+    let vi_b = eval_function(&book, Some(&body), Some(3), None, Some(5), &mut heap_i, 10_000, 10_000);
+    assert_eq!(vi_b, vj_b);
+    assert!(matches!(vj_b, Verdict::Ok { value: 36, .. }));
+
+    // 5. `NoArm` inside independently compiled File 2 must report exact `partial_in_file2` name!
+    let vj_na = inc.run_body(1, 0, &mut heap_j, 10_000, 10_000);
+    let vi_na = eval_function(&book, Some(&body), None, Some(1), Some(0), &mut heap_i, 10_000, 10_000);
+    assert_eq!(vi_na, vj_na);
+    assert_eq!(
+        vj_na,
+        Verdict::NoArm {
+            fun_name: "partial_in_file2".to_string(),
+            side: 0,
+        }
+    );
+}
+
+#[test]
+fn d6_left_nested_pair_across_2p18_alloc_charges_cold_read() {
+    // 1. Adversarial left-nested pair `((10, 20), burn(n, 0))` where `burn` allocates `> 2^18`
+    //    real heap cells (`262_145 > WINDOW = 262_144`) AFTER `(10, 20)` is born at `cid = 0`!
+    //    In `SpecMode::Kindliad`:
+    //    - `f`'s left pair `(10, 20)` MUST NOT be unboxed (`nodes[left].marks |= 2`), so `(10, 20)`
+    //      is materialized at `cid = 0` BEFORE `burn` runs.
+    //    - Opening `(10, 20)` inside `f` sees `run_born - 0 >= 2^18` and incurs an exact `COLD_WORK`
+    //      (`256`) cold read on BOTH Interpreter and CompiledJit!
+    let real_burn_src = r#"
+        f : (U64 & U64) & U64 → U64 = λ! λ! λa. λb. λc. [a + [b + c]];
+        drop_pair : (U64 & U64) & U64 & U64 → U64 = λ! λ-p. λ! λi. λacc. burn(i, acc);
+        burn_step : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
+            -: λ$ λ! λ-i. λacc. acc;
+            +: λ$ λ! λ+i. λacc. drop_pair((0, 0), ([i - 1], [acc + 1]));
+        };
+        burn : U64 & U64 → U64 = λ! λ+i. λacc. burn_step([0 < i], (i, acc));
+        main : U64 → U64 = λn. f(((10, 20), burn(n, 0)));
+    "#;
+    let fuel: u64 = 20_000_000;
+    let iters_real: u64 = 262_145;
+    let mut book = Book::with_spec_mode(SpecMode::Kindliad);
+    let body = body_load(&mut book, real_burn_src).unwrap();
+    let last = body.last_fun.unwrap() as usize;
+    let (arm_b, x86_b) = jit::compile_both_arches_for_test(&book, &body);
+    assert!(!arm_b.is_empty() && !x86_b.is_empty());
+
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+    let entry = jit.body_entry_offset(last).unwrap();
+
+    let mut heap_i = Heap::new();
+    let mut heap_j = Heap::new();
+    let vi = eval_function(&book, Some(&body), None, Some(last), Some(iters_real), &mut heap_i, fuel, fuel);
+    let vj = jit.run(entry, iters_real, &mut heap_j, fuel, fuel);
+    assert_eq!(vi, vj);
+    assert_eq!(heap_i.run_born, heap_j.run_born);
+    assert!(heap_j.run_born > WINDOW);
+    match vj {
+        Verdict::Ok {
+            value, cold_left, ..
+        } => {
+            assert_eq!(value, 30 + iters_real);
+            assert_eq!(
+                cold_left,
+                fuel - COLD_WORK,
+                "opening left-nested (10, 20) born at cid=0 after >2^18 sibling births must charge exact 256 cold read"
+            );
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // 2. Purely virtual unboxed spine births (`IrOp::BumpCells` only, 0 physical heap stores inside
+    //    `vburn`!) exceeding `WINDOW = 2^18` (`90_000 * 3 = 270_000 > 262_144`) MUST ALSO age
+    //    `(10, 20)` at `cid = 0` past `WINDOW` and charge an exact `256` cold read!
+    let virtual_burn_src = r#"
+        f : (U64 & U64) & U64 → U64 = λ! λ! λa. λb. λc. [a + [b + c]];
+        vburn_step : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
+            -: λ$ λ! λ-i. λacc. acc;
+            +: λ$ λ! λ+i. λacc. vburn([i - 1], [acc + 1]);
+        };
+        vburn : U64 & U64 → U64 = λ! λ+i. λacc. vburn_step([0 < i], (i, acc));
+        main : U64 → U64 = λn. f(((10, 20), vburn(n, 0)));
+    "#;
+    let iters_virt: u64 = 90_000; // 3 * 90_000 + 3 = 270_003 virtual births > 262_144!
+    let body_v = body_load(&mut book, virtual_burn_src).unwrap();
+    let last_v = body_v.last_fun.unwrap() as usize;
+    let jit_v = CompiledJit::compile(&book, Some(&body_v), &[]).unwrap();
+    let entry_v = jit_v.body_entry_offset(last_v).unwrap();
+
+    let mut heap_vi = Heap::new();
+    let mut heap_vj = Heap::new();
+    let vvi = eval_function(&book, Some(&body_v), None, Some(last_v), Some(iters_virt), &mut heap_vi, fuel, fuel);
+    let vvj = jit_v.run(entry_v, iters_virt, &mut heap_vj, fuel, fuel);
+    assert_eq!(vvi, vvj);
+    // 1 (`(10, 20)`) + (3 * 90_000 + 3) (`vburn`) + 1 (outer `f(...)` pair) = 270_005 births
+    assert_eq!(heap_vi.run_born, 3 * iters_virt + 5);
+    assert_eq!(heap_vj.run_born, 3 * iters_virt + 5);
+    match vvj {
+        Verdict::Ok {
+            value, cold_left, ..
+        } => {
+            assert_eq!(value, 30 + iters_virt);
+            assert_eq!(
+                cold_left,
+                fuel - COLD_WORK,
+                "virtual BumpCells births must advance BP so cid=0 ages past 2^18 and charges 256 cold read"
+            );
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // 3. Guard against reordering `Get` on `left` vs `right` at boxed entry (`NoArm` after `left` `Get`
+    //    must NOT eagerly read a kept `right` pair!)
+    let left_get_no_arm_src = r#"
+        g : ((⊤ | ⊤) & U64) & (U64 & U64) → U64 =
+            λ! λ! λ{ +: λ$ λx. λ! λa. λb. [x + [a + b]]; };
+    "#;
+    let body_lg = body_load(&mut book, left_get_no_arm_src).unwrap();
+    assert_eq!(
+        body_lg.funs[0].shape.pair_count(),
+        1,
+        "Get on non-spine left must prevent unboxing right pair across boxed_entry"
+    );
+    let jit_lg = CompiledJit::compile(&book, Some(&body_lg), &[]).unwrap();
+    let make_lg_arg = || {
+        let mut h = Heap::with_run_capacity(4096, 16384);
+        let idx = h.kept.len() as u64;
+        h.kept.push([100, 200]);
+        h.kept_refs.push((1u32 << 31) | 1);
+        h.kept_size.push(1);
+        let kept_r = runtime::encode_kept_cell(idx);
+        let left_p = h.val_pair(2, 7); // `-$` (missing `-:` arm!)
+        let outer = h.val_pair(left_p, kept_r);
+        (h, outer)
+    };
+    // With fuel = 10 (< 128 kept read!), `g` must hit `NoArm` (NOT `OutOfWork` from eagerly reading `kept_r`!)
+    let (mut hi_lg, arg_i_lg) = make_lg_arg();
+    let (mut hj_lg, arg_j_lg) = make_lg_arg();
+    let vi_lg = eval_function(&book, Some(&body_lg), None, Some(0), Some(arg_i_lg), &mut hi_lg, 10, 10);
+    let vj_lg = jit_lg.run(jit_lg.body_entry_offset(0).unwrap(), arg_j_lg, &mut hj_lg, 10, 10);
+    assert_eq!(vi_lg, vj_lg);
+    assert_eq!(
+        vj_lg,
+        Verdict::NoArm {
+            fun_name: "g".to_string(),
+            side: 0,
+        }
+    );
+}

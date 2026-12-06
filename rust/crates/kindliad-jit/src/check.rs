@@ -482,6 +482,126 @@ pub fn compute_head_shape(terms: &[Term], root_tree: u32) -> HeadShape {
     HeadShape { nodes: result }
 }
 
+/// Compute `head_new` shape for a function tree under explicit `mode`:
+/// - [`SpecMode::KindeliaC`]: matches `clang/nanobend.c` `head_new` verbatim.
+/// - [`SpecMode::Kindliad`]: sound rightmost-spine `D6` register unboxing preserving 100%
+///   bit-for-bit `Eval.lean` equivalence (`cells_born`, `work_left`, `cold_left`, `verdict`,
+///   and hot-page FIFO order):
+///   1. `TermKind::Lam` always sets `marks |= 2` (even for `VarMark::Erase`, so an erased pair
+///      is never eagerly opened).
+///   2. `TermKind::Mat` only recurses across total `⊤ | ⊤` matches (`neg != 0 && pos != 0` on
+///      `Sum(Top, Top)`), which perform zero cell reads and cannot hit `NoArm`; any other `Mat`
+///      marks all remaining candidates in `todo` with `marks |= 2`.
+///   3. Rightmost-spine restriction: `left` of every `TermKind::Get` gets `marks |= 2` (`None`
+///      in `todo`), and any `TermKind::Get` on a non-spine (`None`) slot marks all remaining
+///      candidates in `todo` with `marks |= 2` so `boxed_entry` never reorders cell reads.
+pub fn compute_head_shape_with_mode(
+    book: &Book,
+    body_types: &[TypeNode],
+    terms: &[Term],
+    root_tree: u32,
+    mode: SpecMode,
+) -> HeadShape {
+    if mode == SpecMode::KindeliaC {
+        return compute_head_shape(terms, root_tree);
+    }
+
+    #[derive(Default)]
+    struct Node {
+        marks: u8,
+        children: Option<(usize, usize)>,
+        get_term: u32,
+    }
+
+    let mut nodes = vec![Node::default()];
+    let mut worklist: Vec<(u32, Vec<Option<usize>>)> = vec![(root_tree, vec![Some(0)])];
+
+    while let Some((mut t, mut todo)) = worklist.pop() {
+        while !todo.is_empty() && t != 0 && terms[t as usize].is_lam_tree() {
+            let x = todo.pop().unwrap();
+            match terms[t as usize].kind {
+                TermKind::Mat { neg, pos } => {
+                    if let Some(idx) = x {
+                        nodes[idx].marks |= 2;
+                    }
+                    if !todo.is_empty() {
+                        let mty = book.get_type(terms[t as usize].ty, body_types);
+                        let is_total_bool_sum = neg != 0
+                            && pos != 0
+                            && mty.tag == TypeTag::Sum
+                            && book.get_type(mty.a, body_types).tag == TypeTag::Top
+                            && book.get_type(mty.b, body_types).tag == TypeTag::Top;
+                        if is_total_bool_sum {
+                            todo.push(None);
+                            worklist.push((pos, todo.clone()));
+                            worklist.push((neg, todo));
+                        } else {
+                            for rem in todo.iter().flatten() {
+                                nodes[*rem].marks |= 2;
+                            }
+                        }
+                    }
+                    break;
+                }
+                TermKind::Get { body } => {
+                    let Some(idx) = x else {
+                        for rem in todo.iter().flatten() {
+                            nodes[*rem].marks |= 2;
+                        }
+                        break;
+                    };
+                    let (_left, right) = if let Some(kids) = nodes[idx].children {
+                        kids
+                    } else {
+                        let left = nodes.len();
+                        nodes.push(Node {
+                            marks: 2,
+                            children: None,
+                            get_term: 0,
+                        });
+                        let right = nodes.len();
+                        nodes.push(Node::default());
+                        nodes[idx].children = Some((left, right));
+                        nodes[idx].get_term = t;
+                        (left, right)
+                    };
+                    nodes[idx].marks |= 1;
+                    todo.push(Some(right));
+                    todo.push(None);
+                    t = body;
+                }
+                TermKind::Lam { body, .. } | TermKind::Uni { body } => {
+                    if let Some(idx) = x {
+                        nodes[idx].marks |= 2;
+                    }
+                    t = body;
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut stack = vec![0usize];
+    while let Some(idx) = stack.pop() {
+        let is_shape_pair = (nodes[idx].marks & 3) == 1;
+        let kids = if is_shape_pair {
+            nodes[idx].children
+        } else {
+            None
+        };
+        if let Some((left, right)) = kids {
+            nodes[left].marks |= 2;
+            result.push(nodes[idx].get_term);
+            stack.push(right);
+            stack.push(left);
+        } else {
+            result.push(0);
+        }
+    }
+    HeadShape { nodes: result }
+}
+
 /// Walk `shape` against either an argument AST term (`Some(arg_term)`) or `None`.
 ///
 /// Matches `nanobend.c` `head_walk`:

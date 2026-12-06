@@ -63,6 +63,7 @@ enum Cont {
         target: CallTarget,
         tail: bool,
         unboxed: bool,
+        pair_count: usize,
         /// Remaining `(slot_idx, term_id)` parts to evaluate in order.
         remaining: Vec<(usize, u32)>,
         /// Collected slot values indexed by `slot_idx`.
@@ -169,11 +170,7 @@ pub fn eval_function(
         let btypes = get_body_types(frame.file);
         let fdef = &lf.funs[frame.fun_idx];
         let shape = &fdef.shape;
-        let (at, _of, pair_slots, pair_count) = if book.spec_mode == crate::SpecMode::KindeliaC {
-            head_walk(shape, &lf.terms, None).unwrap()
-        } else {
-            (vec![1], Vec::new(), Vec::new(), 0)
-        };
+        let (at, _of, pair_slots, pair_count) = head_walk(shape, &lf.terms, None).unwrap();
 
         // Slot storage for pattern matching (`1`-indexed slots like `nanobend.c`), bounded to
         // actual entry + `Get` slot usage without retaining bloated tail-call capacity.
@@ -542,22 +539,17 @@ pub fn eval_function(
                             inner_ty: m.ty,
                         });
                     }
-                    // Check same-file `head_walk` shape unboxing (`SpecMode::KindeliaC` only;
-                    // `SpecMode::Kindliad` uses semantic value-provenance per `DIVERGENCE.md` D6).
-                    let unbox_plan = if book.spec_mode == crate::SpecMode::KindeliaC {
-                        match target {
-                            CallTarget::Local(fid) if arg != 0 => {
-                                let target_shape = &lf.funs[fid as usize].shape;
-                                if target_shape.pair_count() > 0 {
-                                    head_walk(target_shape, &lf.terms, Some(arg))
-                                } else {
-                                    None
-                                }
+                    // Check same-file `head_walk` shape unboxing (`fdef.shape` is mode-aware).
+                    let unbox_plan = match target {
+                        CallTarget::Local(fid) if arg != 0 => {
+                            let target_shape = &lf.funs[fid as usize].shape;
+                            if target_shape.pair_count() > 0 {
+                                head_walk(target_shape, &lf.terms, Some(arg))
+                            } else {
+                                None
                             }
-                            _ => None,
                         }
-                    } else {
-                        None
+                        _ => None,
                     };
 
                     let (unboxed, pair_count, parts): (bool, usize, Vec<(usize, u32)>) =
@@ -575,10 +567,9 @@ pub fn eval_function(
                             (false, 0, Vec::new())
                         };
 
-                    frame.pending_work += (pair_count as u64) + u64::from(!tail);
-
                     if parts.is_empty() {
                         // Constant call (0 arguments): pay work and jump immediately!
+                        frame.pending_work += u64::from(!tail);
                         let to_pay = frame.pending_work;
                         if fuel < to_pay {
                             return Verdict::OutOfWork;
@@ -615,6 +606,10 @@ pub fn eval_function(
                         }
                     }
 
+                    if book.spec_mode == crate::SpecMode::KindeliaC {
+                        frame.pending_work += (pair_count as u64) + u64::from(!tail);
+                    }
+
                     let num_slots = if unboxed { 2 * pair_count + 1 } else { 1 };
                     let mut iter = parts.into_iter();
                     let (first_slot, first_term) = iter.next().unwrap();
@@ -628,6 +623,7 @@ pub fn eval_function(
                         target,
                         tail,
                         unboxed,
+                        pair_count,
                         remaining,
                         vals: vec![0; num_slots],
                         cur_slot: first_slot,
@@ -715,6 +711,7 @@ pub fn eval_function(
                         target,
                         tail,
                         unboxed,
+                        pair_count,
                         mut remaining,
                         mut vals,
                         cur_slot,
@@ -726,6 +723,7 @@ pub fn eval_function(
                                 target,
                                 tail,
                                 unboxed,
+                                pair_count,
                                 remaining,
                                 vals,
                                 cur_slot: next_slot,
@@ -736,12 +734,29 @@ pub fn eval_function(
                             continue 'eval_expr;
                         }
                         // All argument parts evaluated! Pay accumulated work BEFORE entering callee.
-                        let total_pay = pending_work + frame.pending_work;
+                        let post_arg_work = if book.spec_mode == crate::SpecMode::Kindliad {
+                            (pair_count as u64) + u64::from(!tail)
+                        } else {
+                            0
+                        };
+                        let total_pay = pending_work + frame.pending_work + post_arg_work;
                         if fuel < total_pay {
                             return Verdict::OutOfWork;
                         }
                         fuel -= total_pay;
                         frame.pending_work = 0;
+
+                        if unboxed && pair_count > 0 && book.spec_mode == crate::SpecMode::Kindliad
+                        {
+                            let Some(new_born) = heap.run_born.checked_add(pair_count as u64)
+                            else {
+                                return Verdict::OutOfWork;
+                            };
+                            if !heap.try_ensure_run_capacity(new_born) {
+                                return Verdict::OutOfWork;
+                            }
+                            heap.run_born = new_born;
+                        }
 
                         let (next_file, next_fun) = resolve_target(book, frame.file, target);
                         entry_vals = vals;

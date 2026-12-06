@@ -771,13 +771,45 @@ fn diff_and_bench_against_kindelia_c() {
         };\n\
         go : U64 & U64 → U64 = λ! λ+n. λacc. step([0 < n], (n, acc));\n\
         main : U64 → U64 = λn. go(n, 0);\n";
+    let bw = 1u64 << 28;
+    let mut heap = Heap::new();
+
+    // 1. SpecMode::Kindliad (default: sound rightmost-spine D6 unboxing + 42M virtual cell births)
+    let mut book_k = Book::new();
+    assert_eq!(book_k.spec_mode, SpecMode::Kindliad);
+    let body_k = body_load(&mut book_k, loop_src).unwrap();
+    let last_k = body_k.last_fun.unwrap() as usize;
+    let jit_k = CompiledJit::compile(&book_k, Some(&body_k), &[]).unwrap();
+    let entry_k = jit_k.body_entry_offset(last_k).unwrap();
+    // Pre-warm single stack page once so timing matches C's static BSS arena
+    let _ = jit_k.run(entry_k, 1, &mut heap, bw, bw);
+    heap.heap_back();
+
+    let t3_k = Instant::now();
+    let vk = jit_k.run(entry_k, 14_000_000, &mut heap, bw, bw);
+    let r_jit_k_sec = t3_k.elapsed().as_secs_f64();
+    let Verdict::Ok {
+        value: r_jit_k_out,
+        fuel_left: fuel_left_k,
+        cold_left: cold_left_k,
+    } = vk
+    else {
+        panic!("Kindliad JIT bench failed: {vk:?}");
+    };
+    let r_jit_k_work = bw - fuel_left_k;
+    let r_jit_k_born = heap.run_born;
+    assert_eq!(r_jit_k_out, c_jit_out, "Kindliad 2^28 loop output mismatch with C");
+    assert_eq!(r_jit_k_work, c_jit_work, "Kindliad 2^28 loop exact work mismatch with C");
+    assert_eq!(cold_left_k, bw);
+    assert_eq!(r_jit_k_born, 42_000_003, "Kindliad D6 exact virtual cell births mismatch");
+    heap.heap_back();
+
+    // 2. SpecMode::KindeliaC (full C head_walk parity, 0 births)
     let mut book = Book::with_spec_mode(SpecMode::KindeliaC);
     let body = body_load(&mut book, loop_src).unwrap();
     let last = body.last_fun.unwrap() as usize;
     let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
     let entry = jit.body_entry_offset(last).unwrap();
-    let mut heap = Heap::new();
-    let bw = 1u64 << 28;
     let t3 = Instant::now();
     let v = jit.run(entry, 14_000_000, &mut heap, bw, bw);
     let r_jit_sec = t3.elapsed().as_secs_f64();
@@ -790,6 +822,7 @@ fn diff_and_bench_against_kindelia_c() {
         panic!("JIT bench failed: {v:?}");
     };
     let r_jit_work = bw - fuel_left;
+    assert_eq!(heap.run_born, 0);
     std::hint::black_box(rsink);
 
     // Exact work & output parity on the 2^28 benchmark itself!
@@ -818,10 +851,17 @@ fn diff_and_bench_against_kindelia_c() {
         r_par_pow_mhs / c_pow_mhs
     );
     eprintln!(
-        "  JIT 2^28  : Rust {:.4} s   vs  C {:.4} s   ({:.2}x speedup, exact work={} == C)",
-        r_jit_sec,
+        "  JIT 2^28  : SpecMode::Kindliad (D6, 42M virtual births): {:.4} s ({:.2}x vs C {:.4} s, work={})",
+        r_jit_k_sec,
+        c_jit_sec / r_jit_k_sec,
         c_jit_sec,
+        r_jit_k_work
+    );
+    eprintln!(
+        "  JIT 2^28  : SpecMode::KindeliaC                        : {:.4} s ({:.2}x vs C {:.4} s, work={})",
+        r_jit_sec,
         c_jit_sec / r_jit_sec,
+        c_jit_sec,
         r_jit_work
     );
     eprintln!("========================================================================================\n");
