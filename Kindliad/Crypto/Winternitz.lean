@@ -1241,3 +1241,417 @@ theorem restore_dilemma {Key Req : Type} (W : AbstractWallet Key Req)
   exact hdistinct heq
 
 end Kindliad.Crypto
+
+/-! ## §7. Two-Signature Reuse: Minimum Envelope, Zero-Break Forward Forgery, and Forgery-Set Expansion -/
+
+namespace Kindliad.Crypto
+
+private theorem uint8_toNat_ofNat_lt {n : Nat} (h : n < 256) :
+    (UInt8.ofNat n).toNat = n := by
+  simp [UInt8.toNat_ofNat', Nat.mod_eq_of_lt h]
+
+/-- Construct a 32-byte `Hash` from its 32 byte values. -/
+def hashOfBytes (f : Fin 32 → UInt8) : Hash :=
+  ⟨⟨((List.finRange 32).map f).toArray⟩, by simp [ByteArray.size, List.length_finRange]⟩
+
+@[simp] theorem hashOfBytes_byte (f : Fin 32 → UInt8) (i : Fin 32) :
+    (hashOfBytes f).byte i = f i := by
+  show ((List.finRange 32).map f)[i.val]'(by simp [List.length_finRange]) = f i
+  simp [List.getElem_finRange]
+
+/-- Coordinatewise minimum envelope exposed by releasing two signatures `(d1, d2)` under one key. -/
+def minEnvelope (d1 d2 : Hash) : Hash :=
+  hashOfBytes fun i =>
+    if (d1.byte i).toNat ≤ (d2.byte i).toNat then d1.byte i else d2.byte i
+
+theorem minEnvelope_byte_toNat (d1 d2 : Hash) (i : Fin 32) :
+    ((minEnvelope d1 d2).byte i).toNat = min (d1.byte i).toNat (d2.byte i).toNat := by
+  rw [minEnvelope, hashOfBytes_byte]
+  if h : (d1.byte i).toNat ≤ (d2.byte i).toNat then
+    simp [h, Nat.min_eq_left h]
+  else
+    simp [h, Nat.min_eq_right (Nat.le_of_not_le h)]
+
+/-- L1 byte distance `∑ |d1[i] - d2[i]|` across all 32 digest coordinates. -/
+def l1ByteDist (d1 d2 : Hash) : Nat :=
+  (List.finRange 32).foldl
+    (fun acc i => acc + ((d1.byte i).toNat - (d2.byte i).toNat) + ((d2.byte i).toNat - (d1.byte i).toNat))
+    0
+
+/-- Constructive zero-break forward-hash forger for any 3rd digest `d3` dominating `minEnvelope d1 d2`. -/
+def twoSigForgeSig (H : HashFn) (sig1 : Signature) (d1 : Hash) (sig2 : Signature) (d2 : Hash)
+    (d3 : Hash) : Signature :=
+  Signature.ofFn fun i =>
+    if (d1.byte i).toNat ≤ (d2.byte i).toNat then
+      chainWalk H ((d3.byte i).toNat - (d1.byte i).toNat) (sig1.link i)
+    else
+      chainWalk H ((d3.byte i).toNat - (d2.byte i).toNat) (sig2.link i)
+
+/-- **Sharp Refutation Theorem (`twoSig_forward_forge_valid`)**:
+For *every* hash function `H`, *every* secret, and *every* 3rd message `m3` whose digest
+`d3 = H m3` sums to `4,080` and dominates `minEnvelope d1 d2`, `twoSigForgeSig` produces a
+valid WOTS+C signature with **zero collisions and zero preimages**. -/
+theorem twoSig_forward_forge_valid (H : HashFn) (secret : Hash) (d1 d2 : Hash) (m3 : ByteArray)
+    (hsum3 : (H m3).byteSum = signSum)
+    (hdom : ∀ i : Fin 32, min (d1.byte i).toNat (d2.byte i).toNat ≤ ((H m3).byte i).toNat) :
+    verifies H (pubkey H secret) m3
+      (twoSigForgeSig H (sign H secret d1) d1 (sign H secret d2) d2 (H m3)) := by
+  refine ⟨hsum3, ?_⟩
+  unfold openKey pubkey
+  apply congrArg H
+  apply congrArg concat32
+  funext i
+  unfold openTops top twoSigForgeSig sign
+  rw [Signature.link_ofFn]
+  have hdomi := hdom i
+  have hm3le : ((H m3).byte i).toNat ≤ 255 := Nat.lt_succ_iff.mp ((H m3).byte i).toNat_lt
+  if h12 : (d1.byte i).toNat ≤ (d2.byte i).toNat then
+    simp only [h12, ↓reduceIte, Signature.link_ofFn, ← chainWalk_add]
+    have hle1 : (d1.byte i).toNat ≤ ((H m3).byte i).toNat := by
+      simpa [Nat.min_eq_left h12] using hdomi
+    have hsum : 255 - ((H m3).byte i).toNat + (((H m3).byte i).toNat - (d1.byte i).toNat +
+        (d1.byte i).toNat) = 255 := by omega
+    rw [hsum]
+  else
+    simp only [h12, ↓reduceIte, Signature.link_ofFn, ← chainWalk_add]
+    have hle2 : (d2.byte i).toNat ≤ ((H m3).byte i).toNat := by
+      simpa [Nat.min_eq_right (Nat.le_of_not_le h12)] using hdomi
+    have hsum : 255 - ((H m3).byte i).toNat + (((H m3).byte i).toNat - (d2.byte i).toNat +
+        (d2.byte i).toNat) = 255 := by omega
+    rw [hsum]
+
+private theorem foldl_sum_cons (f : Fin 32 → Nat) (x : Fin 32) (xs : List (Fin 32)) :
+    (x :: xs).foldl (fun acc i => acc + f i) 0 = f x + xs.foldl (fun acc i => acc + f i) 0 := by
+  simp only [List.foldl_cons, Nat.zero_add]
+  simpa [Nat.add_zero] using foldl_add_shift f xs (f x) 0
+
+private theorem foldl_sum_add (f g : Fin 32 → Nat) (l : List (Fin 32)) :
+    l.foldl (fun acc i => acc + (f i + g i)) 0 =
+      l.foldl (fun acc i => acc + f i) 0 + l.foldl (fun acc i => acc + g i) 0 := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [foldl_sum_cons (fun i => f i + g i), foldl_sum_cons f, foldl_sum_cons g, ih]
+    omega
+
+private theorem foldl_sum_const (c : Nat) (l : List (Fin 32)) :
+    l.foldl (fun acc _ => acc + c) 0 = c * l.length := by
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    rw [foldl_sum_cons (fun _ => c), ih, List.length_cons, Nat.mul_add, Nat.mul_one]
+    omega
+
+private theorem foldl_sum_congr (f g : Fin 32 → Nat) (l : List (Fin 32))
+    (h : ∀ i ∈ l, f i = g i) :
+    l.foldl (fun acc i => acc + f i) 0 = l.foldl (fun acc i => acc + g i) 0 := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [foldl_sum_cons f, foldl_sum_cons g, h x List.mem_cons_self,
+      ih (fun i hi => h i (List.mem_cons_of_mem x hi))]
+
+private theorem foldl_sum_mul (c : Nat) (f : Fin 32 → Nat) (l : List (Fin 32)) :
+    l.foldl (fun acc i => acc + c * f i) 0 = c * l.foldl (fun acc i => acc + f i) 0 := by
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    rw [foldl_sum_cons (fun i => c * f i), foldl_sum_cons f, ih, Nat.mul_add]
+
+private theorem foldl_sum_le_255_countP (f : Fin 32 → Nat) (l : List (Fin 32))
+    (hle : ∀ i ∈ l, f i ≤ 255) :
+    l.foldl (fun acc i => acc + (255 - f i)) 0 ≤
+      255 * l.countP (fun i => decide (f i < 255)) := by
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    rw [foldl_sum_cons (fun i => 255 - f i), List.countP_cons]
+    have hx := hle x List.mem_cons_self
+    have hih := ih (fun i hi => hle i (List.mem_cons_of_mem x hi))
+    if hlt : f x < 255 then
+      have hd : decide (f x < 255) = true := decide_eq_true hlt
+      rw [hd]
+      simp only [↓reduceIte, Nat.mul_add, Nat.mul_one]
+      omega
+    else
+      have hd : decide (f x < 255) = false := decide_eq_false hlt
+      rw [hd]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      omega
+
+private theorem foldl_sum_headroom_split (f : Fin 32 → Nat) (p : Fin 32) (l : List (Fin 32))
+    (hnd : l.Nodup) (hle : ∀ i ∈ l, f i ≤ 255) :
+    l.foldl (fun acc i => acc + (255 - f i)) 0 ≤
+      (if p ∈ l then 255 - f p else 0) +
+      255 * l.countP (fun i => decide (i ≠ p ∧ f i < 255)) := by
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    obtain ⟨hx_not_mem, hnd_xs⟩ := List.nodup_cons.mp hnd
+    rw [foldl_sum_cons (fun i => 255 - f i), List.countP_cons]
+    have hx := hle x List.mem_cons_self
+    have hih := ih hnd_xs (fun i hi => hle i (List.mem_cons_of_mem x hi))
+    if hxp : x = p then
+      subst hxp
+      have hd : decide (x ≠ x ∧ f x < 255) = false := decide_eq_false (fun h => h.1 rfl)
+      rw [hd]
+      simp only [List.mem_cons_self, ↓reduceIte, Bool.false_eq_true, hx_not_mem] at hih ⊢
+      omega
+    else
+      have hmem : (p ∈ x :: xs) ↔ (p ∈ xs) := by
+        simp [List.mem_cons, Ne.symm hxp]
+      if hlt : f x < 255 then
+        have hd : decide (x ≠ p ∧ f x < 255) = true := decide_eq_true ⟨hxp, hlt⟩
+        rw [hd]
+        simp only [hmem, ↓reduceIte, Nat.mul_add, Nat.mul_one]
+        omega
+      else
+        have hd : decide (x ≠ p ∧ f x < 255) = false := decide_eq_false (fun h => hlt h.2)
+        rw [hd]
+        simp only [hmem, Bool.false_eq_true, ↓reduceIte]
+        omega
+
+/-- Exact identity relating exposed envelope slack `4,080 - (minEnvelope d1 d2).byteSum`
+to the L1 distance `l1ByteDist d1 d2`. -/
+theorem two_mul_slack_eq_l1ByteDist (d1 d2 : Hash)
+    (hs1 : d1.byteSum = signSum) (hs2 : d2.byteSum = signSum) :
+    2 * (signSum - (minEnvelope d1 d2).byteSum) = l1ByteDist d1 d2 := by
+  let diffFn : Fin 32 → Nat :=
+    fun i => ((d1.byte i).toNat - (d2.byte i).toNat) + ((d2.byte i).toNat - (d1.byte i).toNat)
+  have hpoint : ∀ i ∈ List.finRange 32,
+      2 * ((minEnvelope d1 d2).byte i).toNat + diffFn i =
+      (d1.byte i).toNat + (d2.byte i).toNat := by
+    intro i _
+    dsimp only [diffFn]
+    rw [minEnvelope_byte_toNat]
+    omega
+  have hsum := foldl_sum_congr _ _ (List.finRange 32) hpoint
+  rw [foldl_sum_add (fun i => 2 * ((minEnvelope d1 d2).byte i).toNat) diffFn,
+      foldl_sum_mul 2 (fun i => ((minEnvelope d1 d2).byte i).toNat),
+      foldl_sum_add (fun i => (d1.byte i).toNat) (fun i => (d2.byte i).toNat)] at hsum
+  have hl1 : l1ByteDist d1 d2 = (List.finRange 32).foldl (fun acc i => acc + diffFn i) 0 := by
+    simp only [l1ByteDist, diffFn, Nat.add_assoc]
+  unfold Hash.byteSum at hs1 hs2 ⊢
+  rw [← hl1, hs1, hs2] at hsum
+  omega
+
+/-- Single-unit constant-sum perturbation of `d`: decrement byte `p` by `1` and increment byte `q` by `1`. -/
+private def bumpDigest (d : Hash) (p q : Fin 32) : Hash :=
+  hashOfBytes fun i =>
+    if i = p then UInt8.ofNat ((d.byte p).toNat - 1)
+    else if i = q then UInt8.ofNat ((d.byte q).toNat + 1)
+    else d.byte i
+
+private theorem bumpDigest_byte (d : Hash) (p q i : Fin 32) :
+    (bumpDigest d p q).byte i =
+      if i = p then UInt8.ofNat ((d.byte p).toNat - 1)
+      else if i = q then UInt8.ofNat ((d.byte q).toNat + 1)
+      else d.byte i := by
+  unfold bumpDigest
+  exact hashOfBytes_byte _ i
+
+private theorem bumpDigest_byteSum (d : Hash) (p q : Fin 32)
+    (hpq : q ≠ p) (hp : 1 ≤ (d.byte p).toNat) (hq : (d.byte q).toNat < 255) :
+    (bumpDigest d p q).byteSum = d.byteSum := by
+  have haux : ∀ (l : List (Fin 32)), l.Nodup →
+      l.foldl (fun acc i => acc + ((bumpDigest d p q).byte i).toNat) 0 + (if p ∈ l then 1 else 0) =
+        l.foldl (fun acc i => acc + (d.byte i).toNat) 0 + (if q ∈ l then 1 else 0) := by
+    intro l hnd
+    induction l with
+    | nil => simp
+    | cons x xs ih =>
+      obtain ⟨hx_not_mem, hnd_xs⟩ := List.nodup_cons.mp hnd
+      have hih := ih hnd_xs
+      rw [foldl_sum_cons (fun i => ((bumpDigest d p q).byte i).toNat),
+          foldl_sum_cons (fun i => (d.byte i).toNat), bumpDigest_byte]
+      if hxp : x = p then
+        subst x
+        have hpx : ¬ (p = q) := Ne.symm hpq
+        have hqp_mem : (q ∈ p :: xs) ↔ (q ∈ xs) := by simp [List.mem_cons, hpq]
+        have hlt : (d.byte p).toNat - 1 < 256 := by have := (d.byte p).toNat_lt; omega
+        simp only [↓reduceIte, List.mem_cons_self, hx_not_mem, hqp_mem,
+          uint8_toNat_ofNat_lt hlt] at hih ⊢
+        omega
+      else if hxq : x = q then
+        subst x
+        have hpq_mem : (p ∈ q :: xs) ↔ (p ∈ xs) := by simp [List.mem_cons, Ne.symm hpq]
+        have hlt : (d.byte q).toNat + 1 < 256 := by omega
+        simp only [hxp, ↓reduceIte, List.mem_cons_self, hx_not_mem, hpq_mem,
+          uint8_toNat_ofNat_lt hlt] at hih ⊢
+        omega
+      else
+        have hp_mem : (p ∈ x :: xs) ↔ (p ∈ xs) := by simp [List.mem_cons, Ne.symm hxp]
+        have hq_mem : (q ∈ x :: xs) ↔ (q ∈ xs) := by simp [List.mem_cons, Ne.symm hxq]
+        simp only [hxp, hxq, ↓reduceIte, hp_mem, hq_mem]
+        omega
+  have h := haux (List.finRange 32) (List.nodup_finRange 32)
+  simp only [List.mem_finRange, ↓reduceIte] at h
+  unfold Hash.byteSum
+  omega
+
+private theorem filter_ne_nodup_length {α : Type} [DecidableEq α] (a : α) :
+    ∀ (l : List α), l.Nodup → l.length ≤ (l.filter (fun x => decide (x ≠ a))).length + 1
+  | [], _ => by simp
+  | x :: xs, hnd => by
+    obtain ⟨hx_not_mem, hnd_xs⟩ := List.nodup_cons.mp hnd
+    rw [List.filter_cons, List.length_cons]
+    if hxa : x = a then
+      subst hxa
+      have hd : decide (x ≠ x) = false := decide_eq_false (fun h => h rfl)
+      have hall : xs.filter (fun y => decide (y ≠ x)) = xs := by
+        rw [List.filter_eq_self]
+        intro y hy
+        exact decide_eq_true (fun h => hx_not_mem (h ▸ hy))
+      rw [hd, hall]
+      simp
+    else
+      have hd : decide (x ≠ a) = true := decide_eq_true hxa
+      have hih := filter_ne_nodup_length a xs hnd_xs
+      rw [hd]
+      simp only [↓reduceIte, List.length_cons]
+      omega
+
+/-- **Sharp Refutation Theorem (`twoSig_always_expands_forgeable_set`)**:
+For *any* two distinct valid digests `d1 ≠ d2` with `byteSum = 4,080`:
+1. `1 ≤ signSum - (minEnvelope d1 d2).byteSum` (strictly positive exposed slack);
+2. At least `17` coordinates satisfy `(minEnvelope d1 d2).byte i < 255`;
+3. There exists a duplicate-free list of **at least 15 brand-new third digests `d3 ∉ {d1, d2}`**
+   with `d3.byteSum = 4,080` dominating `minEnvelope d1 d2` — every one constructively forgeable
+   via `twoSigForgeSig` with zero collisions and zero preimages! -/
+theorem twoSig_always_expands_forgeable_set (d1 d2 : Hash)
+    (hne : d1 ≠ d2) (hs1 : d1.byteSum = signSum) (hs2 : d2.byteSum = signSum) :
+    1 ≤ signSum - (minEnvelope d1 d2).byteSum ∧
+    17 ≤ (List.finRange 32).countP (fun i => decide (((minEnvelope d1 d2).byte i).toNat < 255)) ∧
+    ∃ thirdDigests : List Hash,
+      thirdDigests.Nodup ∧ 15 ≤ thirdDigests.length ∧
+      ∀ d3 ∈ thirdDigests,
+        d3 ≠ d1 ∧ d3 ≠ d2 ∧ d3.byteSum = signSum ∧
+        ∀ i : Fin 32, min (d1.byte i).toNat (d2.byte i).toNat ≤ (d3.byte i).toNat := by
+  let ⟨p, hp_lt⟩ := findStrictDrop d1 d2 hne (hs1.trans hs2.symm)
+  have hmin_lt : (minEnvelope d1 d2).byteSum < signSum := by
+    rw [← hs1]
+    apply sum_strict_gt
+      (fun i => ((minEnvelope d1 d2).byte i).toNat)
+      (fun i => (d1.byte i).toNat)
+      (List.finRange 32)
+    · intro i _
+      rw [minEnvelope_byte_toNat]
+      exact Nat.min_le_left _ _
+    · refine ⟨p, List.mem_finRange p, ?_⟩
+      rw [minEnvelope_byte_toNat]
+      omega
+  have hslack : 1 ≤ signSum - (minEnvelope d1 d2).byteSum := by omega
+  have hcount17 :
+      17 ≤ (List.finRange 32).countP (fun i => decide (((minEnvelope d1 d2).byte i).toNat < 255)) := by
+    have hsum255 :
+        (minEnvelope d1 d2).byteSum +
+          (List.finRange 32).foldl (fun acc i => acc + (255 - ((minEnvelope d1 d2).byte i).toNat)) 0 =
+        8160 := by
+      unfold Hash.byteSum
+      rw [← foldl_sum_add]
+      have hcongr := foldl_sum_congr
+        (fun i => ((minEnvelope d1 d2).byte i).toNat + (255 - ((minEnvelope d1 d2).byte i).toNat))
+        (fun _ => 255) (List.finRange 32) (fun i _ => by
+          have := ((minEnvelope d1 d2).byte i).toNat_lt; omega)
+      rw [hcongr, foldl_sum_const, List.length_finRange]
+    have hle := foldl_sum_le_255_countP
+      (fun i => ((minEnvelope d1 d2).byte i).toNat) (List.finRange 32)
+      (fun i _ => by have := ((minEnvelope d1 d2).byte i).toNat_lt; omega)
+    dsimp [signSum] at hmin_lt
+    omega
+  refine ⟨hslack, hcount17, ?_⟩
+  let qList : List (Fin 32) :=
+    (List.finRange 32).filter (fun i => decide (i ≠ p ∧ (d1.byte i).toNat < 255))
+  have hq_len : 16 ≤ qList.length := by
+    have hsum255 :
+        d1.byteSum +
+          (List.finRange 32).foldl (fun acc i => acc + (255 - (d1.byte i).toNat)) 0 = 8160 := by
+      unfold Hash.byteSum
+      rw [← foldl_sum_add]
+      have hcongr := foldl_sum_congr
+        (fun i => (d1.byte i).toNat + (255 - (d1.byte i).toNat))
+        (fun _ => 255) (List.finRange 32) (fun i _ => by
+          have := (d1.byte i).toNat_lt; omega)
+      rw [hcongr, foldl_sum_const, List.length_finRange]
+    have hsplit := foldl_sum_headroom_split
+      (fun i => (d1.byte i).toNat) p (List.finRange 32) (List.nodup_finRange 32)
+      (fun i _ => by have := (d1.byte i).toNat_lt; omega)
+    simp only [List.mem_finRange, ↓reduceIte] at hsplit
+    have hcnt : qList.length =
+        (List.finRange 32).countP (fun i => decide (i ≠ p ∧ (d1.byte i).toNat < 255)) := by
+      simp [qList, List.countP_eq_length_filter]
+    dsimp [signSum] at hs1
+    omega
+  have hq_nodup : qList.Nodup := (List.nodup_finRange 32).filter _
+  have hq_props : ∀ q ∈ qList, q ≠ p ∧ (d1.byte q).toNat < 255 := by
+    intro q hq
+    have h := (List.mem_filter.mp hq).2
+    exact of_decide_eq_true h
+  let allDigests : List Hash := qList.map (bumpDigest d1 p)
+  have hall_nodup : allDigests.Nodup := by
+    have hpair : ∀ q1 ∈ qList, ∀ q2 ∈ qList, bumpDigest d1 p q1 = bumpDigest d1 p q2 → q1 = q2 := by
+      intro q1 hq1 q2 hq2 heq
+      if h12 : q1 = q2 then
+        exact h12
+      else
+        exfalso
+        obtain ⟨hq1p, hq1lt⟩ := hq_props q1 hq1
+        have hb := congrArg (fun h : Hash => (h.byte q1).toNat) heq
+        simp only [bumpDigest_byte, hq1p, ↓reduceIte, h12] at hb
+        have hlt256 : (d1.byte q1).toNat + 1 < 256 := by omega
+        rw [uint8_toNat_ofNat_lt hlt256] at hb
+        omega
+    have nodup_map_on : ∀ (l : List (Fin 32)), l.Nodup →
+        (∀ a ∈ l, ∀ b ∈ l, bumpDigest d1 p a = bumpDigest d1 p b → a = b) →
+        (l.map (bumpDigest d1 p)).Nodup := by
+      intro l
+      induction l with
+      | nil => intro _ _; exact List.nodup_nil
+      | cons x xs ih =>
+        intro hnd hinj
+        obtain ⟨hx, hxs⟩ := List.nodup_cons.mp hnd
+        rw [List.map_cons, List.nodup_cons]
+        refine ⟨?_, ih hxs (fun a ha b hb h =>
+          hinj a (List.mem_cons_of_mem x ha) b (List.mem_cons_of_mem x hb) h)⟩
+        intro hmem
+        rcases List.mem_map.mp hmem with ⟨y, hy, hfy⟩
+        have hyx := hinj y (List.mem_cons_of_mem x hy) x List.mem_cons_self hfy
+        exact hx (hyx ▸ hy)
+    exact nodup_map_on qList hq_nodup hpair
+  let thirdDigests : List Hash := allDigests.filter (fun d => decide (d ≠ d2))
+  refine ⟨thirdDigests, hall_nodup.filter _, ?_, ?_⟩
+  · have hlen := filter_ne_nodup_length d2 allDigests hall_nodup
+    have hall_len : allDigests.length = qList.length := List.length_map _
+    dsimp only [thirdDigests]
+    omega
+  · intro d3 hd3
+    obtain ⟨hd3_all, hd3_ne2_b⟩ := List.mem_filter.mp hd3
+    have hd3_ne2 : d3 ≠ d2 := of_decide_eq_true hd3_ne2_b
+    rcases List.mem_map.mp hd3_all with ⟨q, hq, rfl⟩
+    obtain ⟨hqp, hqlt⟩ := hq_props q hq
+    have hp1 : 1 ≤ (d1.byte p).toNat := by omega
+    have hne1 : bumpDigest d1 p q ≠ d1 := by
+      intro heq
+      have hb := congrArg (fun h : Hash => (h.byte p).toNat) heq
+      simp only [bumpDigest_byte, ↓reduceIte] at hb
+      have hlt256 : (d1.byte p).toNat - 1 < 256 := by have := (d1.byte p).toNat_lt; omega
+      rw [uint8_toNat_ofNat_lt hlt256] at hb
+      omega
+    refine ⟨hne1, hd3_ne2, (bumpDigest_byteSum d1 p q hqp hp1 hqlt).trans hs1, ?_⟩
+    intro i
+    rw [bumpDigest_byte]
+    if hip : i = p then
+      subst hip
+      have hlt256 : (d1.byte i).toNat - 1 < 256 := by have := (d1.byte i).toNat_lt; omega
+      simp only [↓reduceIte, uint8_toNat_ofNat_lt hlt256]
+      omega
+    else if hiq : i = q then
+      subst hiq
+      have hlt256 : (d1.byte i).toNat + 1 < 256 := by omega
+      simp only [hip, ↓reduceIte, uint8_toNat_ofNat_lt hlt256]
+      omega
+    else
+      simp only [hip, hiq, ↓reduceIte]
+      exact Nat.min_le_left _ _
+
+end Kindliad.Crypto
