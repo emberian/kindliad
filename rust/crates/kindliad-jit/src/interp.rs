@@ -5,12 +5,15 @@
 //! sharing accounting, and exact kept-cell + far-read working-set pricing.
 
 use crate::check::head_walk;
-use crate::runtime::{val_peel, val_wrap, Heap, Val, Verdict, FULL, HIGH, MAX_RUN_CELLS, UNIT};
+use crate::runtime::{
+    val_peel, val_wrap, Heap, Val, Verdict, FULL, HIGH, MAX_RUN_CELLS, MAX_UNPAID_CELL_SLACK, UNIT,
+};
 use crate::types::{Book, CallTarget, LoadedFile, Op, TermKind, TypeNode, TypeTag, VarMark};
 
-/// Safe host-heap ceiling on active non-tail `Frame` boxes in the AST reference interpreter
-/// (`1 << 20` = 1,048,576 active frames, additionally bounded by `heap.flow_cap_words / 4`).
-const MAX_CALL_DEPTH: usize = 1usize << 20;
+/// Consensus-aligned ceiling on active non-tail `Frame` entries in the AST reference interpreter:
+/// `Kindliad/NanoBend/Eval.lean` proves `peakStack <= spent + 1 <= BLOCK_WORK + 1 = 2^28 + 1`,
+/// so `(1 << 28) + 2` never truncates any valid `2^28`-work recursion while remaining host-stack-free.
+pub const MAX_CALL_DEPTH: usize = (1usize << 28) + 2;
 
 #[derive(Clone, Copy)]
 enum FileRef {
@@ -73,10 +76,6 @@ enum Cont {
         /// Pending work accumulated before this call (for non-tail `PAY`).
         pending_work: u64,
     },
-    /// Returning from a non-tail call back into caller frame.
-    ReturnToCaller {
-        caller: Box<Frame>,
-    },
 }
 
 struct Frame {
@@ -102,7 +101,7 @@ pub fn eval_function(
     let Some(needed) = heap
         .run_born
         .checked_add(fuel)
-        .and_then(|x| x.checked_add(65_536))
+        .and_then(|x| x.checked_add(MAX_UNPAID_CELL_SLACK))
         .filter(|&n| n <= MAX_RUN_CELLS)
     else {
         return Verdict::OutOfWork;
@@ -148,6 +147,7 @@ pub fn eval_function(
     if max_call_depth == 0 {
         return Verdict::OutOfStack;
     }
+    let mut call_stack: Vec<Frame> = Vec::new();
     let mut frame = Frame {
         file: init_file,
         fun_idx: init_fun,
@@ -155,7 +155,6 @@ pub fn eval_function(
         pending_work: 0,
         conts: Vec::new(),
     };
-    let mut call_depth: usize = 1;
     let mut slots: Vec<Val> = Vec::new();
 
     // Initial boxed entry arguments
@@ -585,8 +584,7 @@ pub fn eval_function(
                             frame.fun_idx = next_fun;
                             continue 'enter_fn;
                         } else {
-                            call_depth += 1;
-                            if call_depth > max_call_depth {
+                            if call_stack.len() + 2 > max_call_depth {
                                 return Verdict::OutOfStack;
                             }
                             let caller = std::mem::replace(
@@ -599,9 +597,7 @@ pub fn eval_function(
                                     conts: Vec::new(),
                                 },
                             );
-                            frame.conts.push(Cont::ReturnToCaller {
-                                caller: Box::new(caller),
-                            });
+                            call_stack.push(caller);
                             continue 'enter_fn;
                         }
                     }
@@ -641,25 +637,19 @@ pub fn eval_function(
             loop {
                 match frame.conts.pop() {
                     None => {
-                        // Top-level return from the root call!
                         if fuel < frame.pending_work {
                             return Verdict::OutOfWork;
                         }
                         fuel -= frame.pending_work;
-                        return Verdict::Ok {
-                            value: val,
-                            fuel_left: fuel,
-                            cold_left,
-                        };
-                    }
-                    Some(Cont::ReturnToCaller { caller }) => {
-                        if fuel < frame.pending_work {
-                            return Verdict::OutOfWork;
+                        if let Some(caller) = call_stack.pop() {
+                            frame = caller;
+                        } else {
+                            return Verdict::Ok {
+                                value: val,
+                                fuel_left: fuel,
+                                cold_left,
+                            };
                         }
-                        fuel -= frame.pending_work;
-                        call_depth -= 1;
-                        frame = *caller;
-                        // Continue unwinding caller's continuations with `val`!
                     }
                     Some(Cont::TupLeft { b, w, n }) => {
                         frame.conts.push(Cont::TupRight { a_val: val, w, n });
@@ -762,13 +752,12 @@ pub fn eval_function(
                         entry_vals = vals;
                         entry_unboxed = unboxed;
                         if tail {
-                            // Preserve outer `ReturnToCaller` if present on `frame.conts`!
+                            // Outer caller remains intact on `call_stack`!
                             frame.file = next_file;
                             frame.fun_idx = next_fun;
                             continue 'enter_fn;
                         } else {
-                            call_depth += 1;
-                            if call_depth > max_call_depth {
+                            if call_stack.len() + 2 > max_call_depth {
                                 return Verdict::OutOfStack;
                             }
                             let caller = std::mem::replace(
@@ -781,9 +770,7 @@ pub fn eval_function(
                                     conts: Vec::new(),
                                 },
                             );
-                            frame.conts.push(Cont::ReturnToCaller {
-                                caller: Box::new(caller),
-                            });
+                            call_stack.push(caller);
                             continue 'enter_fn;
                         }
                     }

@@ -30,7 +30,7 @@ variable-difficulty ASERT cumulative-work (`cumWork`) fork choice, plus two prot
    - `varDiff_typical_implies_workChainGrowth`
    - `varDiff_typical_implies_workChainQuality`
    - `varDiff_typical_implies_commonPrefix` (integer work-unit injection `(b_adv, x - workLo b_adv)`)
-   - `honestAsertLineExec` & `honestAsertLineExec_typical`: concrete non-vacuous execution over real
+   - `honestAsertLineExec` & `honestAsertLineExec_typical`: concrete adversary-free baseline execution (`advWork = 0`) over real
      `validChain` / `headHash` (`sha3_256`) / `asertDiff` / `cumWork` for any horizon `< 2^64`.
 -/
 
@@ -2089,9 +2089,10 @@ def honestAsertLineExec (horizon : Nat) (hhor : horizon < UInt64.size) :
         cumWork_honestAsert (min (r' - 1) horizon) (Nat.lt_of_le_of_lt (Nat.min_le_right _ _) hhor)]
     omega
 
-/-- **Non-Vacuity Witness (`honestAsertLineExec_typical`)**:
-For any finite horizon `horizon < UInt64.size` (e.g. `2^60` rounds ≈ 36 billion years of 1-second
-Kindelia blocks) and any parameters with `1 ≤ minWindow` and `boundaryCount + extraWork ≤ minWindow`,
+/-- **Adversary-Free Baseline Witness (`honestAsertLineExec_typical`)**:
+Concrete adversary-free baseline execution (`advWork = 0`): for any finite horizon
+`horizon < UInt64.size` (e.g. `2^60` rounds ≈ 36 billion years of 1-second Kindelia blocks)
+and any parameters with `1 ≤ minWindow` and `boundaryCount + extraWork ≤ minWindow`,
 `honestAsertLineExec horizon hhor` satisfies `VarDiffTypicalExecution`! -/
 theorem honestAsertLineExec_typical (horizon : Nat) (hhor : horizon < UInt64.size)
     (minWindow boundaryCount extraWork : Nat)
@@ -2170,9 +2171,9 @@ theorem honestAsertLineExec_typical (horizon : Nat) (hhor : horizon < UInt64.siz
       omega
   }
 
-/-- Ground-term non-vacuity check: `honestAsertLineExec (2 ^ 60)` (36 billion years of 1-second
-Kindelia blocks) satisfies `VarDiffTypicalExecution` for Common Prefix (`3, 1`), Chain Quality
-(`2, 2`), and Chain Growth (`minConvWork = 4`) simultaneously! -/
+/-- Ground-term adversary-free baseline check (`advWork = 0`): `honestAsertLineExec (2 ^ 60)`
+(36 billion years of 1-second Kindelia blocks) satisfies `VarDiffTypicalExecution` for Common
+Prefix (`3, 1`), Chain Quality (`2, 2`), and Chain Growth (`minConvWork = 4`) simultaneously! -/
 theorem honestAsertLineExec_36Byear_typical :
     let E := honestAsertLineExec (2 ^ 60) (by decide)
     E.VarDiffTypicalExecution (2 ^ 60) 4 4 3 1 ∧

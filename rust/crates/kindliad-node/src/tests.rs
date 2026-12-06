@@ -1,6 +1,6 @@
 use super::*;
-use kindliad_jit::Book;
-use kindliad_sha3::{hash_with, sha3_256, sign_key};
+use kindliad_jit::{Book, Heap, Val};
+use kindliad_sha3::{hash_with, sha3_256, sign_key, Hash};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -2264,6 +2264,211 @@ fn wal_wallet_latch_torn_tail_recovery_compaction_and_inode_seal() {
         WalletLatch::open_existing(&wpath).is_err(),
         "mid-file WAL corruption must fail closed rather than silently rewinding key index"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merkle_arena_gc_compact_sampled_audit_and_canonical_fail_tags() {
+    // 1. P1-1: Chain::new pre-reserves DEFAULT_RUN_CELLS (`2^29 + 262_144`) and DEFAULT_FLOW_WORDS
+    let start = 1_700_000_000u64;
+    let level = 1u32;
+    let mut chain = Chain::new(start, level, ExecBackend::Jit);
+    assert_eq!(chain.heap.run_cap_cells, kindliad_jit::DEFAULT_RUN_CELLS);
+    assert_eq!(chain.heap.flow_cap_words, kindliad_jit::DEFAULT_FLOW_WORDS);
+
+    // 2. P1-2: MerkleArena::gc_compact preserves all snapshot root_hashes, DAG sharing, and
+    //    subsequent persistent COW `upsert` / `remove` parity against full `state_root`!
+    let mut book = Book::new();
+    let vt = vm_init(&mut book);
+    let mut heap = Heap::with_run_capacity(65_536, 32_768);
+    let mut arena = MerkleArena::new();
+
+    let mut snap_maps: Vec<Val> = Vec::new();
+    let mut snap_mroots: Vec<u32> = Vec::new();
+    let mut cur_map = map_none(&mut heap, &book, &vt);
+    let mut cur_mroot = MerkleArena::EMPTY_ROOT;
+    let mut met = 0u64;
+
+    // Build 4 retained snapshots over 60 accounts while also generating > 4x dead fork/churn nodes
+    for round in 0..4u64 {
+        for i in 0..60u64 {
+            let addr = sha3_256(&i.to_le_bytes());
+            let key = sha3_256(&(10_000 + round * 100 + i).to_le_bytes());
+            let coin = (round + 1) * 1_000 + i;
+            state_put(
+                &mut heap,
+                &book,
+                &vt,
+                &mut cur_map,
+                addr,
+                Entry::User { key, coin },
+                &mut met,
+            );
+            cur_mroot = arena.upsert(cur_mroot, addr, entry_digest_user(key, coin));
+
+            // Abandon 6 ephemeral fork mutations per account to bloat `arena` with dead nodes
+            let mut dead_root = cur_mroot;
+            for f in 0..6u64 {
+                let faddr = sha3_256(&(900_000 + round * 1000 + i * 10 + f).to_le_bytes());
+                dead_root = arena.upsert(dead_root, faddr, entry_digest_user(faddr, f));
+            }
+            let _ = dead_root;
+        }
+        heap.val_keep(&mut cur_map, vt.map, &book, &[]);
+        snap_maps.push(heap.val_hold(cur_map));
+        snap_mroots.push(cur_mroot);
+    }
+
+    let expected_hashes: Vec<Hash> = snap_maps
+        .iter()
+        .map(|&m| state_root(&heap, &book, &vt, m))
+        .collect();
+    for (i, &mr) in snap_mroots.iter().enumerate() {
+        assert_eq!(arena.root_hash(mr), expected_hashes[i]);
+    }
+
+    let pre_gc_len = arena.len();
+    let live_before = arena.live_node_count(&snap_mroots);
+    assert!(
+        pre_gc_len > live_before * 3,
+        "expected >3x garbage before gc_compact: pre={pre_gc_len}, live={live_before}"
+    );
+
+    arena.gc_compact(&mut snap_mroots);
+    assert_eq!(
+        arena.len(),
+        live_before,
+        "gc_compact must shrink arena to exact live DAG node count"
+    );
+    for (i, &mr) in snap_mroots.iter().enumerate() {
+        assert_eq!(
+            arena.root_hash(mr),
+            expected_hashes[i],
+            "snapshot {i} root_hash must be preserved across gc_compact"
+        );
+    }
+
+    // Mutate BOTH an older snapshot (`snap 1`, round = 1) AND the tip (`snap 3`) after `gc_compact`
+    // via `remove` + `upsert`, verifying persistent COW isolation and `state_root` parity!
+    let mut branched_mroot = snap_mroots[1];
+    let mut expected_branched_map = map_none(&mut heap, &book, &vt);
+    for i in 0..60u64 {
+        let addr = sha3_256(&i.to_le_bytes());
+        if i % 3 == 0 {
+            branched_mroot = arena.remove(branched_mroot, addr);
+        } else {
+            let key = sha3_256(&(10_000 + 100 + i).to_le_bytes());
+            let coin = 2_000 + i;
+            state_put(
+                &mut heap,
+                &book,
+                &vt,
+                &mut expected_branched_map,
+                addr,
+                Entry::User { key, coin },
+                &mut met,
+            );
+        }
+    }
+    let extra_addr = sha3_256(b"post-gc-new-leaf");
+    state_put(
+        &mut heap,
+        &book,
+        &vt,
+        &mut expected_branched_map,
+        extra_addr,
+        Entry::User {
+            key: extra_addr,
+            coin: 777,
+        },
+        &mut met,
+    );
+    branched_mroot = arena.upsert(branched_mroot, extra_addr, entry_digest_user(extra_addr, 777));
+    heap.val_keep(&mut expected_branched_map, vt.map, &book, &[]);
+
+    assert_eq!(
+        arena.root_hash(branched_mroot),
+        state_root(&heap, &book, &vt, expected_branched_map),
+        "post-gc_compact COW remove + upsert must match state_root bit-for-bit"
+    );
+    // Untouched snapshots 0..4 MUST still return their exact original hashes!
+    for (i, &mr) in snap_mroots.iter().enumerate() {
+        assert_eq!(arena.root_hash(mr), expected_hashes[i]);
+    }
+
+    // 3. P1-3 + P1-4: Mine 258 blocks (crossing height 0 and height 256 release-mode `state_root`
+    //    audits!), verify `TxFailTag` commitment independence from `why` text, call `Chain::gc_merkle()`,
+    //    and replay all 258 blocks through `BlockStore::open_and_verify`!
+    let s0 = wallet_secret(b"audit-miner", start, level, 0);
+    let s1 = wallet_secret(b"audit-miner", start, level, 1);
+    let miner = sign_key(s0);
+
+    let dir = std::env::temp_dir().join(format!(
+        "kindliad_opus3_audit_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store_path = dir.join("blocks.log");
+    let (mut store, _, _) = BlockStore::open_and_verify(&store_path, &mut chain).unwrap();
+
+    for h in 0..258u64 {
+        let txns = if h == 1 {
+            // Land a failing body Tx (`BadBody`) to test canonical `TxFailTag` commitment
+            let bad_body = b"not valid nanobend syntax !!!".to_vec();
+            let mut tx = Tx {
+                from: miner,
+                next: sign_key(s1),
+                fees: 1_000,
+                work: 50_000,
+                size: TX_BYTES + bad_body.len() as u64 + 64,
+                salt: 0,
+                body: bad_body,
+                sign: [0u8; 1024],
+            };
+            tx.sign_with(start, level, s0);
+            vec![tx]
+        } else {
+            Vec::new()
+        };
+        let (prev, _ht, prev_t, diff) = chain.next_diff();
+        let (blk, _, _) = mine_block(prev, prev_t + 1, miner, txns, diff, 0, 1_000_000).unwrap();
+        let raw = blk.encode();
+        assert_eq!(chain.add_block(&raw, None), AddResult::Took);
+        store.append_block(&raw).unwrap();
+        if h == 1 {
+            let rec = &chain.last_receipts[0];
+            assert!(!rec.body_ok);
+            assert_eq!(rec.fail_tag, TxFailTag::BadBody);
+            let mut rec_reworded = rec.clone();
+            rec_reworded.why = "completely different diagnostic string".to_string();
+            assert_eq!(
+                rec.digest(),
+                rec_reworded.digest(),
+                "TxReceipt::digest must commit canonical TxFailTag, never free-form `why` text"
+            );
+            let mut rec_diff_tag = rec.clone();
+            rec_diff_tag.fail_tag = TxFailTag::OutOfWork;
+            assert_ne!(rec.digest(), rec_diff_tag.digest());
+        }
+    }
+    drop(store);
+
+    let root_before_gc = chain.canonical_state_root();
+    let tip_receipt_before = chain.receipt_chain_tip();
+    chain.gc_merkle();
+    assert_eq!(chain.canonical_state_root(), root_before_gc);
+
+    let mut replayed = Chain::new(start, level, ExecBackend::Jit);
+    let (_s2, verified_cnt, trunc) = BlockStore::open_and_verify(&store_path, &mut replayed).unwrap();
+    assert_eq!(verified_cnt, 258);
+    assert_eq!(trunc, 0);
+    assert_eq!(replayed.canonical_state_root(), root_before_gc);
+    assert_eq!(replayed.receipt_chain_tip(), tip_receipt_before);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

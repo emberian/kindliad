@@ -119,13 +119,29 @@ pub struct Heap {
     pub ring_pos: u64,
 }
 
-/// Default run-heap cell capacity (`2^28 + 131_072` 16-byte cells ≈ 4 GiB lazy virtual `mmap`,
-/// covering full `BLOCK_WORK = 2^28` runs plus `65_536` unpaid cell slack without reallocation).
-pub const DEFAULT_RUN_CELLS: u64 = (1u64 << 28) + 131_072;
+/// Fixed history-independent unpaid cell slack (`2^17 = 131_072` cells above `fuel`), strictly
+/// dominating `lower_file`'s `<= 65_536` unpaid-cell invariant across every `< 64 KiB` NanoBend file.
+pub const MAX_UNPAID_CELL_SLACK: u64 = 131_072;
 
-/// Default NanoBend call/value stack capacity (`2^30 + 4096` `u64` words ≈ 8 GiB lazy virtual
-/// `mmap`, matching `SPEC.md` §2 `2^33` bytes with zero untouched physical RSS).
-pub const DEFAULT_FLOW_WORDS: usize = (1usize << 30) + 4096;
+/// Default run-heap cell capacity (`2^29 + 262_144` 16-byte cells ≈ 8 GiB lazy virtual `mmap`,
+/// `MAP_NORESERVE`, 0 untouched physical RSS — covering worst-case multi-call `run_born + BLOCK_WORK + slack`
+/// inside any `2^28`-work transaction with zero mid-Tx `mmap` reallocation).
+pub const DEFAULT_RUN_CELLS: u64 = (1u64 << 29) + 262_144;
+
+/// Fixed history-independent active NanoBend call/value stack ceiling (`2^30` `u64` words = `2^33` bytes = 8 GiB,
+/// matching `SPEC.md` §2 identically across fresh and long-running `IncrementalJit` nodes).
+pub const FLOW_LIMIT_WORDS: usize = 1usize << 30;
+
+/// Fixed virtual frame-slack guard above `flow_limit` (`2^18 = 262_144` `u64` words = 2 MiB `MAP_NORESERVE`),
+/// strictly dominating `max_slot + 16` for every valid `< 64 KiB` NanoBend file.
+pub const MAX_FRAME_SLACK_WORDS: usize = 262_144;
+
+/// Minimum `flow_words` required for non-empty stack execution (`<= MIN_FLOW_WORDS` returns `OutOfStack`).
+pub const MIN_FLOW_WORDS: usize = 4096;
+
+/// Default NanoBend call/value stack capacity (`FLOW_LIMIT_WORDS + MAX_FRAME_SLACK_WORDS` `u64` words
+/// ≈ 8 GiB lazy virtual `mmap` with zero untouched physical RSS).
+pub const DEFAULT_FLOW_WORDS: usize = FLOW_LIMIT_WORDS + MAX_FRAME_SLACK_WORDS;
 
 /// Hard safety ceiling on run-heap capacity (`2^30` 16-byte cells = 16 GiB virtual `mmap`),
 /// preventing `(cap as usize) * 16` wraparound or unbounded `flags` allocation.
@@ -137,8 +153,8 @@ pub const MAX_FLOW_WORDS: usize = 1usize << 31;
 
 impl Heap {
     /// Default arena capacities:
-    /// - Run heap: `2^28 + 4096` cells (demand-paged virtual `mmap`, 0 untouched RSS)
-    /// - Flow stack: `2^30 + 4096` `u64` words (demand-paged virtual `mmap`, 0 untouched RSS)
+    /// - Run heap: `2^29 + 262_144` cells (demand-paged virtual `mmap`, 0 untouched RSS)
+    /// - Flow stack: `2^30 + 262_144` `u64` words (demand-paged virtual `mmap`, 0 untouched RSS)
     pub fn new() -> Self {
         Self::with_run_capacity(DEFAULT_RUN_CELLS, DEFAULT_FLOW_WORDS)
     }
@@ -159,7 +175,8 @@ impl Heap {
             .ok()
             .and_then(|c| c.checked_mul(16))
             .ok_or_else(|| "run_cells byte size overflow".to_string())?;
-        let flow_bytes = flow_words
+        let flow_mmap_words = flow_words.saturating_add(MAX_FRAME_SLACK_WORDS);
+        let flow_bytes = flow_mmap_words
             .checked_mul(8)
             .ok_or_else(|| "flow_words byte size overflow".to_string())?;
         let num_pages = usize::try_from(run_cells / CELL_PAGE)
@@ -189,8 +206,23 @@ impl Heap {
             .unwrap_or_else(|e| panic!("Heap::with_run_capacity: {e}"))
     }
 
+    /// History-independent active stack word ceiling for native JIT execution (`None` if undersized).
+    /// Always leaves `>= MAX_FRAME_SLACK_WORDS` mapped words above the returned limit in `self.flow_arena`.
+    #[inline]
+    pub fn flow_limit_words(&self) -> Option<usize> {
+        if self.flow_cap_words <= MIN_FLOW_WORDS {
+            None
+        } else if self.flow_cap_words >= DEFAULT_FLOW_WORDS {
+            Some(self.flow_cap_words - MAX_FRAME_SLACK_WORDS)
+        } else {
+            Some(self.flow_cap_words - MIN_FLOW_WORDS)
+        }
+    }
+
     /// Try to ensure the run arena can hold at least `needed_cells` cells, copying any live
     /// `0..self.run_born` cells into the new `MmapArena` when `self.run_born > 0`.
+    /// Returns `false` only when `needed_cells > MAX_RUN_CELLS`; panics on host virtual-memory exhaustion
+    /// rather than forging a consensus verdict.
     pub fn try_ensure_run_capacity(&mut self, needed_cells: u64) -> bool {
         if needed_cells <= self.run_cap_cells {
             return true;
@@ -202,18 +234,16 @@ impl Heap {
             .checked_next_power_of_two()
             .unwrap_or(needed_cells)
             .min(MAX_RUN_CELLS);
-        let Some(run_bytes) = usize::try_from(cap).ok().and_then(|c| c.checked_mul(16)) else {
-            return false;
-        };
-        let Some(num_pages) = usize::try_from(cap / CELL_PAGE)
+        let run_bytes = usize::try_from(cap)
+            .ok()
+            .and_then(|c| c.checked_mul(16))
+            .expect("MAX_RUN_CELLS byte size fits in usize");
+        let num_pages = usize::try_from(cap / CELL_PAGE)
             .ok()
             .and_then(|p| p.checked_add(2))
-        else {
-            return false;
-        };
-        let Ok(new_arena) = MmapArena::new(run_bytes) else {
-            return false;
-        };
+            .expect("MAX_RUN_CELLS page count fits in usize");
+        let new_arena = MmapArena::new(run_bytes)
+            .unwrap_or_else(|e| panic!("Heap::try_ensure_run_capacity mmap({run_bytes}B) failed: {e}"));
         if self.run_born > 0 {
             assert!(
                 self.run_born <= self.run_cap_cells,

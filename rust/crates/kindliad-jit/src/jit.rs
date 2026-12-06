@@ -7,7 +7,9 @@ use crate::emit_aarch64::compile_aarch64;
 use crate::emit_x86_64::compile_x86_64;
 use crate::jit_mem::JitCodeBuffer;
 use crate::lower::{lower_file, IrFile};
-use crate::runtime::{Heap, Val, Verdict, MAX_RUN_CELLS};
+use crate::runtime::{
+    Heap, Val, Verdict, MAX_FRAME_SLACK_WORDS, MAX_RUN_CELLS, MAX_UNPAID_CELL_SLACK,
+};
 use crate::types::{Book, BookMark, LoadedFile, REACH_BYTE, REACH_WORK};
 
 const BODY_FUN_ID_BIT: u32 = 1 << 30;
@@ -84,25 +86,41 @@ const _: () = {
     );
 };
 
+fn assert_ir_slack_bounds(ir: &IrFile) {
+    for fun in &ir.funs {
+        let frame_slots = (fun.max_slot as usize).saturating_add(16);
+        assert!(
+            frame_slots <= MAX_FRAME_SLACK_WORDS,
+            "compiled function `{}` frame_slots ({frame_slots}) exceeds MAX_FRAME_SLACK_WORDS ({MAX_FRAME_SLACK_WORDS})",
+            fun.name
+        );
+        assert!(
+            (fun.max_unpaid_cells as u64) <= MAX_UNPAID_CELL_SLACK,
+            "compiled function `{}` max_unpaid_cells ({}) exceeds MAX_UNPAID_CELL_SLACK ({MAX_UNPAID_CELL_SLACK})",
+            fun.name,
+            fun.max_unpaid_cells
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_native_entry(
+fn run_native_entry<F>(
     tramp_ptr: *const u8,
     entry_ptr: *const u8,
     book_dispatch: &[usize],
-    max_frame_slots: usize,
-    max_alloc_slack: u64,
-    book_fun_names: &[String],
-    body_fun_names: &[String],
+    resolve_halt_name: F,
     arg: Val,
     heap: &mut Heap,
     fuel: u64,
     cold_left: u64,
-) -> Verdict {
-    let slack = max_alloc_slack.max(65_536);
+) -> Verdict
+where
+    F: FnOnce(u64) -> String,
+{
     let Some(needed) = heap
         .run_born
         .checked_add(fuel)
-        .and_then(|x| x.checked_add(slack))
+        .and_then(|x| x.checked_add(MAX_UNPAID_CELL_SLACK))
         .filter(|&n| n <= MAX_RUN_CELLS)
     else {
         return Verdict::OutOfWork;
@@ -110,12 +128,11 @@ fn run_native_entry(
     if !heap.try_ensure_run_capacity(needed) {
         return Verdict::OutOfWork;
     }
-    let reserve = max_frame_slots.max(4096).saturating_add(16);
-    if heap.flow_cap_words <= reserve {
+    let Some(limit_words) = heap.flow_limit_words() else {
         return Verdict::OutOfStack;
-    }
+    };
     let flow_base = heap.flow_arena.as_mut_ptr().cast::<u64>();
-    let flow_limit = unsafe { flow_base.add(heap.flow_cap_words - reserve) };
+    let flow_limit = unsafe { flow_base.add(limit_words) };
 
     let mut ctx = JitContext {
         flow_base,
@@ -154,25 +171,10 @@ fn run_native_entry(
         VERDICT_OUT_OF_WORK => Verdict::OutOfWork,
         VERDICT_OUT_OF_STACK => Verdict::OutOfStack,
         VERDICT_INVALID_ENTRY => Verdict::InvalidEntry,
-        VERDICT_NO_ARM => {
-            let raw_id = ctx.halt_fun;
-            let name = if (raw_id & (BODY_FUN_ID_BIT as u64)) != 0 {
-                let idx = (raw_id & !(BODY_FUN_ID_BIT as u64)) as usize;
-                body_fun_names
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("body_fun#{idx}"))
-            } else {
-                book_fun_names
-                    .get(raw_id as usize)
-                    .cloned()
-                    .unwrap_or_else(|| format!("fun#{raw_id}"))
-            };
-            Verdict::NoArm {
-                fun_name: name,
-                side: ctx.halt_side as u8,
-            }
-        }
+        VERDICT_NO_ARM => Verdict::NoArm {
+            fun_name: resolve_halt_name(ctx.halt_fun),
+            side: ctx.halt_side as u8,
+        },
         _ => Verdict::InvalidEntry,
     }
 }
@@ -185,8 +187,6 @@ pub struct CompiledJit {
     book_entries: HashMap<u32, usize>,
     book_dispatch: Vec<usize>,
     valid_entry_offs: Vec<usize>,
-    max_frame_slots: usize,
-    max_alloc_slack: u64,
     fun_names: Vec<String>,
     pub code_bytes: usize,
 }
@@ -302,18 +302,8 @@ impl CompiledJit {
             .publish(&bytes)
             .map_err(|e| format!("jit publish: {e}"))?;
 
-        let mut max_frame_slots: usize = 4096;
-        let mut max_alloc_slack: u64 = 65_536;
         for ir_file in &ir_files {
-            for fun in &ir_file.funs {
-                let slots = (fun.max_slot as usize).saturating_add(4);
-                if slots > max_frame_slots {
-                    max_frame_slots = slots;
-                }
-                if (fun.max_unpaid_cells as u64) > max_alloc_slack {
-                    max_alloc_slack = fun.max_unpaid_cells as u64;
-                }
-            }
+            assert_ir_slack_bounds(ir_file);
         }
 
         let max_bid = book_entries.keys().copied().max().map_or(0, |m| m as usize + 1);
@@ -343,8 +333,6 @@ impl CompiledJit {
             book_entries,
             book_dispatch,
             valid_entry_offs,
-            max_frame_slots,
-            max_alloc_slack,
             fun_names,
             code_bytes,
         })
@@ -379,10 +367,12 @@ impl CompiledJit {
             tramp_ptr,
             entry_ptr,
             &self.book_dispatch,
-            self.max_frame_slots,
-            self.max_alloc_slack,
-            &self.fun_names,
-            &[],
+            |raw_id| {
+                self.fun_names
+                    .get(raw_id as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("fun#{raw_id}"))
+            },
             arg,
             heap,
             fuel,
@@ -395,12 +385,14 @@ struct CompiledFileUnit {
     code_buf: JitCodeBuffer,
     trampoline_off: usize,
     entry_offs: Vec<usize>,
+    fun_names: Vec<String>,
 }
 
 fn compile_single_ir_unit_reusing(
     ir: &IrFile,
     reuse_buf: Option<JitCodeBuffer>,
 ) -> Result<(CompiledFileUnit, usize), String> {
+    assert_ir_slack_bounds(ir);
     #[cfg(target_arch = "aarch64")]
     let (bytes, trampoline_off, file_entries) = {
         let unit = compile_aarch64(std::slice::from_ref(ir), &[])?;
@@ -422,11 +414,13 @@ fn compile_single_ir_unit_reusing(
         .publish(&bytes)
         .map_err(|e| format!("jit publish: {e}"))?;
     let entry_offs = file_entries[0].iter().map(|&(b, _)| b).collect();
+    let fun_names = ir.funs.iter().map(|f| f.name.clone()).collect();
     Ok((
         CompiledFileUnit {
             code_buf,
             trampoline_off,
             entry_offs,
+            fun_names,
         },
         code_bytes,
     ))
@@ -436,9 +430,7 @@ struct BookCompiledEntry {
     file_idx: usize,
     book_start: u32,
     book_end: u32,
-    fun_names_end: usize,
-    max_frame_slots: usize,
-    max_alloc_slack: u64,
+    fun_id_start: u32,
     code_bytes: usize,
     unit: CompiledFileUnit,
 }
@@ -453,12 +445,7 @@ pub struct IncrementalJit {
     book_units: Vec<BookCompiledEntry>,
     compiled_book_files: HashSet<usize>,
     book_dispatch: Vec<usize>,
-    book_fun_names: Vec<String>,
-    body_fun_names: Vec<String>,
-    book_max_frame_slots: usize,
-    book_max_alloc_slack: u64,
-    body_max_frame_slots: usize,
-    body_max_alloc_slack: u64,
+    next_book_fun_id: u32,
     book_code_bytes: usize,
     body_code_bytes: usize,
     pub body_compile_count: usize,
@@ -480,12 +467,7 @@ impl IncrementalJit {
             book_units: Vec::new(),
             compiled_book_files: HashSet::new(),
             book_dispatch: Vec::new(),
-            book_fun_names: Vec::new(),
-            body_fun_names: Vec::new(),
-            book_max_frame_slots: 4096,
-            book_max_alloc_slack: 65_536,
-            body_max_frame_slots: 4096,
-            body_max_alloc_slack: 65_536,
+            next_book_fun_id: 0,
             book_code_bytes: 0,
             body_code_bytes: 0,
             body_compile_count: 0,
@@ -494,19 +476,31 @@ impl IncrementalJit {
         }
     }
 
-    fn ir_limits(ir: &IrFile) -> (usize, u64) {
-        let mut max_slots: usize = 4096;
-        let mut max_slack: u64 = 65_536;
-        for fun in &ir.funs {
-            let slots = (fun.max_slot as usize).saturating_add(4);
-            if slots > max_slots {
-                max_slots = slots;
+    /// Number of retained function-name entries across compiled `Book` units (zero stale names after rollback).
+    pub fn cached_book_fun_name_count(&self) -> usize {
+        self.book_units.iter().map(|e| e.unit.fun_names.len()).sum()
+    }
+
+    fn resolve_halt_name(&self, raw_id: u64) -> String {
+        if (raw_id & (BODY_FUN_ID_BIT as u64)) != 0 {
+            let idx = (raw_id & !(BODY_FUN_ID_BIT as u64)) as usize;
+            self.body_unit
+                .as_ref()
+                .and_then(|u| u.fun_names.get(idx))
+                .cloned()
+                .unwrap_or_else(|| format!("body_fun#{idx}"))
+        } else {
+            if let Ok(id32) = u32::try_from(raw_id) {
+                for entry in &self.book_units {
+                    if let Some(rel) = id32.checked_sub(entry.fun_id_start) {
+                        if let Some(name) = entry.unit.fun_names.get(rel as usize) {
+                            return name.clone();
+                        }
+                    }
+                }
             }
-            if (fun.max_unpaid_cells as u64) > max_slack {
-                max_slack = fun.max_unpaid_cells as u64;
-            }
+            format!("fun#{raw_id}")
         }
-        (max_slots, max_slack)
     }
 
     /// Clear transient per-Tx `body` code (retaining its executable buffer for zero-`mmap` reuse
@@ -521,9 +515,6 @@ impl IncrementalJit {
                 self.cached_body_buf = Some(unit.code_buf);
             }
         }
-        self.body_fun_names.clear();
-        self.body_max_frame_slots = 4096;
-        self.body_max_alloc_slack = 65_536;
         self.body_code_bytes = 0;
         self.total_code_bytes = self.book_code_bytes;
     }
@@ -553,21 +544,8 @@ impl IncrementalJit {
             }
         }
         if any_dropped {
-            let names_end = self
-                .book_units
-                .last()
-                .map_or(0, |last| last.fun_names_end);
-            self.book_fun_names.truncate(names_end);
-            self.book_max_frame_slots = 4096;
-            self.book_max_alloc_slack = 65_536;
             self.book_code_bytes = 0;
             for entry in &self.book_units {
-                if entry.max_frame_slots > self.book_max_frame_slots {
-                    self.book_max_frame_slots = entry.max_frame_slots;
-                }
-                if entry.max_alloc_slack > self.book_max_alloc_slack {
-                    self.book_max_alloc_slack = entry.max_alloc_slack;
-                }
                 self.book_code_bytes = self.book_code_bytes.saturating_add(entry.code_bytes);
             }
             self.total_code_bytes = self.book_code_bytes.saturating_add(self.body_code_bytes);
@@ -580,13 +558,6 @@ impl IncrementalJit {
             return Ok(());
         }
         let ir = lower_file(book, body, BODY_FUN_ID_BIT);
-        self.body_fun_names.clear();
-        for fun in &ir.funs {
-            self.body_fun_names.push(fun.name.clone());
-        }
-        let (max_slots, max_slack) = Self::ir_limits(&ir);
-        self.body_max_frame_slots = max_slots;
-        self.body_max_alloc_slack = max_slack;
         let reuse = self.cached_body_buf.take();
         let (unit, code_bytes) = compile_single_ir_unit_reusing(&ir, reuse)?;
         self.body_compile_count += 1;
@@ -611,20 +582,15 @@ impl IncrementalJit {
             .files
             .get(file_idx)
             .ok_or_else(|| format!("missing BookFile index {file_idx}"))?;
-        let base = self.book_fun_names.len() as u32;
-        let ir = lower_file(book, &bf.parsed, base);
-        for fun in &ir.funs {
-            self.book_fun_names.push(fun.name.clone());
-        }
-        let fun_names_end = self.book_fun_names.len();
-        let (max_slots, max_slack) = Self::ir_limits(&ir);
-        if max_slots > self.book_max_frame_slots {
-            self.book_max_frame_slots = max_slots;
-        }
-        if max_slack > self.book_max_alloc_slack {
-            self.book_max_alloc_slack = max_slack;
-        }
+        let fun_id_start = self.next_book_fun_id;
+        let ir = lower_file(book, &bf.parsed, fun_id_start);
+        let fun_count = u32::try_from(ir.funs.len()).expect("ir.funs.len() fits in u32");
+        let next_id = fun_id_start
+            .checked_add(fun_count)
+            .filter(|&n| n < BODY_FUN_ID_BIT)
+            .expect("IncrementalJit book fun_id space exhausted");
         let (unit, code_bytes) = compile_single_ir_unit_reusing(&ir, None)?;
+        self.next_book_fun_id = next_id;
 
         let end_def = if file_idx + 1 < book.files.len() {
             book.files[file_idx + 1].book_start
@@ -654,9 +620,7 @@ impl IncrementalJit {
             file_idx,
             book_start: bf.book_start,
             book_end: end_def,
-            fun_names_end,
-            max_frame_slots: max_slots,
-            max_alloc_slack: max_slack,
+            fun_id_start,
             code_bytes,
             unit,
         });
@@ -684,10 +648,7 @@ impl IncrementalJit {
             tramp_ptr,
             entry_ptr,
             &self.book_dispatch,
-            self.book_max_frame_slots.max(self.body_max_frame_slots),
-            self.book_max_alloc_slack.max(self.body_max_alloc_slack),
-            &self.book_fun_names,
-            &self.body_fun_names,
+            |raw_id| self.resolve_halt_name(raw_id),
             arg,
             heap,
             fuel,
@@ -723,10 +684,7 @@ impl IncrementalJit {
             tramp_ptr,
             abs_entry as *const u8,
             &self.book_dispatch,
-            self.book_max_frame_slots.max(self.body_max_frame_slots),
-            self.book_max_alloc_slack.max(self.body_max_alloc_slack),
-            &self.book_fun_names,
-            &self.body_fun_names,
+            |raw_id| self.resolve_halt_name(raw_id),
             arg,
             heap,
             fuel,

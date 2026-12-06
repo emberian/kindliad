@@ -25,7 +25,7 @@ pub use state::{
     encode_val, encode_val_with_body_types, encode_val_with_scratch, entry_digest,
     entry_digest_scratch, entry_digest_user, hash_val, map_none, state_get, state_put, state_root,
     state_set, state_take, trie_empty_hash, trie_leaf_hash, trie_node_hash, type_body,
-    val_see_hash, vm_init, Entry, MerkleArena, TxReceipt, VmTypes, WitnessedReceipt,
+    val_see_hash, vm_init, Entry, MerkleArena, TxFailTag, TxReceipt, VmTypes, WitnessedReceipt,
     EMPTY_CHAIN_TAG, EMPTY_DATA, GENESIS_SOURCE, RECEIPT_BYTES, RECEIPT_DOMAIN_TAG, SIZE_USER,
 };
 pub use storage::{full_fsync, BlockStore, WalletLatch};

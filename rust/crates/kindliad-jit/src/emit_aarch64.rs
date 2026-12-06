@@ -784,12 +784,33 @@ impl Aarch64Asm {
         fun: &IrFun,
         call_patches: &mut Vec<(usize, usize, IrTarget)>,
     ) -> Result<(usize, usize), String> {
+        let short_tbz = fun.ops.len() <= 400;
+        let short_19 = fun.ops.len() <= 8192;
+        let fn_start = self.buf.len();
+        let calls_start = call_patches.len();
+        match self.emit_fun_with_branches(file_idx, fun, call_patches, short_tbz, short_19) {
+            Ok(pair) => Ok(pair),
+            Err(_) if short_tbz || short_19 => {
+                self.buf.truncate(fn_start);
+                call_patches.truncate(calls_start);
+                self.emit_fun_with_branches(file_idx, fun, call_patches, false, false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn emit_fun_with_branches(
+        &mut self,
+        file_idx: usize,
+        fun: &IrFun,
+        call_patches: &mut Vec<(usize, usize, IrTarget)>,
+        short_tbz: bool,
+        short_19: bool,
+    ) -> Result<(usize, usize), String> {
         let boxed_entry = self.here();
         let mut unboxed_entry = boxed_entry;
         let mut label_offsets: HashMap<u32, usize> = HashMap::new();
         let mut branch_patches: Vec<(usize, u32)> = Vec::new();
-        let short_tbz = fun.ops.len() <= 400;
-        let short_19 = fun.ops.len() <= 8192;
 
         for (op_idx, op) in fun.ops.iter().enumerate() {
             if op_idx == fun.unboxed_op_idx {

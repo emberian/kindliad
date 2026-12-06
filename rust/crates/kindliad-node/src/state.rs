@@ -657,6 +657,16 @@ impl MerkleArena {
     }
 
     #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[inline]
     pub fn mark(&self) -> usize {
         self.nodes.len()
     }
@@ -849,6 +859,98 @@ impl MerkleArena {
         }
         child
     }
+
+    /// Count unique reachable `MNode`s across `roots` (including `EMPTY_ROOT == 0`), using an
+    /// iterative stack (zero host-stack recursion).
+    pub fn live_node_count(&self, roots: &[u32]) -> usize {
+        let mut seen = std::collections::HashSet::with_capacity(roots.len().saturating_mul(32).max(64));
+        seen.insert(Self::EMPTY_ROOT);
+        let mut stack: Vec<u32> = Vec::new();
+        for &r in roots {
+            if seen.insert(r) {
+                stack.push(r);
+            }
+            while let Some(id) = stack.pop() {
+                if let MNode::Branch { left, right, .. } = self.nodes[id as usize] {
+                    if seen.insert(right) {
+                        stack.push(right);
+                    }
+                    if seen.insert(left) {
+                        stack.push(left);
+                    }
+                }
+            }
+        }
+        seen.len()
+    }
+
+    /// Compact the arena in place by copying only `MNode`s reachable from `roots` (preserving DAG
+    /// sharing across retained snapshots, `EMPTY_ROOT == 0`, topological `left/right < parent` order,
+    /// and cached SHA3 hashes with zero re-hashing) and remapping `roots` in place.
+    pub fn gc_compact(&mut self, roots: &mut [u32]) {
+        let mut new_nodes = Vec::with_capacity(roots.len().saturating_mul(32).max(64));
+        new_nodes.push(MNode::Empty);
+        let mut remap: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::with_capacity(new_nodes.capacity());
+        remap.insert(Self::EMPTY_ROOT, Self::EMPTY_ROOT);
+
+        let mut stack: Vec<(u32, bool)> = Vec::new();
+        for &root in roots.iter() {
+            if remap.contains_key(&root) {
+                continue;
+            }
+            stack.push((root, false));
+            while let Some((id, children_done)) = stack.pop() {
+                if remap.contains_key(&id) {
+                    continue;
+                }
+                match self.nodes[id as usize] {
+                    MNode::Empty => {
+                        remap.insert(id, Self::EMPTY_ROOT);
+                    }
+                    MNode::Leaf { addr, hash } => {
+                        let new_id =
+                            u32::try_from(new_nodes.len()).expect("MerkleArena node u32 overflow");
+                        new_nodes.push(MNode::Leaf { addr, hash });
+                        remap.insert(id, new_id);
+                    }
+                    MNode::Branch {
+                        bit,
+                        left,
+                        right,
+                        hash,
+                    } => {
+                        if children_done {
+                            let new_left = remap[&left];
+                            let new_right = remap[&right];
+                            let new_id = u32::try_from(new_nodes.len())
+                                .expect("MerkleArena node u32 overflow");
+                            new_nodes.push(MNode::Branch {
+                                bit,
+                                left: new_left,
+                                right: new_right,
+                                hash,
+                            });
+                            remap.insert(id, new_id);
+                        } else {
+                            stack.push((id, true));
+                            if !remap.contains_key(&right) {
+                                stack.push((right, false));
+                            }
+                            if !remap.contains_key(&left) {
+                                stack.push((left, false));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for root in roots.iter_mut() {
+            *root = remap[root];
+        }
+        self.nodes = new_nodes;
+    }
 }
 
 /// Compute the deterministic canonical SHA3-256 Merkle root of the entire crit-bit state map,
@@ -911,6 +1013,24 @@ pub fn state_root(heap: &Heap, book: &Book, vt: &VmTypes, mut map: Val) -> Hash 
     hashes.pop().unwrap()
 }
 
+/// Canonical 1-byte failure code committed in [`TxReceipt::digest`] and [`effects_root`] so
+/// off-wire [`WitnessedReceipt`] commitments (`Kindliad/Extensions/Receipt.lean`) never depend on
+/// free-form diagnostic `why` text or function-name strings.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TxFailTag {
+    #[default]
+    None = 0,
+    OutOfWork = 1,
+    OutOfStack = 2,
+    OutOfSize = 3,
+    NoArm = 4,
+    BadBody = 5,
+    BadDefn = 6,
+    BadInst = 7,
+    BadSend = 8,
+}
+
 /// Off-wire execution telemetry for a single landed transaction (`tx_apply`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxReceipt {
@@ -926,14 +1046,15 @@ pub struct TxReceipt {
     pub cells_after: u64,
     pub book_cells_added: u64,
     pub body_ok: bool,
+    pub fail_tag: TxFailTag,
     pub why: String,
     pub pre_state_root: Hash,
     pub post_state_root: Hash,
 }
 
 impl TxReceipt {
-    /// Deterministic SHA3-256 commitment over all fields of this transaction telemetry record
-    /// (zero heap allocations).
+    /// Deterministic SHA3-256 commitment over canonical fields of this transaction telemetry record
+    /// (committing fixed 1-byte [`TxFailTag`] rather than free-text `why`, zero heap allocations).
     pub fn digest(&self) -> Hash {
         let mut h = Sha3Hasher::new();
         h.update(&[0x54]); // 'T'
@@ -948,9 +1069,7 @@ impl TxReceipt {
         h.update(&self.cells_before.to_le_bytes());
         h.update(&self.cells_after.to_le_bytes());
         h.update(&self.book_cells_added.to_le_bytes());
-        h.update(&[u8::from(self.body_ok)]);
-        h.update(&(self.why.len() as u64).to_le_bytes());
-        h.update(self.why.as_bytes());
+        h.update(&[u8::from(self.body_ok), self.fail_tag as u8]);
         h.update(&self.pre_state_root);
         h.update(&self.post_state_root);
         h.finalize()

@@ -4,7 +4,9 @@
 use core::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use kindliad_jit::{Book, BookMark, Heap, IncrementalJit, Val, DEFAULT_FLOW_WORDS};
+use kindliad_jit::{
+    Book, BookMark, Heap, IncrementalJit, Val, DEFAULT_FLOW_WORDS, DEFAULT_RUN_CELLS,
+};
 use kindliad_sha3::{
     accumulate_work, diff_at_with_mode, diff_meets, mine_pow, Diff, Hash, SpecMode, U256,
 };
@@ -14,7 +16,7 @@ use crate::state::{
     effects_root, map_none, state_get, state_root, vm_init, Entry, MerkleArena, TxReceipt,
     VmTypes, WitnessedReceipt,
 };
-use crate::wire::{Block, Head, Tx, BLOCK_WORK};
+use crate::wire::{Block, Head, Tx};
 
 /// Zero hash (parent of height-0 genesis block).
 pub const ZERO_HASH: Hash = [0u8; 32];
@@ -77,6 +79,7 @@ pub struct Chain {
     pub root: Val,
     pub merkle: MerkleArena,
     pub merkle_root: u32,
+    merkle_gc_threshold: usize,
     pub jit_cache: IncrementalJit,
     pub origin_mark: BookMark,
     snapshots: HashMap<usize, Snapshot>,
@@ -86,6 +89,9 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// Minimum `MerkleArena` node count before triggering `gc_compact` (`1_000_000` nodes).
+    pub const MERKLE_GC_MIN_NODES: usize = 1_000_000;
+
     /// Create a new chain under [`SpecMode::Kindliad`] (default).
     pub fn new(start: u64, level: u32, backend: ExecBackend) -> Self {
         Self::with_spec_mode(start, level, backend, SpecMode::Kindliad)
@@ -100,7 +106,7 @@ impl Chain {
     ) -> Self {
         let mut book = Book::with_spec_mode(spec_mode);
         let vt = vm_init(&mut book);
-        let mut heap = Heap::with_run_capacity(BLOCK_WORK + 131_072, DEFAULT_FLOW_WORDS);
+        let mut heap = Heap::with_run_capacity(DEFAULT_RUN_CELLS, DEFAULT_FLOW_WORDS);
         let root = map_none(&mut heap, &book, &vt);
         let origin_mark = book.mark();
         Self {
@@ -120,6 +126,7 @@ impl Chain {
             root,
             merkle: MerkleArena::new(),
             merkle_root: MerkleArena::EMPTY_ROOT,
+            merkle_gc_threshold: Self::MERKLE_GC_MIN_NODES,
             jit_cache: IncrementalJit::new(),
             origin_mark,
             snapshots: HashMap::new(),
@@ -289,6 +296,7 @@ impl Chain {
             }
         }
         self.at = target;
+        self.maybe_gc_merkle();
     }
 
     fn apply_place_decoded(
@@ -319,6 +327,13 @@ impl Chain {
         ) {
             Ok(tx_receipts) => {
                 let post_state_root = self.merkle.root_hash(self.merkle_root);
+                if (height & 255) == 0 {
+                    assert_eq!(
+                        post_state_root,
+                        state_root(&self.heap, &self.book, &self.vt, self.root),
+                        "MerkleArena root_hash diverged from canonical state_root at height {height}"
+                    );
+                }
                 let prev_receipt = WitnessedReceipt::next_prev_receipt(&self.receipt_chain);
                 let eff_root = effects_root(&tx_receipts);
                 self.receipt_chain.push(WitnessedReceipt {
@@ -448,6 +463,59 @@ impl Chain {
                 }
             }
         }
+        self.maybe_gc_merkle();
+    }
+
+    /// Compact `self.merkle` across `self.merkle_root` and all retained `self.snapshots` roots.
+    pub fn gc_merkle(&mut self) {
+        let mut places = Vec::with_capacity(self.snapshots.len());
+        let mut roots = Vec::with_capacity(self.snapshots.len() + 1);
+        roots.push(self.merkle_root);
+        for (&place, snap) in &self.snapshots {
+            places.push(place);
+            roots.push(snap.merkle_root);
+        }
+        self.merkle.gc_compact(&mut roots);
+        self.merkle_root = roots[0];
+        for (i, place) in places.into_iter().enumerate() {
+            if let Some(snap) = self.snapshots.get_mut(&place) {
+                snap.merkle_root = roots[i + 1];
+            }
+        }
+        self.merkle_gc_threshold = self
+            .merkle
+            .len()
+            .saturating_mul(2)
+            .max(Self::MERKLE_GC_MIN_NODES);
+    }
+
+    fn maybe_gc_merkle(&mut self) {
+        if self.merkle.len() <= self.merkle_gc_threshold {
+            return;
+        }
+        let mut places = Vec::with_capacity(self.snapshots.len());
+        let mut roots = Vec::with_capacity(self.snapshots.len() + 1);
+        roots.push(self.merkle_root);
+        for (&place, snap) in &self.snapshots {
+            places.push(place);
+            roots.push(snap.merkle_root);
+        }
+        let live = self.merkle.live_node_count(&roots);
+        if self.merkle.len() > live.saturating_mul(2) {
+            self.merkle.gc_compact(&mut roots);
+            self.merkle_root = roots[0];
+            for (i, place) in places.into_iter().enumerate() {
+                if let Some(snap) = self.snapshots.get_mut(&place) {
+                    snap.merkle_root = roots[i + 1];
+                }
+            }
+        }
+        self.merkle_gc_threshold = self
+            .merkle
+            .len()
+            .max(live)
+            .saturating_mul(2)
+            .max(Self::MERKLE_GC_MIN_NODES);
     }
 
     fn is_on_line(&self, place: usize) -> bool {

@@ -160,7 +160,11 @@ jobs:
               "Kindliad.Crypto.extractBreak",
               "Kindliad.Crypto.extractBreakTwoSigs",
               "Kindliad.State.Trie.root_collision_extractor",
+              "Kindliad.State.slotKey_collision_extractor",
+              "Kindliad.State.hashedTrie_depth_extracts_prefix_preimage",
               "Kindliad.Ledger.inst_account_takeover_collision",
+              "Kindliad.Ledger.naiveRbf_dilemma",
+              "Kindliad.Chain.headerChain_ancestry_or_collision",
               "Kindliad.Extensions.receiptChain_collision_extractor",
               "Kindliad.Extensions.headerCheckpointSync_sound",
           ]

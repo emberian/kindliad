@@ -1596,3 +1596,381 @@ fn frontend_and_incremental_jit_linear_scaling_and_small_stack_safety() {
         );
     }
 }
+
+#[test]
+fn aarch64_mat_branch_relaxation_over_32kib_with_12_live_slots() {
+    // 1. End-to-end NanoBend repro (Opus P0-1): a function with `Mat` (`λ{ -: ...; +: ... }`)
+    //    and >= 12 live `U64` register slots whose first (`-:`) arm makes 220 (and 300) non-tail
+    //    `@0(...)` calls (> 32 KiB of emitted AArch64 code between `MatBranch` and `else_label`).
+    let mut book = Book::new();
+    assert_eq!(
+        book_load(&mut book, "inc1 : U64 → U64 = λx. [x + 1];\n").unwrap(),
+        1
+    );
+
+    let build_fn = |name: &str, num_calls: usize| -> String {
+        let mut ty = String::new();
+        let mut pat = String::new();
+        for i in 0..12 {
+            ty.push_str("U64 & ");
+            pat.push_str(&format!("λ! λv{i}. "));
+        }
+        ty.push_str("(⊤ | ⊤)");
+
+        let mut call_chain = String::from("v0");
+        for _ in 0..num_calls {
+            call_chain = format!("@0({call_chain})");
+        }
+        let mut neg_sum = String::from("v11");
+        for i in (1..11).rev() {
+            neg_sum = format!("[v{i} + {neg_sum}]");
+        }
+        neg_sum = format!("[{call_chain} + {neg_sum}]");
+
+        let mut pos_sum = String::from("v11");
+        for i in (0..11).rev() {
+            pos_sum = format!("[v{i} + {pos_sum}]");
+        }
+
+        format!(
+            "{name} : {ty} → U64 = {pat}λ{{ -: λ$ {neg_sum}; +: λ$ {pos_sum}; }};\n"
+        )
+    };
+
+    let body_src = format!("{}{}", build_fn("f220", 220), build_fn("f300", 300));
+    assert!(body_src.len() < FILE_MOST);
+    let body = body_load(&mut book, &body_src).expect("body_load 220/300 non-tail calls");
+
+    let (arm_bytes, x86_bytes) = jit::compile_both_arches_for_test(&book, &body);
+    assert!(
+        arm_bytes.len() > 65_536,
+        "expected > 64 KiB of combined aarch64 code across f220 + f300 (> 32 KiB per arm), got {}B",
+        arm_bytes.len()
+    );
+    assert!(!x86_bytes.is_empty());
+
+    // Also verify `f300` alone exceeds 32 KiB (TBZ ±32 KiB limit) in aarch64 machine code!
+    {
+        let body_300 = body_load(&mut book, &build_fn("only300", 300)).unwrap();
+        let (arm_300, x86_300) = jit::compile_both_arches_for_test(&book, &body_300);
+        assert!(
+            arm_300.len() > 32_768 + 1024,
+            "expected > 32 KiB in single function only300 on aarch64, got {}B",
+            arm_300.len()
+        );
+        assert!(!x86_300.is_empty());
+    }
+
+    let jit = CompiledJit::compile(&book, Some(&body), &[0]).expect("CompiledJit compile");
+    let mut inc = IncrementalJit::new();
+    inc.ensure_body_compiled(&book, &body).unwrap();
+    inc.ensure_book_file_compiled(&book, 0).unwrap();
+
+    let build_arg = |h: &mut Heap, side: Val| -> Val {
+        // Right-nested tuple `(v0, (v1, ... (v11, side)))` with `v_i = i + 1` (sum = 78)
+        let mut cur = side;
+        for i in (0..12u64).rev() {
+            cur = h.val_pair(i + 1, cur);
+        }
+        cur
+    };
+
+    for (fun_idx, num_calls) in [(0usize, 220u64), (1usize, 300u64)] {
+        for (side_val, expected) in [(2u64, 78 + num_calls), (3u64, 78)] {
+            let mut hi = Heap::with_run_capacity(16_384, 32_768);
+            let mut hj = Heap::with_run_capacity(16_384, 32_768);
+            let mut hinc = Heap::with_run_capacity(16_384, 32_768);
+            let ai = build_arg(&mut hi, side_val);
+            let aj = build_arg(&mut hj, side_val);
+            let ainc = build_arg(&mut hinc, side_val);
+
+            let vi = eval_function(
+                &book,
+                Some(&body),
+                None,
+                Some(fun_idx),
+                Some(ai),
+                &mut hi,
+                100_000,
+                100_000,
+            );
+            let vj = jit.run(
+                jit.body_entry_offset(fun_idx).unwrap(),
+                aj,
+                &mut hj,
+                100_000,
+                100_000,
+            );
+            let vinc = inc.run_body(fun_idx, ainc, &mut hinc, 100_000, 100_000);
+            assert_eq!(vi, vj, "fun_idx={fun_idx} side={side_val}");
+            assert_eq!(vi, vinc, "inc fun_idx={fun_idx} side={side_val}");
+            match vj {
+                Verdict::Ok { value, .. } => assert_eq!(value, expected),
+                other => panic!("expected Ok({expected}), got {other:?}"),
+            }
+        }
+    }
+
+    // 2. Direct `IrFile` test with `fun.ops.len() <= 400` AND > 32 KiB between `MatBranch` and
+    //    `else_label` so pass 1 (`short_tbz = true`) genuinely overflows 14-bit TBZ, rewinds
+    //    `buf` + `call_patches`, and succeeds cleanly on pass 2 (`short_tbz = false`).
+    {
+        let helper = lower::IrFun {
+            name: "helper0".to_string(),
+            fun_id: 0,
+            is_const: false,
+            shape_pairs: 0,
+            unboxed_op_idx: 0,
+            max_slot: 2,
+            max_unpaid_cells: 0,
+            ops: vec![lower::IrOp::RetOne {
+                row_word: 1,
+                work: 1,
+            }],
+        };
+        let mut ops = Vec::with_capacity(270);
+        // Pre-Mat local call to verify `call_patches` inside rewound function stay exact
+        ops.push(lower::IrOp::Call {
+            target: lower::IrTarget::Local {
+                fun_idx: 0,
+                unboxed: false,
+            },
+            up: 13,
+            arity: 1,
+            ret_slot: 14,
+        });
+        ops.push(lower::IrOp::MatBranch {
+            slot: 1,
+            branch_on_side: 1,
+            else_label: 0,
+        });
+        for _ in 0..260 {
+            ops.push(lower::IrOp::Call {
+                target: lower::IrTarget::Book(0),
+                up: 25,
+                arity: 12,
+                ret_slot: 26,
+            });
+        }
+        ops.push(lower::IrOp::RetOne {
+            row_word: 2,
+            work: 1,
+        });
+        ops.push(lower::IrOp::Label(0));
+        ops.push(lower::IrOp::Call {
+            target: lower::IrTarget::Local {
+                fun_idx: 0,
+                unboxed: false,
+            },
+            up: 13,
+            arity: 1,
+            ret_slot: 14,
+        });
+        ops.push(lower::IrOp::RetOne {
+            row_word: 3,
+            work: 1,
+        });
+        assert!(
+            ops.len() <= 400,
+            "IR op count ({}) must be <= 400 to trigger short_tbz pass-1 overflow",
+            ops.len()
+        );
+        let ir_file = lower::IrFile {
+            funs: vec![
+                helper,
+                lower::IrFun {
+                    name: "relax_target".to_string(),
+                    fun_id: 1,
+                    is_const: false,
+                    shape_pairs: 0,
+                    unboxed_op_idx: 0,
+                    max_slot: 40,
+                    max_unpaid_cells: 0,
+                    ops,
+                },
+            ],
+        };
+        let arm_unit = emit_aarch64::compile_aarch64(std::slice::from_ref(&ir_file), &[])
+            .expect("compile_aarch64 must relax <=400-op >32KiB MatBranch on pass 2");
+        assert!(arm_unit.bytes.len() > 32_768);
+        let helper_off = arm_unit.file_entries[0][0].0;
+        let relax_off = arm_unit.file_entries[0][1].0;
+        // Verify every `BL` instruction inside `relax_target` resolves directly to `helper_off`!
+        let mut bl_count = 0usize;
+        let mut pos = relax_off;
+        while pos + 4 <= arm_unit.bytes.len() {
+            let w = u32::from_le_bytes(arm_unit.bytes[pos..pos + 4].try_into().unwrap());
+            if (w >> 26) == 0b100101 {
+                let imm26 = ((w & 0x03FF_FFFF) as i32) << 6 >> 6;
+                let target = (pos as isize + (imm26 as isize) * 4) as usize;
+                assert_eq!(target, helper_off, "corrupt BL target after relaxation rewind");
+                bl_count += 1;
+            }
+            pos += 4;
+        }
+        assert_eq!(bl_count, 2, "expected exact 2 local BL sites in relax_target");
+    }
+}
+
+#[test]
+fn incremental_jit_history_independent_flow_limit_and_per_unit_fun_names() {
+    // 1. Opus P0-2: compiling a huge-frame `BookFile` (`max_slot >= 6000 > 4096`) into
+    //    `IncrementalJit` MUST NOT alter `flow_limit` or change the `Ok` vs `OutOfStack` verdict
+    //    of an unrelated function!
+    let mut book = Book::new();
+    let mut huge_expr = String::from("x");
+    for _ in 0..5_500 {
+        huge_expr = format!("[[x+1]+{huge_expr}]");
+    }
+    let huge_src = format!("huge : U64 → U64 = λ+x. {huge_expr};\n");
+    assert!(huge_src.len() < FILE_MOST);
+    assert_eq!(book_load(&mut book, &huge_src).unwrap(), 1);
+    let huge_ir = lower::lower_file(&book, &book.files[0].parsed, 0);
+    assert!(
+        huge_ir.funs[0].max_slot >= 5_500,
+        "expected huge BookFile max_slot >= 5500, got {}",
+        huge_ir.funs[0].max_slot
+    );
+
+    let rec_body_src = r#"
+        step : (⊤ | ⊤) & U64 → U64 = λ! λ{
+            -: λ$ λ-n. 0;
+            +: λ$ λn. [1 + rec([n - 1])];
+        };
+        rec : U64 → U64 = λ+n. step([0 < n], n);
+    "#;
+    let body = body_load(&mut book, rec_body_src).unwrap();
+    let last = body.last_fun.unwrap() as usize;
+
+    let mut fresh_jit = IncrementalJit::new();
+    fresh_jit.ensure_body_compiled(&book, &body).unwrap();
+
+    let mut warmed_jit = IncrementalJit::new();
+    warmed_jit.ensure_book_file_compiled(&book, 0).unwrap();
+    warmed_jit.ensure_body_compiled(&book, &body).unwrap();
+
+    // Verify default Heap reports exact consensus `FLOW_LIMIT_WORDS` (`1 << 30`).
+    let default_heap = Heap::new();
+    assert_eq!(default_heap.flow_limit_words(), Some(FLOW_LIMIT_WORDS));
+    assert_eq!(default_heap.run_cap_cells, DEFAULT_RUN_CELLS);
+    drop(default_heap);
+
+    // On a 16,384-word test flow stack (`flow_limit_words == 12_288`), depth 3,800 uses
+    // `3,800 * 3 = 11,400` words: with the old history-dependent `reserve >= 5,520` (`limit <= 10,864`),
+    // `warmed_jit` failed with `OutOfStack` while `fresh_jit` succeeded! Now BOTH must match!
+    for depth in [3_800u64, 4_200u64] {
+        let mut h_fresh = Heap::with_run_capacity(131_072, 16_384);
+        let mut h_warm = Heap::with_run_capacity(131_072, 16_384);
+        let v_fresh = fresh_jit.run_body(last, depth, &mut h_fresh, 1_000_000, 1_000_000);
+        let v_warm = warmed_jit.run_body(last, depth, &mut h_warm, 1_000_000, 1_000_000);
+        assert_eq!(
+            v_fresh, v_warm,
+            "fresh vs huge-frame-warmed IncrementalJit diverged at depth={depth}"
+        );
+        if depth == 3_800 {
+            assert!(matches!(v_fresh, Verdict::Ok { value: 3_800, .. }));
+        } else {
+            assert_eq!(v_fresh, Verdict::OutOfStack);
+        }
+    }
+
+    // 2. Opus P1-5: compiling `File 1` BEFORE `File 0` and then rolling back `File 1` (removing
+    //    from the front/middle of `book_units` while `File 0` survives at the back) must drop
+    //    `File 1`'s function names immediately and keep `File 0`'s `NoArm` name exact!
+    let mut book2 = Book::new();
+    assert_eq!(
+        book_load(&mut book2, "f0_partial : (⊤ | ⊤) → U64 = λ{ +: λ$ 11; };\n").unwrap(),
+        1
+    );
+    let mark0 = book2.mark();
+    assert_eq!(
+        book_load(
+            &mut book2,
+            "stale_a : U64 → U64 = λx. x;\n\
+             stale_b : U64 → U64 = λx. [x + 1];\n\
+             stale_c : (⊤ | ⊤) → U64 = λ{ +: λ$ 22; };\n"
+        )
+        .unwrap(),
+        3
+    );
+
+    let mut inc2 = IncrementalJit::new();
+    // Compile File 1 FIRST, then File 0 SECOND!
+    inc2.ensure_book_file_compiled(&book2, 1).unwrap();
+    inc2.ensure_book_file_compiled(&book2, 0).unwrap();
+    assert_eq!(inc2.cached_book_fun_name_count(), 4);
+
+    // Roll back File 1 (middle removal: File 0 survives!)
+    book2.undo(mark0);
+    inc2.truncate_to_book_mark(mark0);
+    assert_eq!(
+        inc2.cached_book_fun_name_count(),
+        1,
+        "middle-unit rollback must drop stale function names immediately"
+    );
+
+    let mut h2 = Heap::with_run_capacity(4096, 16_384);
+    assert_eq!(
+        inc2.run_book(0, 2, &mut h2, 1000, 1000),
+        Verdict::NoArm {
+            fun_name: "f0_partial".to_string(),
+            side: 0,
+        }
+    );
+}
+
+#[test]
+fn interpreter_and_jit_deep_non_tail_recursion_above_2p20() {
+    // Opus P0-3: `Eval.lean` bounds `peakStack <= spent + 1` with no `2^20` cap.
+    // Non-tail `f(n) = [1 + f([n - 1])]` at `n = (1 << 20) + 5 = 1_048_581` (`> 2^20`) with
+    // `fuel = 1 << 24` must succeed identically in BOTH `Interpreter` and `CompiledJit`!
+    let deep_src = r#"
+        step : (⊤ | ⊤) & U64 → U64 = λ! λ{
+            -: λ$ λ-n. 0;
+            +: λ$ λn. [1 + f([n - 1])];
+        };
+        f : U64 → U64 = λ+n. step([0 < n], n);
+    "#;
+    let mut book = Book::new();
+    let body = body_load(&mut book, deep_src).unwrap();
+    let last = body.last_fun.unwrap() as usize;
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+    let entry = jit.body_entry_offset(last).unwrap();
+
+    let n: u64 = (1 << 20) + 5;
+    let fuel: u64 = 1 << 24;
+
+    let mut hi = Heap::new();
+    let mut hj = Heap::new();
+    let vi = eval_function(&book, Some(&body), None, Some(last), Some(n), &mut hi, fuel, fuel);
+    let vj = jit.run(entry, n, &mut hj, fuel, fuel);
+    assert_eq!(vi, vj, "Interpreter vs CompiledJit mismatch at n = 2^20 + 5");
+    assert_eq!(hi.run_born, hj.run_born);
+    match vj {
+        Verdict::Ok { value, .. } => assert_eq!(value, n),
+        other => panic!("expected Ok({n}), got {other:?}"),
+    }
+
+    // Also verify early `OutOfWork` return after pushing > 2^20 active `Frame`s drops `call_stack`
+    // iteratively on the heap without overflowing the host thread stack!
+    let exact_used = match vj {
+        Verdict::Ok { fuel_left, .. } => fuel - fuel_left,
+        _ => unreachable!(),
+    };
+    let short_fuel: u64 = exact_used - 1; // pushes all 1,048,582 frames before exhausting fuel!
+    let mut hi_oow = Heap::new();
+    let mut hj_oow = Heap::new();
+    let vi_oow = eval_function(
+        &book,
+        Some(&body),
+        None,
+        Some(last),
+        Some(n),
+        &mut hi_oow,
+        short_fuel,
+        short_fuel,
+    );
+    let vj_oow = jit.run(entry, n, &mut hj_oow, short_fuel, short_fuel);
+    assert_eq!(vi_oow, Verdict::OutOfWork);
+    assert_eq!(vj_oow, Verdict::OutOfWork);
+}

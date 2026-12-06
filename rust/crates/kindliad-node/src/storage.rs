@@ -305,6 +305,11 @@ impl BlockStore {
             }
             verified += 1;
         }
+        assert_eq!(
+            chain.merkle.root_hash(chain.merkle_root),
+            crate::state::state_root(&chain.heap, &chain.book, &chain.vt, chain.root),
+            "MerkleArena root_hash diverged from canonical state_root after BlockStore::open_and_verify"
+        );
         Ok((store, verified, truncated))
     }
 

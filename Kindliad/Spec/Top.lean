@@ -3,6 +3,7 @@ import Kindliad.Crypto.Sha3
 import Kindliad.Crypto.Winternitz
 import Kindliad.State.Value
 import Kindliad.State.Trie
+import Kindliad.State.HashedTrie
 import Kindliad.State.Book
 import Kindliad.NanoBend.Syntax
 import Kindliad.NanoBend.TypeEq
@@ -13,9 +14,11 @@ import Kindliad.Ledger.Action
 import Kindliad.NanoBend.Parse
 import Kindliad.Ledger.Apply
 import Kindliad.Ledger.Proofs
+import Kindliad.Ledger.Sponsor
 import Kindliad.Chain.Difficulty
 import Kindliad.Chain.ForkChoice
 import Kindliad.Chain.Backbone
+import Kindliad.Chain.VarDiffBackbone
 import Kindliad.Extensions.Receipt
 import Kindliad.Extensions.CoIntent
 import Kindliad.Machine.CostedIsa
@@ -1392,7 +1395,9 @@ theorem kindliad_vertical_stack (fe : SourceFrontend) (net : Chain.NetParams)
     ForkChoice.Claim.stable (ForkChoice.kindliadFullForkChoice (nanoBendVmRuntime fe) net) ∧
     ForkChoice.Claim.monotone (ForkChoice.kindliadFullForkChoice (nanoBendVmRuntime fe) net) ∧
     Chain.demboNakamotoHolds 54 46 Chain.kindeliaBlockIntervalMs
-      (Chain.effectiveDelayMs deltaNetMs verifyMs) :=
+      (Chain.effectiveDelayMs deltaNetMs verifyMs) ∧
+    ((Chain.honestAsertLineExec (2 ^ 60) (by decide)).VarDiffTypicalExecution (2 ^ 60) 4 4 3 1 ∧
+     (Chain.honestAsertLineExec (2 ^ 60) (by decide)).VarDiffTypicalExecution (2 ^ 60) 4 4 2 2) :=
   ⟨Lang.kindliadLang_progress,
    Lang.kindliadLang_typed,
    Lang.kindliadLang_within,
@@ -1416,6 +1421,7 @@ theorem kindliad_vertical_stack (fe : SourceFrontend) (net : Chain.NetParams)
    ForkChoice.kindliadFullForkChoice_agree (nanoBendVmRuntime fe) net,
    ForkChoice.kindliadFullForkChoice_stable (nanoBendVmRuntime fe) net,
    ForkChoice.kindliadFullForkChoice_monotone (nanoBendVmRuntime fe) net,
-   Chain.kindelia_1s_threshold_holds deltaNetMs verifyMs hbudget⟩
+   Chain.kindelia_1s_threshold_holds deltaNetMs verifyMs hbudget,
+   Chain.honestAsertLineExec_36Byear_typical⟩
 
 end Kindliad.Spec

@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 use kindliad_jit::{
     body_load_bytes, book_load_bytes, eval_function, val_peel, Book, CompiledJit, Heap,
-    IncrementalJit, LoadedFile, Val, Verdict, FILE_MOST, REACH_BYTE, REACH_WORK, UNIT,
+    IncrementalJit, LoadedFile, Val, Verdict, DEFAULT_RUN_CELLS, FILE_MOST, REACH_BYTE,
+    REACH_WORK, UNIT,
 };
 use kindliad_sha3::{
     hash_numb, hash_sum, hash_with, keccak_f1600_scalar, sign_open, Hash, SpecMode, SIGN_SUM,
@@ -15,8 +16,8 @@ use kindliad_sha3::{
 
 use crate::state::{
     check_main_sig, data_val, def_init, def_main, entry_digest_user, hash_val, state_get,
-    state_put, state_root, state_take, type_body, val_see_hash, Entry, MerkleArena, TxReceipt,
-    VmTypes, EMPTY_DATA,
+    state_put, state_root, state_take, type_body, val_see_hash, Entry, MerkleArena, TxFailTag,
+    TxReceipt, VmTypes, EMPTY_DATA,
 };
 use crate::wire::{block_reward, Block, Tx, BLOCK_SIZE, BLOCK_WORK};
 
@@ -45,8 +46,23 @@ struct CallFrame {
     stat: Val,
 }
 
+struct StepFail {
+    tag: TxFailTag,
+    why: String,
+}
+
+impl StepFail {
+    #[inline]
+    fn new(tag: TxFailTag, why: impl Into<String>) -> Self {
+        Self {
+            tag,
+            why: why.into(),
+        }
+    }
+}
+
 enum ActnOutcome {
-    Fail(String),
+    Fail(StepFail),
     Answer(Val),
     Called(Val),
 }
@@ -88,16 +104,16 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
-    fn pay(&mut self, amount: u64) -> Result<(), String> {
+    fn pay(&mut self, amount: u64) -> Result<(), StepFail> {
         if self.work < amount {
             self.work = 0;
-            return Err("out of work".to_string());
+            return Err(StepFail::new(TxFailTag::OutOfWork, "out of work"));
         }
         self.work -= amount;
         Ok(())
     }
 
-    fn ensure_book_entry_reached(&mut self, entry_id: u32) -> Result<(), String> {
+    fn ensure_book_entry_reached(&mut self, entry_id: u32) -> Result<(), StepFail> {
         let Some(fi) = self.book.file_of_entry(entry_id) else {
             return Ok(());
         };
@@ -113,7 +129,7 @@ impl<'a> ExecCtx<'a> {
         )
         .map_err(|()| {
             self.work = 0;
-            "out of work".to_string()
+            StepFail::new(TxFailTag::OutOfWork, "out of work")
         })?;
         self.work = fuel;
         if !newly.is_empty() {
@@ -122,14 +138,17 @@ impl<'a> ExecCtx<'a> {
         Ok(())
     }
 
-    fn ensure_compiled(&mut self) -> Result<(), String> {
+    fn ensure_compiled(&mut self) {
         if self.backend == ExecBackend::Jit {
-            self.jit.ensure_body_compiled(self.book, self.body)?;
+            self.jit
+                .ensure_body_compiled(self.book, self.body)
+                .expect("internal JIT body compilation invariant violated");
             for file_idx in std::mem::take(&mut self.pending_book_files) {
-                self.jit.ensure_book_file_compiled(self.book, file_idx)?;
+                self.jit
+                    .ensure_book_file_compiled(self.book, file_idx)
+                    .expect("internal JIT BookFile compilation invariant violated");
             }
         }
-        Ok(())
     }
 
     fn run_entry(
@@ -137,7 +156,7 @@ impl<'a> ExecCtx<'a> {
         is_body: bool,
         book_id: Option<u32>,
         arg: Val,
-    ) -> Result<Val, String> {
+    ) -> Result<Val, StepFail> {
         if let Some(bid) = book_id {
             self.ensure_book_entry_reached(bid)?;
         }
@@ -158,7 +177,7 @@ impl<'a> ExecCtx<'a> {
                 self.cold_left,
             ),
             ExecBackend::Jit => {
-                self.ensure_compiled()?;
+                self.ensure_compiled();
                 if let Some(bid) = book_id {
                     self.jit
                         .run_book(bid, arg, self.heap, self.work, self.cold_left)
@@ -185,25 +204,33 @@ impl<'a> ExecCtx<'a> {
             }
             Verdict::OutOfWork => {
                 self.work = 0;
-                Err("out of work".to_string())
+                Err(StepFail::new(TxFailTag::OutOfWork, "out of work"))
             }
             Verdict::OutOfStack => {
                 self.work = 0;
-                Err("out of stack".to_string())
+                Err(StepFail::new(TxFailTag::OutOfStack, "out of stack"))
             }
             Verdict::InvalidEntry => {
-                self.work = 0;
-                Err("invalid compiled entry offset".to_string())
+                panic!("internal VM invariant violated: InvalidEntry during consensus execution")
             }
             Verdict::NoArm { fun_name, side } => {
                 self.work = 0;
                 let ch = if side == 0 { '-' } else { '+' };
-                Err(format!("{fun_name} has no arm for {ch}"))
+                Err(StepFail::new(
+                    TxFailTag::NoArm,
+                    format!("{fun_name} has no arm for {ch}"),
+                ))
             }
         }
     }
 
-    fn exec_call(&mut self, frame_idx: usize, stat: Val, coin: u64, argm: Val) -> Result<Val, String> {
+    fn exec_call(
+        &mut self,
+        frame_idx: usize,
+        stat: Val,
+        coin: u64,
+        argm: Val,
+    ) -> Result<Val, StepFail> {
         let node_cost = self.met.saturating_mul(WORK_NODE);
         self.pay(WORK_CALL.saturating_add(node_cost))?;
         self.met = 0;
@@ -258,7 +285,7 @@ impl<'a> ExecCtx<'a> {
                 let ans = data_val(self.heap, self.book, self.vt, &[from]);
                 ActnOutcome::Answer(ans)
             }
-            Err(why) => ActnOutcome::Fail(format!("Defn: {why}")),
+            Err(why) => ActnOutcome::Fail(StepFail::new(TxFailTag::BadDefn, format!("Defn: {why}"))),
         }
     }
 
@@ -276,10 +303,16 @@ impl<'a> ExecCtx<'a> {
         let init_id = nums[1];
         let salt = nums[2];
         if main_id >= self.book.defs.len() as u64 || init_id >= self.book.defs.len() as u64 {
-            return ActnOutcome::Fail("Inst: the Book has no such entry".to_string());
+            return ActnOutcome::Fail(StepFail::new(
+                TxFailTag::BadInst,
+                "Inst: the Book has no such entry",
+            ));
         }
         let Some(stat_ty) = def_main(self.book, self.vt, &self.book.defs[main_id as usize]) else {
-            return ActnOutcome::Fail("Inst: not a main and the init of its state".to_string());
+            return ActnOutcome::Fail(StepFail::new(
+                TxFailTag::BadInst,
+                "Inst: not a main and the init of its state",
+            ));
         };
         if !def_init(
             self.book,
@@ -287,21 +320,29 @@ impl<'a> ExecCtx<'a> {
             &self.book.defs[init_id as usize],
             stat_ty,
         ) {
-            return ActnOutcome::Fail("Inst: not a main and the init of its state".to_string());
+            return ActnOutcome::Fail(StepFail::new(
+                TxFailTag::BadInst,
+                "Inst: not a main and the init of its state",
+            ));
         }
         let maker = self.calls.last().unwrap().self_addr;
         let addr = hash_with(maker, salt);
         let at = state_get(self.heap, self.book, self.vt, self.root, addr, &mut self.met);
         let inherited_coin = match at {
             Entry::Cont { .. } | Entry::Busy => {
-                return ActnOutcome::Fail("Inst: the address is taken".to_string());
+                return ActnOutcome::Fail(StepFail::new(
+                    TxFailTag::BadInst,
+                    "Inst: the address is taken",
+                ));
             }
             Entry::User { coin, .. } => coin,
             Entry::None => 0,
         };
         let first_stat = match self.run_entry(false, Some(init_id as u32), v) {
             Ok(s) => s,
-            Err(e) => return ActnOutcome::Fail(format!("Inst: {e}")),
+            Err(sf) => {
+                return ActnOutcome::Fail(StepFail::new(sf.tag, format!("Inst: {}", sf.why)));
+            }
         };
         state_put(
             self.heap,
@@ -348,7 +389,12 @@ impl<'a> ExecCtx<'a> {
                 Entry::User { coin: bal, .. } | Entry::Cont { coin: bal, .. } if *bal >= coin => {
                     *bal -= coin;
                 }
-                _ => return ActnOutcome::Fail("Send: not enough coin".to_string()),
+                _ => {
+                    return ActnOutcome::Fail(StepFail::new(
+                        TxFailTag::BadSend,
+                        "Send: not enough coin",
+                    ));
+                }
             }
             state_put(
                 self.heap,
@@ -363,7 +409,10 @@ impl<'a> ExecCtx<'a> {
         } else {
             let c = &mut self.calls[depth - 1];
             if c.coin < coin {
-                return ActnOutcome::Fail("Send: not enough coin".to_string());
+                return ActnOutcome::Fail(StepFail::new(
+                    TxFailTag::BadSend,
+                    "Send: not enough coin",
+                ));
             }
             c.coin -= coin;
         }
@@ -385,7 +434,10 @@ impl<'a> ExecCtx<'a> {
             }
             Entry::User { key, coin: old_c } => {
                 let Some(new_coin) = old_c.checked_add(coin) else {
-                    return ActnOutcome::Fail("Send: coin overflow".to_string());
+                    return ActnOutcome::Fail(StepFail::new(
+                        TxFailTag::BadSend,
+                        "Send: coin overflow",
+                    ));
                 };
                 state_put(
                     self.heap,
@@ -404,7 +456,10 @@ impl<'a> ExecCtx<'a> {
             }
             Entry::Cont { coin: old_c, .. } => {
                 let Some(new_coin) = old_c.checked_add(coin) else {
-                    return ActnOutcome::Fail("Send: coin overflow".to_string());
+                    return ActnOutcome::Fail(StepFail::new(
+                        TxFailTag::BadSend,
+                        "Send: coin overflow",
+                    ));
                 };
                 let Entry::Cont {
                     coin: _,
@@ -438,7 +493,10 @@ impl<'a> ExecCtx<'a> {
                     Err(e) => ActnOutcome::Fail(e),
                 }
             }
-            Entry::Busy => ActnOutcome::Fail("Send: the contract is waiting".to_string()),
+            Entry::Busy => ActnOutcome::Fail(StepFail::new(
+                TxFailTag::BadSend,
+                "Send: the contract is waiting",
+            )),
         }
     }
 
@@ -484,7 +542,7 @@ impl<'a> ExecCtx<'a> {
         self.exec_hash(actn)
     }
 
-    fn exec_loop(&mut self, mut io: Val) -> Result<(), String> {
+    fn exec_loop(&mut self, mut io: Val) -> Result<(), StepFail> {
         loop {
             let depth = self.calls.len();
             let c_ret = self.calls[depth - 1].ret_type;
@@ -620,12 +678,12 @@ fn tx_apply_internal(
     if tx.body.len() >= FILE_MOST {
         return Err("transaction body exceeds FILE_MOST".to_string());
     }
-    let Some(needed_cells) = tx.work.checked_add(65_536) else {
-        return Err("transaction work overflow".to_string());
-    };
-    if !heap.try_ensure_run_capacity(needed_cells) {
-        return Err("transaction run heap capacity exceeded".to_string());
-    }
+    let needed_cells = tx
+        .work
+        .saturating_mul(2)
+        .saturating_add(262_144)
+        .min(DEFAULT_RUN_CELLS);
+    heap.ensure_run_capacity(needed_cells);
 
     let mut dummy_met = 0u64;
     let from = state_get(heap, book, vt, *root, tx.from, &mut dummy_met);
@@ -700,13 +758,13 @@ fn tx_apply_internal(
     let mut cold_left = tx.work;
     let mut code_cells = 0u64;
     let mut next_root = paid;
-    let mut body_err: Option<String> = None;
+    let mut body_err: Option<StepFail> = None;
     let mut jit_stats = JitCompileStats::default();
     let mut committed_dirty: Vec<Hash> = Vec::new();
 
     match body_load_bytes(book, &tx.body) {
         Err(e) => {
-            body_err = Some(format!("body: {e}"));
+            body_err = Some(StepFail::new(TxFailTag::BadBody, format!("body: {e}")));
         }
         Ok(loaded_body) => {
             // Reach any Book files referenced directly by body terms (paying reach work!)
@@ -719,7 +777,7 @@ fn tx_apply_internal(
             );
             match reached_order_res {
                 Err(()) => {
-                    body_err = Some("body: out of work".to_string());
+                    body_err = Some(StepFail::new(TxFailTag::OutOfWork, "body: out of work"));
                 }
                 Ok(reached_order) => {
                     let last_check = loaded_body.last_fun.and_then(|fi| {
@@ -739,7 +797,10 @@ fn tx_apply_internal(
                     });
                     match last_check {
                         None => {
-                            body_err = Some("body: its last definition is not a main".to_string());
+                            body_err = Some(StepFail::new(
+                                TxFailTag::BadBody,
+                                "body: its last definition is not a main",
+                            ));
                         }
                         Some((last_fun, stat_ty, ret_ty)) => {
                             let init_stat_a =
@@ -815,7 +876,7 @@ fn tx_apply_internal(
         heap.heap_back();
     } else if heap.val_pay(next_root, vt.map, book, &[], &mut work_left).is_err() {
         body_ok = false;
-        body_err = Some("out of work".to_string());
+        body_err = Some(StepFail::new(TxFailTag::OutOfWork, "out of work"));
         heap.heap_back();
     } else {
         let kept_cells = heap.val_keep(&mut next_root, vt.map, book, &[]);
@@ -824,7 +885,7 @@ fn tx_apply_internal(
             > (cells_before as u128) + (max_growth as u128)
         {
             body_ok = false;
-            body_err = Some("out of size".to_string());
+            body_err = Some(StepFail::new(TxFailTag::OutOfSize, "out of size"));
             heap.val_lose(next_root);
         } else {
             heap.val_lose(paid);
@@ -865,6 +926,11 @@ fn tx_apply_internal(
         state_root(heap, book, vt, *root)
     };
 
+    let (fail_tag, why) = match body_err {
+        None => (TxFailTag::None, String::new()),
+        Some(sf) => (sf.tag, sf.why),
+    };
+
     Ok((
         TxReceipt {
             tx_hash,
@@ -879,7 +945,8 @@ fn tx_apply_internal(
             cells_after,
             book_cells_added: code_cells,
             body_ok,
-            why: body_err.unwrap_or_default(),
+            fail_tag,
+            why,
             pre_state_root: pre_root,
             post_state_root: post_root,
         },
