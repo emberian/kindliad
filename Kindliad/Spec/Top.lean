@@ -33,10 +33,15 @@ every consensus-layer interface with the concrete verified `Kindliad.*` modules:
    (`peakStack ≤ w + 1 ∧ cellsBorn ≤ w` across **all** evaluation outcomes), `oneCost`, `oneArm`,
    and `charges`, paired with `free_floor` and `uncheckedLoader_fails_progress`.
 2. **Concrete `NanoBend` -> `Ledger.VmRuntime` Bridge (`nanoBendVmRuntime`)**: Connects
-   `Kindliad.NanoBend.evalPVal` directly to `Kindliad.Ledger.VmRuntime` with `SPEC.md` §8
-   `checkBookInst` (`def_main` / `def_init` type signature check) and `WellFormedFrontend`, plus
-   a concrete `checkDef = true` NanoBend AST (`transferMainDef`) witnessing `SupportsTransferBody`
-   and `nanoBendVmRuntime_neverStranded`.
+   `Kindliad.NanoBend.evalPValFromFar` directly to `Kindliad.Ledger.VmRuntime` with `SPEC.md` §8
+   `checkBookInst` (`def_main` / `def_init` type signature check) and `WellFormedFrontend`.
+   General `Ledger` safety theorems (`kindliadLedger_*`) hold universally for every
+   `fe : SourceFrontend`, while `transferMainDef` is a concrete `checkDef = true` NanoBend AST
+   whose execution through `NanoBend.evalPValFromFar` and `Ledger.applyTxDetailed` is
+   machine-checked via the single-program witness `transferFrontend`
+   (`nanoBendVmRuntime_supportsTransferBody`, discharging `Ledger.neverStranded`); concrete UTF-8
+   NanoBend byte parsing (`Cli.cliSourceFrontend` vs. Rust `parser.rs`) is in the unverified TCB
+   and exercised end-to-end across `diff_against_lean`.
 3. **`Spec.Ledger` (`kindliadLedger`)**: Instantiated by `Kindliad.Ledger` over canonical rest
    states `{ s : LedgerState // LedgerInv s }`, discharging `lands`, `txConserves`, `blockMints`,
    `senderAuthorized`, `rotates` (one-step non-self rotation, paired with multi-step
@@ -565,7 +570,9 @@ def transferMainDef (recipient : Hash) (sendAmt : UInt64) : NanoBend.Def where
 theorem transferMainDef_checks (recipient : Hash) (sendAmt : UInt64) :
     NanoBend.checkDef #[] #[] (transferMainDef recipient sendAmt) = true := rfl
 
-/-- `SourceFrontend` resolving the canonical transfer body to `transferMainDef recipient sendAmt`. -/
+/-- Single-program `SourceFrontend` witness mapping the transfer transaction body directly to the
+concrete `checkDef = true` NanoBend AST `transferMainDef recipient sendAmt` (bypassing concrete
+UTF-8 byte parsing, which lives in the unverified TCB `Cli.cliSourceFrontend` / `parser.rs`). -/
 def transferFrontend (recipient : Hash) (sendAmt : UInt64) : SourceFrontend where
   parseTxBody := fun _ _ => some (#[], transferMainDef recipient sendAmt, [])
   loadDefnFile := fun _ _ => none
@@ -739,9 +746,12 @@ private theorem evalPValFromFar_transferMain_step2 (recipient fromA : Hash) (sen
   · simp [Ledger.decodeIoActn?, htoN, State.valToData?]
 
 /-- `nanoBendVmRuntime (transferFrontend recipient sendAmt)` satisfies `Ledger.SupportsTransferBody`
-via the concrete `checkDef = true` NanoBend AST `transferMainDef`, discharging `neverStranded`
-end-to-end through `Kindliad.NanoBend.evalPValFromFar` (`21` work on Step 1, `8` work on Step 2,
-`0` cold reads regardless of prior `FarState` history). -/
+via the single-program witness `transferFrontend` and the concrete `checkDef = true` NanoBend AST
+`transferMainDef`, machine-checking evaluator + `Ledger.applyTxDetailed` transfer liveness
+(`Ledger.neverStranded`) end-to-end through `Kindliad.NanoBend.evalPValFromFar` (`21` work on
+Step 1, `8` work on Step 2, `0` cold reads regardless of prior `FarState` history), while concrete
+UTF-8 NanoBend byte parsing (`Cli.cliSourceFrontend` vs. Rust `parser.rs`) remains in the
+unverified TCB and is exercised across `diff_against_lean`. -/
 theorem nanoBendVmRuntime_supportsTransferBody (recipient : Hash) (sendAmt : UInt64) :
     Ledger.SupportsTransferBody (nanoBendVmRuntime (transferFrontend recipient sendAmt))
       ByteArray.empty recipient sendAmt where
@@ -1345,10 +1355,15 @@ end ForkChoice
 /-! ## §5. End-to-End Vertical Assurance Summary (`kindliad_vertical_stack`) -/
 
 /-- Single bundled theorem witnessing that `kindliad`'s concrete Language (`kindliadLang`),
-NanoBend-backed Ledger (`kindliadLedger (nanoBendVmRuntime fe)`), Concrete NanoBend Transfer
-Liveness (`nanoBendVmRuntime_supportsTransferBody`), Canonical Header & Full-Block Fork Choice
+NanoBend-backed Ledger (`kindliadLedger (nanoBendVmRuntime fe)`, universally quantified over every
+`fe : SourceFrontend`), Concrete NanoBend AST Transfer Liveness
+(`nanoBendVmRuntime_supportsTransferBody` via the single-program witness `transferFrontend` on the
+`checkDef = true` AST `transferMainDef`), Canonical Header & Full-Block Fork Choice
 (`kindliadForkChoice net` & `kindliadFullForkChoice (nanoBendVmRuntime fe) net`), and 1-second
-$\Delta$-synchronous PoW Backbone threshold simultaneously inhabit all top-level protocol claims. -/
+$\Delta$-synchronous PoW Backbone threshold simultaneously inhabit all top-level protocol claims.
+(Concrete UTF-8 NanoBend byte parsing—`Cli.cliSourceFrontend` vs. Rust `parser.rs`—is in the
+unverified TCB and exercised end-to-end across the 49 `EVAL` + 8 `TX` vectors of
+`diff_against_lean`.) -/
 theorem kindliad_vertical_stack (fe : SourceFrontend) (net : Chain.NetParams)
     (recipient : Hash) (sendAmt : UInt64)
     (deltaNetMs verifyMs : Nat) (hbudget : deltaNetMs + verifyMs ≤ 150) :

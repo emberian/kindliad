@@ -37,6 +37,106 @@ jobs:
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
+      - name: Repo-wide forbidden-construct scan (Kindliad.lean & Kindliad/**/*.lean)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          def strip_lean_comments(src: str, path: Path) -> str:
+              out = []
+              n = len(src)
+              i = 0
+              block_depth = 0
+              in_string = False
+              while i < n:
+                  ch = src[i]
+                  if block_depth > 0:
+                      if src[i:i + 2] == "/-":
+                          block_depth += 1
+                          out.append("  ")
+                          i += 2
+                      elif src[i:i + 2] == "-/":
+                          block_depth -= 1
+                          out.append("  ")
+                          i += 2
+                      else:
+                          out.append("\n" if ch == "\n" else " ")
+                          i += 1
+                  elif in_string:
+                      if ch == "\\" and i + 1 < n:
+                          out.append(src[i:i + 2])
+                          i += 2
+                      elif ch == '"':
+                          in_string = False
+                          out.append(ch)
+                          i += 1
+                      else:
+                          out.append(ch)
+                          i += 1
+                  else:
+                      if src[i:i + 2] == "/-":
+                          block_depth = 1
+                          out.append("  ")
+                          i += 2
+                      elif src[i:i + 2] == "--":
+                          while i < n and src[i] != "\n":
+                              out.append(" ")
+                              i += 1
+                      elif ch == "'":
+                          if i + 2 < n and src[i + 1] == "\\":
+                              end = min(n, i + 4)
+                              out.append(src[i:end])
+                              i = end
+                          elif i + 2 < n and src[i + 2] == "'":
+                              out.append(src[i:i + 3])
+                              i += 3
+                          else:
+                              out.append(ch)
+                              i += 1
+                      elif ch == '"':
+                          in_string = True
+                          out.append(ch)
+                          i += 1
+                      else:
+                          out.append(ch)
+                          i += 1
+              if block_depth != 0:
+                  raise SystemExit(f"Unclosed /- block comment in {path}")
+              return "".join(out)
+
+          forbidden = [
+              ("sorry", re.compile(r"\bsorry\b")),
+              ("admit", re.compile(r"\badmit\b")),
+              ("axiom", re.compile(r"\baxiom\b")),
+              ("native_decide", re.compile(r"\bnative_decide\b")),
+              ("bv_decide", re.compile(r"\bbv_decide\b")),
+              ("implemented_by", re.compile(r"\bimplemented_by\b")),
+              ("extern", re.compile(r"\bextern\b")),
+              ("partial def", re.compile(r"\bpartial\s+def\b")),
+          ]
+
+          files = [Path("Kindliad.lean"), *sorted(Path("Kindliad").rglob("*.lean"))]
+          if len(files) < 19:
+              raise SystemExit(f"Expected >= 19 Lean files, found {len(files)}")
+
+          violations = []
+          for p in files:
+              raw = p.read_text(encoding="utf-8")
+              cleaned = strip_lean_comments(raw, p)
+              for lineno, line in enumerate(cleaned.splitlines(), start=1):
+                  for label, pat in forbidden:
+                      if pat.search(line):
+                          violations.append(f"{p}:{lineno}: forbidden '{label}' -> {line.strip()}")
+
+          if violations:
+              sys.stderr.write("Forbidden Lean constructs detected:\n" + "\n".join(violations) + "\n")
+              sys.exit(1)
+
+          print(f"Forbidden-construct scan passed across {len(files)} Lean files.")
+          PY
+
       - name: Build Lean 4 formalization and kindliad-eval executable
         run: |
           lake --version
@@ -144,9 +244,20 @@ jobs:
           name: kindliad-eval-linux-x86_64
           path: .lake/build/bin
 
-      - name: Run Rust release tests and live Lean differential check (x86_64)
+      - name: Fetch pinned Kindelia C reference (ff64423)
+        run: |
+          command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y clang)
+          mkdir -p /tmp/kindelia
+          git -C /tmp/kindelia init
+          git -C /tmp/kindelia remote add origin https://github.com/kindelia/kindelia.git
+          git -C /tmp/kindelia fetch --depth 1 origin ff64423d2d7303c45a91d9140446209c4b3cb2ed
+          git -C /tmp/kindelia checkout FETCH_HEAD
+          test -f /tmp/kindelia/clang/hash.c
+
+      - name: Run Rust release tests and live Lean + C differential checks (x86_64)
         env:
           RUSTFLAGS: -D warnings
+          KINDELIA_C_DIR: /tmp/kindelia/clang
         run: |
           chmod +x .lake/build/bin/kindliad-eval
           KINDLIAD_EVAL_BIN="$PWD/.lake/build/bin/kindliad-eval" \
@@ -184,9 +295,19 @@ jobs:
         with:
           workspaces: rust
 
-      - name: Run Rust release tests and live Lean differential check (aarch64)
+      - name: Fetch pinned Kindelia C reference (ff64423, macOS aarch64)
+        run: |
+          mkdir -p /tmp/kindelia
+          git -C /tmp/kindelia init
+          git -C /tmp/kindelia remote add origin https://github.com/kindelia/kindelia.git
+          git -C /tmp/kindelia fetch --depth 1 origin ff64423d2d7303c45a91d9140446209c4b3cb2ed
+          git -C /tmp/kindelia checkout FETCH_HEAD
+          test -f /tmp/kindelia/clang/hash.c
+
+      - name: Run Rust release tests and live Lean + C differential checks (aarch64)
         env:
           RUSTFLAGS: -D warnings
+          KINDELIA_C_DIR: /tmp/kindelia/clang
         run: |
           KINDLIAD_EVAL_BIN="$PWD/.lake/build/bin/kindliad-eval" \
             cargo test --manifest-path rust/Cargo.toml --release -- --nocapture

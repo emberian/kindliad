@@ -5,18 +5,21 @@ import Kindliad
 
 Generates locked TSV test vectors over stdout for differential verification against the Rust
 reference interpreter and native JIT (`diff_against_lean.rs`):
-- **Format A (`EVAL`)**: 46 typechecked (`checkDefs` + `checkDef` + `HasTy`) NanoBend evaluation
+- **Format A (`EVAL`)**: 49 typechecked (`checkDefs` + `checkDef` + `HasTy`) NanoBend evaluation
   vectors covering all 13 `U64` operations and wrap/zero/shift-64 edge cases, path linearity and
   `λ+` dynamic use charges, kept cell reads (`2^7`), `Mat` erasing vs opening arms on boxed `U64`,
   sign-row overflow (`> 20` over pairs, `> 40` over `$`), `μ`-list recursion, `D3` intra-file `μ`
   unrolling, `D6` local-vs-Book call provenance equivalence, `D1`/`Far` exact `2^18` window
   boundary, `1024`-cell hot-page reuse, `257`-page FIFO ring thrashing where `coldLeft < workLeft`
   clamps remaining work, `no_arm`, and `out_of_work` (step, kept-read, and cold-read exhaustion).
-- **Format B (`TX_RESET` / `TX`)**: End-to-end Winternitz-signed wire transactions (with ground
+- **Format B (`TX_RESET` / `TX`)**: 8 end-to-end Winternitz-signed wire transactions (with ground
   `byteSum == 4080` salt) executed through `Ledger.applyTxDetailed (Spec.nanoBendVmRuntime fe)`,
-  including contract `Defn` + `Inst`, multi-call cross-invocation `FarState` cold reads (`> 2^18`
-  fresh cells born between two calls to the same contract in one `Tx`), and atomic Step-2 `Book` +
-  state rollback after a mid-transaction `Defn`.
+  covering contract `Defn` + `Inst`, multi-call cross-invocation `FarState` cold reads (`> 2^18`
+  fresh cells born between two calls to the same contract in one `Tx`), mid-transaction `Defn` OOM
+  atomic rollback, `Hash` action execution + 4-limb digest verification, `Send` to an unallocated
+  address (`+10` trie cells), `Inst` inheriting a prefunded user account's balance, `.busy`
+  self-reentrancy rejection + `Book`/map rollback, and insufficient-coin `Send` rollback after a
+  state write.
 -/
 
 namespace Kindliad.Cli
@@ -723,7 +726,10 @@ def cliSourceFrontend : Spec.SourceFrontend where
       localDefs := localDefs.push { arg := f.arg, ret := f.ret, tree := tree }
     let fullDefs := Spec.bookDefs book ++ localDefs
     for i in [0:localDefs.size] do
-      if !checkDefAt stDone.tbl fullDefs (bookBase + i) localDefs[i]! then none
+      match localDefs[i]? with
+      | some d =>
+        if !checkDefAt stDone.tbl fullDefs (bookBase + i) d then none
+      | none => none
     let mainDef ← localDefs[lastFid]?
     if !checkTxBodyMainSig stDone.tbl mainDef then none
     some (fullDefs, mainDef, stDone.bookDeps)
@@ -743,7 +749,10 @@ def cliSourceFrontend : Spec.SourceFrontend where
       if !f.defined then none
     let resolveTarget : RawTarget → Option Nat
       | .book idx => if idx < bookBase then some idx else none
-      | .localFun fid => some (bookBase + stDone.funs[fid]!.stmtIdx)
+      | .localFun fid =>
+        match stDone.funs[fid]? with
+        | some slot => some (bookBase + slot.stmtIdx)
+        | none => none
     let mut resolvedFuns : Array Def := Array.mkEmpty stDone.funs.size
     for f in stDone.funs do
       let tree ← resolveFn resolveTarget f.tree
@@ -752,13 +761,18 @@ def cliSourceFrontend : Spec.SourceFrontend where
     for item in items do
       match item with
       | .tyAlias _ _ body => newEntries := newEntries ++ [.inl body]
-      | .funDef _ fid => newEntries := newEntries ++ [.inr resolvedFuns[fid]!]
+      | .funDef _ fid =>
+        match resolvedFuns[fid]? with
+        | some d => newEntries := newEntries ++ [.inr d]
+        | none => none
     let book' := book.appendFile clean.size stDone.typeMarks stDone.bookDeps newEntries
     let fullDefs := Spec.bookDefs book'
     for f in stDone.funs do
       let bIdx := bookBase + f.stmtIdx
-      if let some d := fullDefs[bIdx]? then
+      match fullDefs[bIdx]? with
+      | some d =>
         if !checkDefAt stDone.tbl fullDefs bIdx d then none
+      | none => none
     some (book', (clean.size + 7) / 8, newEntries.length, stDone.typeMarks)
 
 /-! ## §4. Format A (`EVAL`) Corpus and Runner -/
@@ -1086,7 +1100,7 @@ private def grindAndSignTx (start level : UInt64) (secret : Hash) (uTx : Ledger.
 
 private def runAndFormatTx (rt : Ledger.VmRuntime) (name : String)
     (start level : UInt64) (height : Nat) (s : Ledger.LedgerState) (tx : Ledger.Tx) :
-    IO (Ledger.LedgerState × String) := do
+    IO (Ledger.TxOutcome × String) := do
   let preRootHex := bytesToHex (State.Trie.rootHash s.map).bytes
   let some out := Ledger.applyTxDetailed rt start level height s tx
     | throw (IO.userError s!"TX '{name}': Step 1 TxValid check failed")
@@ -1096,7 +1110,7 @@ private def runAndFormatTx (rt : Ledger.VmRuntime) (name : String)
   let cellsAfter := State.stateCells out.state.map
   let line :=
     s!"TX\t{name}\t{start.toNat}\t{level.toNat}\t{height}\t{wireHex}\t{out.bodyOk}\t{out.workLeft}\t{cellsBefore}\t{cellsAfter}\t{out.codeCells}\t{preRootHex}\t{postRootHex}"
-  return (out.state, line)
+  return (out, line)
 
 def emitTxSuite : IO (List String) := do
   let start : UInt64 := 1000
@@ -1115,6 +1129,16 @@ def emitTxSuite : IO (List String) := do
   let key2 := Crypto.pubkeySha3 secret2
   let secret3 := Crypto.sha3_256 "kindliad-diff-seed-3".toUTF8
   let key3 := Crypto.pubkeySha3 secret3
+  let secret4 := Crypto.sha3_256 "kindliad-diff-seed-4".toUTF8
+  let key4 := Crypto.pubkeySha3 secret4
+  let secret5 := Crypto.sha3_256 "kindliad-diff-seed-5".toUTF8
+  let key5 := Crypto.pubkeySha3 secret5
+  let secret6 := Crypto.sha3_256 "kindliad-diff-seed-6".toUTF8
+  let key6 := Crypto.pubkeySha3 secret6
+  let secret7 := Crypto.sha3_256 "kindliad-diff-seed-7".toUTF8
+  let key7 := Crypto.pubkeySha3 secret7
+  let secret8 := Crypto.sha3_256 "kindliad-diff-seed-8".toUTF8
+  let key8 := Crypto.pubkeySha3 secret8
 
   let resetLine :=
     s!"TX_RESET\t{bytesToHex seedAddr.bytes}\t{bytesToHex key0.bytes}\t{seedCoin.toNat}"
@@ -1151,9 +1175,10 @@ def emitTxSuite : IO (List String) := do
     sign     := default
   }
   let tx1 ← grindAndSignTx start level secret0 tx1Unsigned
-  let (s1, tx1Line) ← runAndFormatTx rt "tx_deploy_counter_contract" start level height s0 tx1
+  let (out1, tx1Line) ← runAndFormatTx rt "tx_deploy_counter_contract" start level height s0 tx1
+  let s1 := out1.state
   let contractAddr := Crypto.hashWith seedAddr 77
-  if s1.map.get contractAddr != some (.contract 0 5 (.tup (.num 10) (.num 20))) then
+  if !out1.bodyOk || s1.map.get contractAddr != some (.contract 0 5 (.tup (.num 10) (.num 20))) then
     throw (IO.userError "tx_deploy_counter_contract did not deploy expected (10, 20) contract")
 
   -- Tx 2: Multi-call `Send` -> `churn(262200)` (`> 2^18` cells) -> `Send` triggering cold read on fresh `stat`!
@@ -1182,8 +1207,9 @@ def emitTxSuite : IO (List String) := do
     sign     := default
   }
   let tx2 ← grindAndSignTx start level secret1 tx2Unsigned
-  let (s2, tx2Line) ← runAndFormatTx rt "tx_multicall_far_cold_stat" start level height s1 tx2
-  if s2.map.get contractAddr != some (.contract 0 5 (.tup (.num 12) (.num 22))) then
+  let (out2, tx2Line) ← runAndFormatTx rt "tx_multicall_far_cold_stat" start level height s1 tx2
+  let s2 := out2.state
+  if !out2.bodyOk || s2.map.get contractAddr != some (.contract 0 5 (.tup (.num 12) (.num 22))) then
     throw (IO.userError "tx_multicall_far_cold_stat did not advance contract stat to (12, 22)")
 
   -- Tx 3: Mid-Tx `Defn` followed by Step-2 out-of-work (`body_ok = false`, atomic Book + map rollback)
@@ -1206,11 +1232,172 @@ def emitTxSuite : IO (List String) := do
     sign     := default
   }
   let tx3 ← grindAndSignTx start level secret2 tx3Unsigned
-  let (s3, tx3Line) ← runAndFormatTx rt "tx_defn_then_oom_atomic_rollback" start level height s2 tx3
-  if s3.book.size != s2.book.size then
+  let (out3, tx3Line) ← runAndFormatTx rt "tx_defn_then_oom_atomic_rollback" start level height s2 tx3
+  let s3 := out3.state
+  if out3.bodyOk || out3.workLeft != 0 || out3.codeCells != 0 || s3.book.size != s2.book.size then
     throw (IO.userError "tx_defn_then_oom_atomic_rollback failed to roll back Book")
 
-  return [resetLine, tx1Line, tx2Line, tx3Line]
+  -- Tx 4: `Hash([0x0102030405060708, 0x1112131415161718, 0x2122232425262728])` (`3 * 256` work),
+  -- opening the 4-limb SHA3-256 digest answer and checking + storing its first limb before `Done`
+  let hashWords : List UInt64 :=
+    [0x0102030405060708, 0x1112131415161718, 0x2122232425262728]
+  let expectedDigest := Crypto.sha3_256 (State.dataToBytesLE hashWords)
+  let expectedLimb0 := expectedDigest.limb ⟨0, by decide⟩
+  let hashDataExpr := renderDataExpr hashWords
+  let tx4BodySrc :=
+    "B = ⊤ | U64;\n" ++
+    "open_ans : @1 → U64 = λ{ +: λ! λw0. λ-rest. w0 };\n" ++
+    "chk : (⊤ | ⊤) & U64 → (B & @1) | (@2 & B) = λ! λ{ +: λ$ λ+w0. -(+w0, +(w0, -$)) };\n" ++
+    s!"verify_w0 : U64 → (B & @1) | (@2 & B) = λ+w0. chk(([w0 == {expectedLimb0.toNat}], w0));\n" ++
+    "main : B & (@0 & (U64 & (U64 & @1))) → (B & @1) | (@2 & B) =\n" ++
+    "  λ! λ{\n" ++
+    s!"    -: λ$ λ-rest. +(+++{hashDataExpr}, +0);\n" ++
+    "    +: λ-prev. λ! λ-from. λ! λ-coin. λ! λ-h. λans. verify_w0(open_ans(ans))\n" ++
+    "  };\n"
+  let tx4Unsigned : Ledger.Tx := {
+    fromAddr := seedAddr
+    nextKey  := key4
+    fees     := 1000
+    work     := 100000
+    size     := 4096
+    salt     := 0
+    body     := tx4BodySrc.toUTF8
+    sign     := default
+  }
+  let tx4 ← grindAndSignTx start level secret3 tx4Unsigned
+  let (out4, tx4Line) ← runAndFormatTx rt "tx_hash_action" start level height s3 tx4
+  let s4 := out4.state
+  if !out4.bodyOk then
+    throw (IO.userError "tx_hash_action failed unexpectedly")
+
+  -- Tx 5: `Send(unallocatedAddr, 25000, [])` creating a brand-new `Entry.account` (`+10` trie cells)
+  let unallocatedAddr := Crypto.sha3_256 "kindliad-diff-unallocated-bob".toUTF8
+  let unallocAddrExpr := renderHashExpr unallocatedAddr
+  let tx5BodySrc :=
+    "B = ⊤ | ⊤;\n" ++
+    "main : B & (@0 & (U64 & (U64 & @1))) → (B & @1) | (@2 & B) =\n" ++
+    "  λ! λ{\n" ++
+    s!"    -: λ$ λ-rest. +(++-({unallocAddrExpr}, (25000, -$)), +$);\n" ++
+    "    +: λ$ λ-rest. -( +$, -$ )\n" ++
+    "  };\n"
+  let tx5Unsigned : Ledger.Tx := {
+    fromAddr := seedAddr
+    nextKey  := key5
+    fees     := 1000
+    work     := 100000
+    size     := 4096
+    salt     := 0
+    body     := tx5BodySrc.toUTF8
+    sign     := default
+  }
+  let tx5 ← grindAndSignTx start level secret4 tx5Unsigned
+  let (out5, tx5Line) ← runAndFormatTx rt "tx_send_to_new_account" start level height s4 tx5
+  let s5 := out5.state
+  if !out5.bodyOk ||
+      s5.map.get unallocatedAddr != some (.account unallocatedAddr 25000) ||
+      State.stateCells out5.state.map != State.stateCells out5.paidMap + 10 then
+    throw (IO.userError "tx_send_to_new_account did not create expected +10-cell account")
+
+  -- Tx 6: Pre-funds `targetContractAddr = hashWith seedAddr 99` with `50000` via `Send` and then
+  -- executes `Inst(5, 4, 99, [])`, verifying the contract inherits `coin = 50000`
+  let targetContractAddr := Crypto.hashWith seedAddr 99
+  let targetContractExpr := renderHashExpr targetContractAddr
+  let tx6BodySrc :=
+    "B = ⊤ | (⊤ | ⊤);\n" ++
+    "main : B & (@0 & (U64 & (U64 & @1))) → (B & @1) | (@2 & B) =\n" ++
+    "  λ! λ{\n" ++
+    s!"    -: λ$ λ-rest. +(++-({targetContractExpr}, (50000, -$)), +(-$));\n" ++
+    "    +: λ{\n" ++
+    "      -: λ$ λ-rest. +(+-(5, (4, (99, -$))), +(+$));\n" ++
+    "      +: λ$ λ-rest. -(+(+$), -$)\n" ++
+    "    }\n" ++
+    "  };\n"
+  let tx6Unsigned : Ledger.Tx := {
+    fromAddr := seedAddr
+    nextKey  := key6
+    fees     := 1000
+    work     := 200000
+    size     := 4096
+    salt     := 0
+    body     := tx6BodySrc.toUTF8
+    sign     := default
+  }
+  let tx6 ← grindAndSignTx start level secret5 tx6Unsigned
+  let (out6, tx6Line) ← runAndFormatTx rt "tx_inst_inherits_prefunded_account" start level height s5 tx6
+  let s6 := out6.state
+  if !out6.bodyOk ||
+      s6.map.get targetContractAddr != some (.contract 50000 5 (.tup (.num 10) (.num 20))) then
+    throw (IO.userError "tx_inst_inherits_prefunded_account did not inherit coin = 50000")
+
+  -- Tx 7: Deploys `SelfCaller` (@6 SC, @7 sc_init, @8 sc_main) and calls it via `Send` so it
+  -- attempts to re-enter itself while `.busy`; Step 2 fails and rolls back Book + map atomically!
+  let selfCallerAddr := Crypto.hashWith seedAddr 105
+  let selfCallerExpr := renderHashExpr selfCallerAddr
+  let selfCallerSrc :=
+    "SC = ⊤;\n" ++
+    "sc_init : @1 → SC = λ-d. $;\n" ++
+    s!"sc_main : SC & (@0 & (U64 & (U64 & @1))) → (SC & @1) | (@2 & SC) = λ! λ$ λ-rest. +(++-({selfCallerExpr}, (0, -$)), $);\n"
+  let selfCallerDataExpr := renderDataExpr (strToCodeWords selfCallerSrc)
+  let tx7BodySrc :=
+    "B = ⊤ | (⊤ | ⊤);\n" ++
+    "main : B & (@0 & (U64 & (U64 & @1))) → (B & @1) | (@2 & B) =\n" ++
+    "  λ! λ{\n" ++
+    s!"    -: λ$ λ-rest. +(-{selfCallerDataExpr}, +(-$));\n" ++
+    "    +: λ{\n" ++
+    "      -: λ$ λ-rest. +(+-(8, (7, (105, -$))), +(+$));\n" ++
+    s!"      +: λ$ λ-rest. +(++-({selfCallerExpr}, (0, -$)), +(+$))\n" ++
+    "    }\n" ++
+    "  };\n"
+  let tx7Unsigned : Ledger.Tx := {
+    fromAddr := seedAddr
+    nextKey  := key7
+    fees     := 1000
+    work     := 500000
+    size     := 8192
+    salt     := 0
+    body     := tx7BodySrc.toUTF8
+    sign     := default
+  }
+  let tx7 ← grindAndSignTx start level secret6 tx7Unsigned
+  let (out7, tx7Line) ← runAndFormatTx rt "tx_busy_reentrancy_rejected" start level height s6 tx7
+  let s7 := out7.state
+  if out7.bodyOk || out7.workLeft != 0 || out7.codeCells != 0 ||
+      s7.book.size != s6.book.size || s7.map.get selfCallerAddr != none then
+    throw (IO.userError "tx_busy_reentrancy_rejected failed to reject .busy reentrancy and roll back")
+
+  -- Tx 8: Executes a valid `Send` state write followed by `Send(unallocatedAddr, 999999999999, [])`
+  -- exceeding sender balance; Step 2 fails (`body_ok = false`) and rolls back the first `Send`!
+  let tx8BodySrc :=
+    "B = ⊤ | ⊤;\n" ++
+    "main : B & (@0 & (U64 & (U64 & @1))) → (B & @1) | (@2 & B) =\n" ++
+    "  λ! λ{\n" ++
+    s!"    -: λ$ λ-rest. +(++-({unallocAddrExpr}, (1000, -$)), +$);\n" ++
+    s!"    +: λ$ λ-rest. +(++-({unallocAddrExpr}, (999999999999, -$)), +$)\n" ++
+    "  };\n"
+  let tx8Unsigned : Ledger.Tx := {
+    fromAddr := seedAddr
+    nextKey  := key8
+    fees     := 500
+    work     := 200000
+    size     := 4096
+    salt     := 0
+    body     := tx8BodySrc.toUTF8
+    sign     := default
+  }
+  let tx8 ← grindAndSignTx start level secret7 tx8Unsigned
+  let (out8, tx8Line) ←
+    runAndFormatTx rt "tx_send_insufficient_coin_rejected" start level height s7 tx8
+  let s8 := out8.state
+  let seedEntryAfter8 := s8.map.get seedAddr
+  let rotatedKey8Ok :=
+    match seedEntryAfter8 with
+    | some (.account k _) => k == key8
+    | _ => false
+  if out8.bodyOk || out8.workLeft != 0 || out8.codeCells != 0 || !rotatedKey8Ok ||
+      s8.map.get unallocatedAddr != some (.account unallocatedAddr 25000) then
+    throw (IO.userError "tx_send_insufficient_coin_rejected failed atomic Step-2 rollback")
+
+  return [resetLine, tx1Line, tx2Line, tx3Line, tx4Line, tx5Line, tx6Line, tx7Line, tx8Line]
 
 end Kindliad.Cli
 
