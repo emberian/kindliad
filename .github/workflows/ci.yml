@@ -53,7 +53,7 @@ jobs:
 
           standard_theorems = [
               "Kindliad.Spec.kindliad_vertical_stack",
-              "Kindliad.Spec.validBlockChain_supply_exact",
+              "Kindliad.Spec.ForkChoice.validBlockChain_supply_exact",
               "Kindliad.Spec.nanoBendVmRuntime_supportsTransferBody",
           ]
           constructive_extractors = [
