@@ -5,11 +5,10 @@ a minimal post-quantum decentralized computer built on SHA3-256, constant-sum-4,
 one-time signatures, first-order linear `NanoBend` programs, and 1-second ASERT Proof-of-Work
 blocks.
 
-`kindliad` pairs a **Lean 4.36 mechanization** (`0 sorry`, `0 axiom`, `0 native_decide`,
-`0 bv_decide`, and `0 Classical.choice` across all `Type`-valued cryptographic extractors) with a
-**zero-external-crate Rust node, SIMD SHA3/WOTS engine, and 1-pass `arm64`/`x86-64` native JIT**
-differentially tested against both `clang -O2` Kindelia C (`diff_against_c`) and the compiled Lean
-evaluator (`lake exe kindliad-eval` / `diff_against_lean`).
+`kindliad` pairs a **Lean 4.36 specification and proof suite** with a **standalone Rust node, SIMD
+SHA3/WOTS engine, and 1-pass `arm64`/`x86-64` native JIT** differentially tested against both
+`clang -O2` Kindelia C (`diff_against_c`) and the compiled Lean evaluator (`lake exe kindliad-eval` /
+`diff_against_lean`).
 
 Where Kindelia's `SPEC.md` states a sound consensus rule—wire formats, per-step `NanoBend` work
 charges, constant-sum-4,080 signatures, nonce-free key rotation, 112-byte PoW headers, ASERT
@@ -19,8 +18,8 @@ hazards, or stale circa-2021 scaling assumptions, `kindliad` documents and resol
 explicit `SpecMode::{Kindliad, KindeliaC}`:
 - **[`PAIN.md`](PAIN.md)** dissects what is architecturally wrongheaded in Kindelia-as-received
   (*"ZKP can't fit in `< 10k` LOC"*, *"no Merkle trees—just trust an RPC like MetaMask"*, *"breaking
-  Kindelia = P=NP"*, text-only `5.91 KiB`/block calldata, no `clmul`) against the actual **late-2026
-  state of knowledge** in post-quantum IOPs (`WHIR`, `leanVM`, `Magnetar`, `panzk` SIMD `WRegion`),
+  Kindelia = P=NP"*, text-only `~6.0 KiB`/block calldata, no `clmul`) against the actual **late-2026
+  state of knowledge** in post-quantum IOPs (`WHIR`, `leanVM`, `Magnetar`, [`panzk`](https://github.com/emberian/panzk) SIMD `WRegion`),
   WOTS security, and machine-checked verification.
 - **[`CONFUSIONS.md`](CONFUSIONS.md)** is an educational computer-science & cryptography companion
   walking through ten public misconceptions in Kindelia's rationale (Impagliazzo's Five Worlds &
@@ -44,17 +43,17 @@ explicit `SpecMode::{Kindliad, KindeliaC}`:
      constructs a closed well-typed program where left-to-right vs. right-to-left evaluation shifts
      birth indices across `2^18` and flips `ok` vs. `"out of work"`. `kindliad` freezes left-to-right
      evaluation.
-   - **Zero-leak `D6` unboxing + paid-reach inlining (`49.7 Gwork/s`):** `clang/nanobend.c`'s
+   - **Zero-leak `D6` unboxing + paid-reach inlining (`49.3 Gwork/s`):** `clang/nanobend.c`'s
      `head_new` eagerly unpacks kept pairs on `λ-` erasing branches (`+128`/`+256` work) and skips
      birthing shape pairs on same-file calls (`Gap 23`), while banning all inlining after an
      unbudgeted 226-file expansion blew out its `2^31 - 2^27` code buffer (`Gap 26`). `kindliad`
      unboxes strictly along a function's rightmost `λ!` spine with a 1-instruction `BP += 2*k`
      birth-pointer bump (`0` RAM writes, bit-exact `Far` parity) and meters an explicit linear
      inlining budget (`512 + 4 * bytes` IR ops, funded by `4096 + 64 * bytes` reach work)—running
-     the `2^28` block-work loop in **`5.3 ms` (`SpecMode::Kindliad`) / `4.4 ms` (`SpecMode::KindeliaC`)**
-     on Apple M2 Max (`2.4×`–`2.9×` faster than `clang -O2` Kindelia C's `12.7 ms`).
-2. **Constructive Cryptographic & Protocol Reductions (`[propext, Quot.sound]` only):**
-   - **Constant-sum-4,080 WOTS & OTS RBF dilemma:** Choice-free single-signature and two-signature
+     the `2^28` block-work loop in **`5.4 ms` (`SpecMode::Kindliad`) / `4.2 ms` (`SpecMode::KindeliaC`)**
+     on Apple M2 Max (`2.35×`–`3.02×` faster than `clang -O2` Kindelia C's `12.8 ms`).
+2. **Constructive Cryptographic & Protocol Reductions:**
+   - **Constant-sum-4,080 WOTS & OTS RBF dilemma:** Explicit single-signature and two-signature
      hash-break extractors (`extractBreak`, `extractBreakTwoSigs`), constructive forward forgery
      from any two distinct digests (`twoSig_always_expands_forgeable_set` opening $\ge 15$ new
      forgeable digests; ~$2^{-43}$ random-pair forgery), `naiveRbf_dilemma`, and a verified 64-byte
@@ -67,7 +66,7 @@ explicit `SpecMode::{Kindliad, KindeliaC}`:
      3 GHz, `coldCache_refutes_naive_unit_step_bound`) directly to breaking the 1-second PoW honest
      majority threshold (`gap23_stall_breaks_46_threshold`), whereas `< 150 ms` block verification
      preserves the 46% adversarial bound (`kindelia_1s_threshold_holds`).
-3. **Zero-Crate High-Throughput Node (`rust/`):**
+3. **Rust Node & Execution Engine (`rust/`):**
    - Hardware SIMD SHA3-256 (`ARMv8.2 FEAT_SHA3`, `AVX2`, full-width 512-bit `AVX-512`
      `vpternlogq`/`vprolq`) + multi-core `std::thread::scope` block signature verification.
    - Persistent copy-on-write `MerkleArena` (`O(log N)` dirty-path `state_root` in `3.37 µs` at
@@ -89,7 +88,7 @@ Kindliad/
   Bytes.lean                   Little-endian UInt64 codecs, 32-byte Hash, LSB bit order & roundtrips
   Crypto/
     Sha3.lean                  Unboxed 25-lane Keccak-f[1600], FIPS-202 SHA3-256, kernel-checked KATs
-    Winternitz.lean            Constant-sum-4080 WOTS, choice-free HashBreak extractors, 2-sig forward
+    Winternitz.lean            Constant-sum-4080 WOTS, HashBreak extractors, 2-sig forward
                                forgery, 16B single-block tweak, crash-durable wallet & restore dilemma
   State/
     Value.lean                 Kept/fresh cell provenance (PVal), 20/40 sign-cell rules, wire codecs
@@ -109,7 +108,7 @@ Kindliad/
     Apply.lean                 VmRuntime, Step-1 fee/key rotation, Step-2 BUSY loop & atomic rollback
     Proofs.lean                Account (coin + key) & contract custody, WOTS/Inst collision extractor,
                                fee conservation, exact issuance, nonce-free replay freedom & neverStranded
-    Sponsor.lean               Choice-free naiveRbf_dilemma & verified 64B detached FeeBump sponsor
+    Sponsor.lean               naiveRbf_dilemma & 64B detached FeeBump sponsor
   Chain/
     Difficulty.lean            112B header / 104B core / 40B PoW hash, exact integer ASERT, LEAD
                                discount bounds, one-block recovery & length-fork-choice refutation
@@ -127,7 +126,7 @@ Kindliad/
     Top.lean                   Vertical stack composition over real UTF-8 mkTransferSource & floors
   Cli.lean                     Differential TSV vector oracle (`lake exe kindliad-eval`)
 
-rust/                          Zero-external-crate Rust implementation (SpecMode::{Kindliad, KindeliaC})
+rust/                          Rust implementation (SpecMode::{Kindliad, KindeliaC})
   crates/
     kindliad-sha3/             SIMD Keccak-f[1600] (ARMv8.2 FEAT_SHA3, AVX2, AVX-512), WOTS & PoW miner
     kindliad-jit/              O(N) iterative parser/checker/bisimulation, interpreter & 1-pass arm64/x86-64
@@ -138,29 +137,25 @@ rust/                          Zero-external-crate Rust implementation (SpecMode
 
 ---
 
-## Proved, Tested, and Trusted (Assurance Matrix)
+## Scope & Assurance Boundaries
 
-Every Lean 4.36 module builds with **`0 sorry`, `0 axiom`, `0 native_decide`, and `0 bv_decide`**
-(enforced in CI), and every `Type`-valued cryptographic extractor compiles with `#print axioms`
-restricted strictly to **`[propext, Quot.sound]`** (`0 Classical.choice`).
-
-| Subsystem | Machine-Checked in Lean 4.36 (`Kindliad/`) | Differentially & Empirically Tested (`rust/`) | Trusted Computing Base (TCB) & Scope Boundaries |
+| Subsystem | Mechanized in Lean 4.36 (`Kindliad/`) | Differentially & Empirically Tested (`rust/`) | Trusted Computing Base (TCB) & Scope Boundaries |
 |---|---|---|---|
-| **SHA3-256 & Codecs** | Unrolled 24-round `keccakF1600`, `sha3_256`, `hashWith`, FIPS-202 KATs (`decide +kernel`), LE `UInt64`/`Hash`/`Signature`/`BlockHead`/`Tx`/`WitnessedReceipt` roundtrips & injectivity. | `FEAT_SHA3` NEON, `AVX2`, and 512-bit `AVX-512` kernels verified across all byte lengths against scalar FIPS-202 and `clang -O2` Kindelia C. | Rust `rustc` / inline assembly lowering; `JitEngine.Claim.sha3CodeCorrect` specifies the machine-code target over `CostedIsa`. |
-| **Winternitz OTS, Wallet & Sponsor** | 256-bit pigeonhole floor (`collision_is_free`), `verifies_sign`, `constantSum_incomparable`, choice-free `extractBreak` & `extractBreakTwoSigs`, `twoSig_forward_forge_valid` & `twoSig_always_expands_forgeable_set`, 16B single-block tweak, crash-durable `durableWallet_never_double_signs`, `restore_dilemma`, choice-free `naiveRbf_dilemma` & 64B `FeeBump` `neverStranded_under_congestion`. | Parallel 32-chain `sign_key`/`sign_make`/`sign_open`, multi-core block verification, and 8-way `grind_tx_salt` verified byte-for-byte on all 1,024 signature bytes against Kindelia C; `KNDWWAL1` WAL `WalletLatch` (`O_NOFOLLOW`, `flock`, `st_dev\|\|st_ino` anti-clone seal). | SHA3-256 preimage/collision resistance; OS `flock`/`F_FULLFSYNC`; VM snapshot or backup rollback requires an external hardware/chain counter (`restore_dilemma`). |
-| **State & Merkle Trie** | Exact `20`/`40` sign-cell & `Origin.kept` rules, `@[csimp] injHasCell_eq_injHasCellFast` (`O(sign-depth)`), `get_insert`, `nodes_eq_entries_sub_one`, `sumBy_insert`, choice-free `root_collision_extractor`, `gap21_exact_229376_griefing`, and choice-free `hashedTrie_depth_extracts_prefix_preimage`. | Persistent COW `MerkleArena` (`3.37 µs` incremental update vs `6,880 µs` full walk at 10k accounts) verified bit-for-bit against full `Trie.rootHash` across multi-Tx rollbacks, failed Step-2 fee persistence, and 325-block `2^j`-thinned deep reorgs. | Lean 4.36 kernel; off-wire state/receipt roots keep the 112-byte PoW header unchanged on-wire (authenticated by replay). |
-| **NanoBend Frontend & Semantics** | Total UTF-8 `Parse.nanoBendFrontend` (`WellFormedFrontend`), finite-bisimulation `tyEq` & `@N` nominality, path linearity, 4-way progress (`typed_never_typeErr`) & preservation, exact `oneCost`, **unconditional stack & cell bounds from work** (`always_stack_and_cells_bounded_by_work`), linear handle conservation, `@[csimp] evalDefFromFar_eq_evalDefFromFarFast`, and `birthOrder_refutes_orderIndependence`. | Iterative zero-host-recursion `parser.rs`/`check.rs` (tested on a 256 KiB stack), Hopcroft–Karp sparse union-find `Book::type_one`, `D3`/`D6` regression suites, and 49 `EVAL` + 8 signed `TX` vectors cross-checked bit-for-bit between `lake exe kindliad-eval`, Rust `Interpreter`, and native `Jit`. | Byte-for-byte grammar equivalence between `Parse.lean` and Rust `parser.rs` outside the differential suite (Lean `nanoBendFrontend` itself is machine-checked end-to-end). |
+| **SHA3-256 & Codecs** | Unrolled 24-round `keccakF1600`, `sha3_256`, `hashWith`, FIPS-202 KATs, LE `UInt64`/`Hash`/`Signature`/`BlockHead`/`Tx`/`WitnessedReceipt` roundtrips & injectivity. | `FEAT_SHA3` NEON, `AVX2`, and 512-bit `AVX-512` kernels verified across all byte lengths against scalar FIPS-202 and `clang -O2` Kindelia C. | Rust `rustc` / inline assembly lowering; `JitEngine.Claim.sha3CodeCorrect` specifies the machine-code target over `CostedIsa`. |
+| **Winternitz OTS, Wallet & Sponsor** | 256-bit pigeonhole floor (`collision_is_free`), `verifies_sign`, `constantSum_incomparable`, explicit `extractBreak` & `extractBreakTwoSigs`, `twoSig_forward_forge_valid` & `twoSig_always_expands_forgeable_set`, 16B single-block tweak, crash-durable `durableWallet_never_double_signs`, `restore_dilemma`, `naiveRbf_dilemma` & 64B `FeeBump` `neverStranded_under_congestion`. | Parallel 32-chain `sign_key`/`sign_make`/`sign_open`, multi-core block verification, and 8-way `grind_tx_salt` verified byte-for-byte on all 1,024 signature bytes against Kindelia C; `KNDWLCK2`/`KNDWWAL1` WAL `WalletLatch` (`O_NOFOLLOW`, `flock`, `nlink == 1`, dual `(lock_inode, state_inode)` + monotonic `reserved_next_index` seal). | SHA3-256 preimage/collision resistance; OS `flock`/`F_FULLFSYNC`; full disk-image / VM snapshot rollback requires an external hardware/chain counter (`restore_dilemma`). |
+| **State & Merkle Trie** | Exact `20`/`40` sign-cell & `Origin.kept` rules, `@[csimp] injHasCell_eq_injHasCellFast` (`O(sign-depth)`), `get_insert`, `nodes_eq_entries_sub_one`, `sumBy_insert`, `root_collision_extractor`, `gap21_exact_229376_griefing`, and `hashedTrie_depth_extracts_prefix_preimage`. | Persistent COW `MerkleArena` (`3.37 µs` incremental update vs `6,880 µs` full walk at 10k accounts) verified bit-for-bit against full `Trie.rootHash` across multi-Tx rollbacks, failed Step-2 fee persistence, and 325-block `2^j`-thinned deep reorgs. | Lean 4.36 kernel; off-wire state/receipt roots keep the 112-byte PoW header unchanged on-wire (authenticated by replay). |
+| **NanoBend Frontend & Semantics** | Total UTF-8 `Parse.nanoBendFrontend` (`WellFormedFrontend`), finite-bisimulation `tyEq` & `@N` nominality, path linearity, 4-way progress (`typed_never_typeErr`) & preservation, exact `oneCost`, stack & cell bounds from work (`always_stack_and_cells_bounded_by_work`), linear handle conservation, `@[csimp] evalDefFromFar_eq_evalDefFromFarFast`, and `birthOrder_refutes_orderIndependence`. | Iterative `parser.rs`/`check.rs` (tested on a 256 KiB stack), Hopcroft–Karp sparse union-find `Book::type_one`, `D3`/`D6` regression suites, and 55 `EVAL` + 10 signed `TX` vectors cross-checked bit-for-bit between `lake exe kindliad-eval`, Rust `Interpreter`, and native `Jit`. | Byte-for-byte grammar equivalence between `Parse.lean` and Rust `parser.rs` outside the differential suite. |
 | **Native 1-Pass JIT** | `CostedIsa` W^X & I-cache theorems (`not_write_and_exec`, `mprotect_rwx_rejected`, `writeThenExecWithoutFlush_traps`, `after_preserves_dirty`), `TargetMachine.WellFormed.nonRwPages_immutable`, `emptyCode_fails_refines`, and `coldCache_refutes_naive_unit_step_bound` (`3.40 s` cold I-cache floor); formal `JitEngine.Claim.*` specs. | Paid-reach inliner (`512 + 4 * bytes` IR ops), `CmpBranch` fusion (`cbz`/`cbnz`, `test+jcc`), hot `+:` fallthrough, `D6` spine `BP += 2*k` bump, `±128 MiB` multi-file `aarch64` & `x86_64` emitters, `18M > 2^24` live cells, and rollback-safe `Chain.jit_cache`. | Concrete machine-code refinement of `emit_{aarch64,x86_64}.rs` against an upstream ISA decoder (L3 `arm8`/`x64`) is specified in `JitSpec.lean` and guarded empirically by `diff_against_lean` + `diff_against_c`. |
-| **Ledger & Extensions** | `valid_iff_applyTx_isSome`, `failedBodyAtomicity`, `accountCustody` + choice-free `inst_account_takeover_collision`, `contractCustody` + `.busy` non-reentrancy, per-Tx `FarState`, `txFeeConservation`, `blockExactIssuance`, `chainIssuanceBound < 2^64`, `nonceFree_replayFreedom`, **end-to-end `neverStranded` proved over 195 real UTF-8 NanoBend source bytes (`mkTransferSource`)**, caller-authenticated `CoIntent` + Shapley–Scarf ring swaps, and genesis-bound `headerCheckpointSync_sound`. | Genesis + `Defn` + `Inst` + `Send` + `Hash` + `.busy` reentrancy + OOM/coin rollback differential suites against both Kindelia C and `kindliad-eval`, plus `BlockStore::open_and_verify` startup replay. | SHA3-256 random-oracle heuristic for constant-sum-4,080 salt grinding (`hsalt`). |
-| **Chain & Consensus** | `asert_pos`, `asert_sibling_eq`, `asert_doubles`, `asert_mono_x`, `asert_lead_discount_tight`, `asert_one_block_recovery`, `asert_timestampJump_refutes_lengthForkChoice`, `totalIssued_lt_two_pow_53`, `ForkChoice` strict total order + IIA (`ValidBlockChain` in `Spec.Top`), `lead_quarantine_indep_and_breaks_dembo`, choice-free `headerChain_ancestry_or_collision`, and conditional `TypicalExecution` + GKL variable-difficulty `VarDiffDeltaTreeExec` (`varDiff_typical_implies_{workChainGrowth,workChainQuality,commonPrefix}`, `honestAsertLineExec_36Byear_typical`). | `SpecMode::Kindliad` 256-bit `U256` work & lowest-hash tie-break vs `SpecMode::KindeliaC` `u128` clamp & first-seen; pre-PoW `Head::from_raw_block`, `O(|tips|)` `active_tips`, handshake-gated UDP (`0` tokens drained under 5,000 spoofed packets), and `/16`-subnet LRU `PeerManager`. | $\Delta$-synchronous network delay bound $\Delta_{\text{net}}$ and multi-epoch PoW concentration hypothesis. |
+| **Ledger & Extensions** | `valid_iff_applyTx_isSome`, `failedBodyAtomicity`, `accountCustody` + `inst_account_takeover_collision`, `contractCustody` + `.busy` non-reentrancy, per-Tx `FarState`, `txFeeConservation`, `blockExactIssuance`, `chainIssuanceBound < 2^64`, `nonceFree_replayFreedom`, `neverStranded` over 195 UTF-8 NanoBend source bytes (`mkTransferSource`), caller-authenticated `CoIntent` + Shapley–Scarf ring swaps, and `headerCheckpointSync_sound`. | Genesis + `Defn` + `Inst` + `Send` + `Hash` + `.busy` reentrancy + OOM/coin rollback differential suites against both Kindelia C and `kindliad-eval`, plus `BlockStore::open_and_verify` startup replay. | SHA3-256 random-oracle heuristic for constant-sum-4,080 salt grinding (`hsalt`). |
+| **Chain & Consensus** | `asert_pos`, `asert_sibling_eq`, `asert_doubles`, `asert_mono_x`, `asert_lead_discount_tight`, `asert_one_block_recovery`, `asert_timestampJump_refutes_lengthForkChoice`, `totalIssued_lt_two_pow_53`, `ForkChoice` strict total order + IIA (`ValidBlockChain` in `Spec.Top`), `lead_quarantine_indep_and_breaks_dembo`, `headerChain_ancestry_or_collision`, and conditional `TypicalExecution` + GKL variable-difficulty `VarDiffDeltaTreeExec` (`varDiff_typical_implies_{workChainGrowth,workChainQuality,commonPrefix}`, `honestAsertLineExec_36Byear_typical`). | `SpecMode::Kindliad` 256-bit `U256` work & lowest-hash tie-break vs `SpecMode::KindeliaC` `u128` clamp & first-seen; pre-PoW `Head::from_raw_block`, `O(|tips|)` `active_tips`, OS-random rotating-cookie UDP (`0` global PoW/Tx tokens drained under 5,000 spoofed packets), and `/16`-subnet LRU `PeerManager`. | $\Delta$-synchronous network delay bound $\Delta_{\text{net}}$ and multi-epoch PoW concentration hypothesis. |
 
 ---
 
 ## Measured Performance (`rust/` `--release` vs `clang -O2` Kindelia C)
 
 Measured head-to-head on **Apple M2 Max** (`aarch64`, `FEAT_SHA3` + `arm64` JIT) and **AMD Ryzen AI
-9 HX PRO 370** (`x86_64` Zen 5, full-width 512-bit `AVX-512` `vpternlogq`/`vprolq` + `x86-64` JIT)
-with zero external crates via `cargo test --release -p kindliad-node --test diff_against_c -- --nocapture`:
+9 HX PRO 370** (`x86_64` Zen 5, 512-bit `AVX-512` `vpternlogq`/`vprolq` + `x86-64` JIT) via
+`cargo test --release -p kindliad-node --test diff_against_c -- --nocapture`:
 
 | Workload | `kindliad` (M2 Max `aarch64`) | Kindelia C (M2 Max) | M2 Speedup | `kindliad` (Zen 5 `x86_64` `AVX-512`) | Kindelia C (Zen 5 `clang 21`) | Zen 5 Speedup |
 |---|---:|---:|---:|---:|---:|---:|
@@ -176,13 +171,13 @@ with zero external crates via `cargo test --release -p kindliad-node --test diff
 
 ## Building & Verifying
 
-### Lean 4.36 Proofs & Differential Oracle (`0` external dependencies)
+### Lean 4.36 Proofs & Differential Oracle
 ```bash
 lake build
 lake build kindliad-eval
 ```
 
-### Rust Node, SIMD Kernels, 1-Pass JIT & Live Lean/C Differential Suites (`0` external crates)
+### Rust Node, SIMD Kernels, 1-Pass JIT & Differential Suites
 ```bash
 cargo test --release --manifest-path rust/Cargo.toml -p kindliad-sha3
 cargo test --release --manifest-path rust/Cargo.toml -p kindliad-jit

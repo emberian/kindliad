@@ -148,7 +148,7 @@ entirely (`H2`).
    1-second PoW honest majority threshold (`Kindliad.Chain.gap23_stall_breaks_46_threshold`).
 2. **Blunt Total Ban on Inlining (`SPEC.md` Gap 26, OPEN):**
    After a 226-file unbudgeted inlining bomb overflowed the `2^31 - 2^27` code buffer on `x86-64`,
-   `nanobend.c` banned all inlining—leaving **2.4×–2.9×** loop execution speed on the table. Because
+   `nanobend.c` banned all inlining—leaving **2.35×–3.02×** loop execution speed on M2 Max (`5.80×–5.99×` on Zen 5) on the table. Because
    each reached file *already* pays `4096 + 64 * bytes` work ($\le 4\text{ MiB}$ total paid source
    per `2^28` block $\implies 480$ code bytes available per paid source byte!), metering an explicit
    per-file linear inlining budget (`512 + 4 * bytes` IR ops) closes Gap 26 with mathematical
@@ -156,11 +156,12 @@ entirely (`H2`).
 3. **Scalar Single-Core WOTS Bottleneck (`SPEC.md` Gap 19):**
    Sequential scalar C SHA3-256 takes `~2.3 ms` per `sign_open` (`~430 tx/s`), allowing ~500 signed
    Txs/s to saturate the single-threaded node loop (`H1`: 4-way/8-way `FEAT_SHA3` / `AVX-512` cuts
-   this by **8×–20×**).
+   single-core `sign_open` latency by **8.5×–11.1×** to `275–279 µs`).
 4. **Subnet Sybil Eclipse & Static Cookie Secret (`clang/net.c`, `0c00c77`):**
    Commit `0c00c77` evicts duplicate ports on a single `/32` IP, explicitly leaving **64 distinct
    IPs in a single `/24` or `/16` cloud subnet** able to hold 100% of peer slots (`H4`), and uses a
-   never-rotating secret for address tokens.
+   never-rotating secret for address tokens (`kindliad` replaces this with `/dev/urandom` cookie
+   secrets rotated every 10 minutes across a `(curr, prev)` epoch window).
 5. **Monolithic Unverified C Attack Surface (`die()` / `machine_die()` Crashes & Global Mutable Tables):**
    Parsing untrusted P2P frames, equi-recursive union-find tables (`SAME`, `TYPES`), W^X JIT buffers,
    and `mmap` stores in ~9,300 lines of global-state C means any bounds slip or codegen invariant check
@@ -183,19 +184,20 @@ WOTS signatures inside `BLOCK_SIZE = 2^14 = 16,384` B blocks) on the premise tha
 on-chain `NanoBend` compute can verify higher-layer protocols and post-quantum rollups. Analyzing
 the frozen `SPEC.md` envelope against late-2026 post-quantum SNARKs exposes four compounding traps:
 
-1. **`16 KiB` Block Ceiling + Zero Binary Calldata (`2.50×` UTF-8 Expansion = `5.91 KiB` Raw/Block):**
+1. **`16 KiB` Block Ceiling + Zero Binary Calldata (`2.375×–2.75×` UTF-8 Expansion = `~6.0 KiB` Raw/Block):**
    `Tx` has **no raw binary calldata field**: `tx.body` is parsed strictly as UTF-8 `NanoBend` source
    text (`SPEC.md` §7 L363). Encoding binary proof words as `(0x0123456789abcdef,...)` tuple literals
-   expands every `8`-byte `U64` into **`20` ASCII bytes (`2.50×`)**. Subtracting `1,128` B of header
-   and signature from `BLOCK_SIZE = 16,384` B leaves **`6,056` raw binary bytes (`5.91 KiB`) per
-   transaction / per 1-second block**—meaning **not a single post-quantum hash-based SNARK proof**
+   expands every `8`-byte `U64` into **`19`–`20` ASCII bytes (`2.375×`–`2.50×`; `22` B / `2.75×` as
+   `+(0x...,` `Data` list cells)**. Subtracting `1,128` B of header/signature and `~100` B of `main`
+   wrapper from `BLOCK_SIZE = 16,384` B leaves **`~6,056`–`6,376` raw binary bytes (`~5.91`–`6.23 KiB`,
+   `~6.0 KiB`) per transaction / per 1-second block**—meaning **not a single post-quantum hash-based SNARK proof**
    (`34–70 KiB` for high-blowup `WHIR`, `105–285 KiB` for `Ligerito` / `leanVM`, `~600 KiB` for
    `Magnetar`) fits in one transaction or block! Worse, buffering proof words across transactions in
    contract `stat : Data` charges an unrefundable `16` B of `tx.size` per `U64` cell (`2×` bloat),
    forcing rollups into multi-transaction **Stateless Octopus Query-Streaming** (committing the
    algebraic transcript + challenge seed in `~18` state cells in Tx 1, then streaming Merkle query
    batches statelessly across `6–48` subsequent blocks). Adding a raw binary `data : Bytes` field to
-   `Tx` eliminates the `2.50×` text expansion immediately.
+   `Tx` eliminates the `2.375×–2.75×` text expansion immediately.
 2. **Two-Sided Algebraic Trap: Wrapping `U64` + `SHA3-256` Without Carryless Multiply (`clmul`):**
    Freezing `SHA3-256` alongside carry-propagating wrapping `U64` (`+`, `*`, `*^`, `/`, `%`)—with
    **no hardware carryless multiply (`PMULL` / `PCLMULQDQ`) opcode**—penalizes *both* halves of
@@ -205,7 +207,7 @@ the frozen `SPEC.md` envelope against late-2026 post-quantum SNARKs exposes four
      extension multiplication; **`1.85M–5.8M` total L1 work** = `0.7%–2.2%` of a block for `WHIR`),
      **yet suffer a `35×–114×` prover penalty on `SHA3-256`** (`~7.6K` Keccak/s on CPU vs. `869K`/s
      in binary-field GKR) and a **`50×–400×` carry/limb lookup penalty** proving wrapping `U64`
-     arithmetic (including `/` and `%`, even though total Ki supply `< 2^51` never overflows a
+     arithmetic (including `/` and `%`, even though total issuance `< 2^51` base sub-units = `~1.342B` whole `Ki`, `totalIssued_lt_two_pow_53`, never overflows a
      64-bit prime field!).
    - **Binary-tower provers** ($\mathbb{F}_{2^{64}} / \mathbb{F}_{2^{128}}$, e.g. `leanVM` GKR at
      `869K` Keccak/s or `BinarySpartan` at `287K` Keccak/s) prove `Keccak-f[1600]` natively, **yet

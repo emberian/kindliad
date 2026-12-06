@@ -23,13 +23,19 @@ transactions or violating `DurableWallet.NeverDoubleSigns`:
    - `sponsorPreimage` (`64` bytes `< 136` and `< 120 ≤ (txPreimage ...).size`, structurally disjoint
      from every `txPreimage` across all `(start, level, tx)`);
    - `payAndRotateSponsored` and `applySponsoredTxDetailed` compose sponsor fee debit/rotation on
-     `sponsorAddr ≠ tx.fromAddr` with the unmodified `payAndRotate` and `execStep2`.
-3. **Custody, Conservation, Mutual Exclusion, and Congestion Liveness**:
+     `sponsorAddr ≠ tx.fromAddr` with the unmodified `payAndRotate` and `execStep2`, enforcing
+     `fb.tx.size.toNat + sponsorEnvelopeBytes ≤ blockSizeMax` and `fb.tx.fees.toNat + fb.extraFee.toNat < 2^64`.
+3. **Custody, Conservation, Mutual Exclusion, Congestion Liveness, and `applySponsoredBlock`**:
    - `sponsored_custody_conservation_and_mutual_exclusion`: exact `sumCoin` conservation, third-party
-     custody, sponsor loss capped at `extraFee` with key rotation to `sponsorNextKey`, and immediate
-     invalidation of competing `FeeBump`s wrapping `fb.tx`;
+     custody, sponsor loss capped at `extraFee` with key rotation to `sponsorNextKey`, size/fee-sum
+     bounds, and immediate invalidation of competing `FeeBump`s wrapping `fb.tx`;
    - `neverStranded_under_congestion`: any valid stuck transaction `tx` with `tx.fees < minBlockFee`
-     can be lifted to `minBlockFee` by any disjoint funded sponsor without re-signing `tx`.
+     and `tx.size + 1104 ≤ blockSizeMax` (`tx.size ≤ 15,280`) can be lifted to `minBlockFee` by any
+     disjoint funded sponsor without re-signing `tx`;
+   - `applySponsoredBlock` & `sponsoredBlock_conservation_custody_and_budgets`: full block-level
+     `List (Sum Tx FeeBump)` execution with `SponsoredBlockBudgetsOk` (`→ BlockBudgetsOk`),
+     parameterized sponsor Step-1 surcharge (`hashedTrieSponsorWorkSurcharge`), self-metered `≤ 14`
+     Step-1 WOTS+C / trie updates per block, exact `blockReward` issuance, and WOTS wallet custody.
 -/
 
 namespace Kindliad.Ledger
@@ -233,20 +239,27 @@ theorem sponsorPreimage_disjoint_from_txPreimage (start level : UInt64) (fb : Fe
 
 /-- Consensus validity of a detached `FeeBump` against `map`:
 1. `sponsorAddr ≠ tx.fromAddr` (disjoint fee-payer account);
-2. `fb.tx` is independently `TxValid start level map fb.tx`;
-3. `sponsorAddr` is an account with `fb.extraFee ≤ sCoin` and valid WOTS signature on `sponsorDigest`. -/
+2. `fb.tx.size.toNat + sponsorEnvelopeBytes ≤ blockSizeMax` (fits inside a block with its 1,104B envelope);
+3. `fb.tx.fees.toNat + fb.extraFee.toNat < UInt64.size` (non-overflowing combined `UInt64` fee);
+4. `fb.tx` is independently `TxValid start level map fb.tx`;
+5. `sponsorAddr` is an account with `fb.extraFee ≤ sCoin` and valid WOTS signature on `sponsorDigest`. -/
 def SponsoredValid (start level : UInt64) (map : State.Trie State.Entry) (fb : FeeBump) : Prop :=
   fb.sponsorAddr ≠ fb.tx.fromAddr ∧
+  fb.tx.size.toNat + sponsorEnvelopeBytes ≤ blockSizeMax ∧
+  fb.tx.fees.toNat + fb.extraFee.toNat < UInt64.size ∧
   TxValid start level map fb.tx ∧
   ∃ sKey sCoin,
     map.get fb.sponsorAddr = some (.account sKey sCoin) ∧
     fb.extraFee ≤ sCoin ∧
     Crypto.verifiesDigest Crypto.sha3_256 sKey (sponsorDigest start level fb) fb.sponsorSign
 
-/-- Step 1a: Validate and apply only the sponsor account's debit and key rotation (`sponsorAddr ≠ tx.fromAddr`). -/
+/-- Step 1a: Validate and apply only the sponsor account's debit and key rotation (`sponsorAddr ≠ tx.fromAddr`),
+enforcing both the 1,104-byte block size ceiling and `UInt64` combined-fee non-overflow. -/
 def payAndRotateSponsorOnly (start level : UInt64) (map : State.Trie State.Entry) (fb : FeeBump) :
     Option (State.Trie State.Entry) :=
-  if fb.sponsorAddr ≠ fb.tx.fromAddr then
+  if fb.sponsorAddr ≠ fb.tx.fromAddr ∧
+      fb.tx.size.toNat + sponsorEnvelopeBytes ≤ blockSizeMax ∧
+      fb.tx.fees.toNat + fb.extraFee.toNat < UInt64.size then
     match map.get fb.sponsorAddr with
     | some (.account sKey sCoin) =>
       if decide (fb.extraFee ≤ sCoin) then
@@ -301,6 +314,8 @@ theorem payAndRotateSponsorOnly_eq_some_iff (start level : UInt64) (map : State.
     (fb : FeeBump) (m1 : State.Trie State.Entry) :
     payAndRotateSponsorOnly start level map fb = some m1 ↔
       fb.sponsorAddr ≠ fb.tx.fromAddr ∧
+      fb.tx.size.toNat + sponsorEnvelopeBytes ≤ blockSizeMax ∧
+      fb.tx.fees.toNat + fb.extraFee.toNat < UInt64.size ∧
       ∃ sKey sCoin,
         map.get fb.sponsorAddr = some (.account sKey sCoin) ∧
         fb.extraFee ≤ sCoin ∧
@@ -310,7 +325,8 @@ theorem payAndRotateSponsorOnly_eq_some_iff (start level : UInt64) (map : State.
   constructor
   · intro h
     split at h
-    · rename_i hne
+    · rename_i hguards
+      obtain ⟨hne, hsize, hfees_lt⟩ := hguards
       cases hget : map.get fb.sponsorAddr with
       | none => simp [hget] at h
       | some entry =>
@@ -324,13 +340,13 @@ theorem payAndRotateSponsorOnly_eq_some_iff (start level : UInt64) (map : State.
             · rename_i hsig
               injection h with hm1
               simp only [Bool.and_eq_true, beq_iff_eq] at hsig
-              exact ⟨hne, sKey, sCoin, rfl, of_decide_eq_true hfee_b, hsig, hm1.symm⟩
+              exact ⟨hne, hsize, hfees_lt, sKey, sCoin, rfl, of_decide_eq_true hfee_b, hsig, hm1.symm⟩
             · cases h
           · cases h
         | contract _ _ _ | busy => simp [hget] at h
     · cases h
-  · rintro ⟨hne, sKey, sCoin, hget, hfee, ⟨hsum, hopen⟩, rfl⟩
-    simp [hne, hget, hfee, hsum, hopen]
+  · rintro ⟨hne, hsize, hfees_lt, sKey, sCoin, hget, hfee, ⟨hsum, hopen⟩, rfl⟩
+    simp [hne, hsize, hfees_lt, hget, hfee, hsum, hopen]
 
 theorem applySponsoredTxDetailed_eq_bind (rt : VmRuntime) (start level : UInt64) (height : Nat)
     (s : LedgerState) (fb : FeeBump) :
@@ -356,11 +372,11 @@ theorem sponsoredValid_iff_applySponsoredTxDetailed_isSome (rt : VmRuntime)
       (applySponsoredTxDetailed rt start level height s fb).isSome := by
   rw [applySponsoredTxDetailed_eq_bind]
   constructor
-  · rintro ⟨hne, htx, sKey, sCoin, hget, hfee, hver⟩
+  · rintro ⟨hne, hsize, hfees_lt, htx, sKey, sCoin, hget, hfee, hver⟩
     let m1 := s.map.insert fb.sponsorAddr (.account fb.sponsorNextKey (sCoin - fb.extraFee))
     have hsp : payAndRotateSponsorOnly start level s.map fb = some m1 :=
       (payAndRotateSponsorOnly_eq_some_iff start level s.map fb m1).mpr
-        ⟨hne, sKey, sCoin, hget, hfee, hver, rfl⟩
+        ⟨hne, hsize, hfees_lt, sKey, sCoin, hget, hfee, hver, rfl⟩
     rw [hsp]
     dsimp only [Option.bind]
     have htx1 : TxValid start level m1 fb.tx :=
@@ -372,17 +388,17 @@ theorem sponsoredValid_iff_applySponsoredTxDetailed_isSome (rt : VmRuntime)
     | some m1 =>
       rw [hsp] at his
       dsimp only [Option.bind] at his
-      obtain ⟨hne, sKey, sCoin, hget, hfee, hver, rfl⟩ :=
+      obtain ⟨hne, hsize, hfees_lt, sKey, sCoin, hget, hfee, hver, rfl⟩ :=
         (payAndRotateSponsorOnly_eq_some_iff start level s.map fb m1).mp hsp
       have htx1 : TxValid start level
           (s.map.insert fb.sponsorAddr (.account fb.sponsorNextKey (sCoin - fb.extraFee))) fb.tx :=
         (valid_iff_applyTxDetailed_isSome rt start level height _ fb.tx).mpr his
-      exact ⟨hne, (txValid_insert_ne start level s.map fb.tx _ hne).mp htx1,
+      exact ⟨hne, hsize, hfees_lt, (txValid_insert_ne start level s.map fb.tx _ hne).mp htx1,
         sKey, sCoin, hget, hfee, hver⟩
 
 /-- **Positive Theorem (`sponsored_custody_conservation_and_mutual_exclusion`)**:
 Whenever `applySponsoredTxDetailed rt start level height s fb = some out` from `LedgerInv s`:
-1. `LedgerInv out.state` is preserved;
+1. `LedgerInv out.state` is preserved, with `fb.tx.size + 1104 ≤ blockSizeMax` and `totalFee < 2^64`;
 2. Exact conservation: `sumCoin out.state + fb.tx.fees.toNat + fb.extraFee.toNat = sumCoin s`;
 3. Third-party custody: every `a ∉ {fb.tx.fromAddr, fb.sponsorAddr}` loses `0` coin and keeps
    its key (up to `Inst` `HashBreak`);
@@ -396,6 +412,8 @@ theorem sponsored_custody_conservation_and_mutual_exclusion
     (hinv : LedgerInv s)
     (hap : applySponsoredTxDetailed rt start level height s fb = some out) :
     LedgerInv out.state ∧
+    fb.tx.size.toNat + sponsorEnvelopeBytes ≤ blockSizeMax ∧
+    fb.tx.fees.toNat + fb.extraFee.toNat < UInt64.size ∧
     sumCoin out.state + fb.tx.fees.toNat + fb.extraFee.toNat = sumCoin s ∧
     (∀ a k c, a ≠ fb.tx.fromAddr → a ≠ fb.sponsorAddr → s.map.get a = some (.account k c) →
       (∃ c', out.state.map.get a = some (.account k c') ∧ c.toNat ≤ c'.toNat) ∨
@@ -413,7 +431,7 @@ theorem sponsored_custody_conservation_and_mutual_exclusion
   | some m1 =>
     rw [hsp] at hap
     dsimp only [Option.bind] at hap
-    obtain ⟨hne, sKey0, sCoin0, hget_sp, hfee_sp, _, rfl⟩ :=
+    obtain ⟨hne, hsize, hfees_lt, sKey0, sCoin0, hget_sp, hfee_sp, _, rfl⟩ :=
       (payAndRotateSponsorOnly_eq_some_iff start level s.map fb m1).mp hsp
     let s1 : LedgerState :=
       { map := s.map.insert fb.sponsorAddr (.account fb.sponsorNextKey (sCoin0 - fb.extraFee))
@@ -432,7 +450,7 @@ theorem sponsored_custody_conservation_and_mutual_exclusion
       omega
     have hcons := txFeeConservationDetailed hinv1 hap
     have ⟨_, hcust⟩ := accountCustody hinv1 hap
-    refine ⟨applyTxDetailed_preserves_inv hinv1 hap, by omega, ?_, ?_, ?_⟩
+    refine ⟨applyTxDetailed_preserves_inv hinv1 hap, hsize, hfees_lt, by omega, ?_, ?_, ?_⟩
     · intro a k c ha_from ha_sp ha_get
       have ha1 : s1.map.get a = some (.account k c) := by
         dsimp only [s1]
@@ -453,7 +471,7 @@ theorem sponsored_custody_conservation_and_mutual_exclusion
         rw [State.Trie.get_insert_ne s.map _ (Ne.symm hne)]
         exact hfrom
       have hno := (singleStep_keyRotation hinv1 hfrom1 hap).2 hnk
-      exact hno (hfb2 ▸ hval2.2.1)
+      exact hno (hfb2 ▸ hval2.2.2.2.1)
 
 private theorem applyTxDetailed_paidMap {rt : VmRuntime} {start level : UInt64} {height : Nat}
     {s : LedgerState} {tx : Tx} {out : TxOutcome}
@@ -470,14 +488,17 @@ private theorem applyTxDetailed_paidMap {rt : VmRuntime} {start level : UInt64} 
 
 /-- **Positive Theorem (`neverStranded_under_congestion`)**:
 Given *any* already-signed, valid, stuck transaction `tx` whose original `tx.fees < minBlockFee`
-(`tx.size.toNat + sponsorEnvelopeBytes ≤ blockSizeMax`), and *any* funded sponsor
-`sponsorAddr ≠ tx.fromAddr` holding `minBlockFee - tx.fees.toNat ≤ sponsorCoin` with fresh WOTS
-secret `sponsorSecret`, there exists a valid `fb : FeeBump` wrapping the **exact unmodified `tx`**
-(`fb.tx = tx` — zero second signature from `tx.fromAddr`!) whose total miner fee reaches
-`minBlockFee`, fits inside `blockSizeMax`, executes through `applySponsoredTxDetailed` conserving
-exact coin supply (`sumCoin out.state + minBlockFee = sumCoin s`), rotates both WOTS keys in
-`out.paidMap` (and in `out.state` whenever no `Inst` collides with `tx.fromAddr` or `sponsorAddr`),
-and immediately invalidates replay of `tx` if `tx.nextKey ≠ oldFromKey`. -/
+and `tx.size.toNat + sponsorEnvelopeBytes ≤ blockSizeMax` (`tx.size ≤ 15,280`, e.g. every standard
+195-byte `mkTransferSource` transfer of `size = 1,547` bytes; transactions already reserving
+`> 15,280` bytes of the `16,384`-byte block size ceiling leave `< 1,104` bytes for a `FeeBump`
+envelope), and *any* funded sponsor `sponsorAddr ≠ tx.fromAddr` holding
+`minBlockFee - tx.fees.toNat ≤ sponsorCoin` with fresh WOTS secret `sponsorSecret`, there exists a
+valid `fb : FeeBump` wrapping the **exact unmodified `tx`** (`fb.tx = tx` — zero second signature
+from `tx.fromAddr`!) whose total miner fee reaches `minBlockFee`, passes consensus `SponsoredValid`
+(including `size + 1104 ≤ blockSizeMax` and `totalFee < 2^64`), executes through
+`applySponsoredTxDetailed` conserving exact coin supply (`sumCoin out.state + minBlockFee = sumCoin s`),
+rotates both WOTS keys in `out.paidMap` (and in `out.state` whenever no `Inst` collides with
+`tx.fromAddr` or `sponsorAddr`), and immediately invalidates replay of `tx` if `tx.nextKey ≠ oldFromKey`. -/
 theorem neverStranded_under_congestion
     {rt : VmRuntime} {start level : UInt64} (height : Nat)
     {s : LedgerState} (hinv : LedgerInv s)
@@ -514,24 +535,26 @@ theorem neverStranded_under_congestion
   let uFb : FeeBump := mkUnsignedFeeBump tx sponsorAddr sponsorNextKey extra sponsorSalt
   let fb : FeeBump :=
     { uFb with sponsorSign := Crypto.signSha3 sponsorSecret (sponsorDigest start level uFb) }
+  have hfee_sum : fb.tx.fees.toNat + fb.extraFee.toNat = minBlockFee := by
+    change tx.fees.toNat + extra.toNat = minBlockFee
+    omega
+  have hfees_lt : fb.tx.fees.toNat + fb.extraFee.toNat < UInt64.size := by
+    omega
   have hver_sp : Crypto.verifiesDigest Crypto.sha3_256 (Crypto.pubkeySha3 sponsorSecret)
       (sponsorDigest start level fb) fb.sponsorSign := by
     rw [sponsorDigest_sign_irrel]
     exact Crypto.verifies_sign Crypto.sha3_256 sponsorSecret (sponsorPreimage start level uFb) hsalt
   have hsp_valid : SponsoredValid start level s.map fb :=
-    ⟨hne, hvalid, Crypto.pubkeySha3 sponsorSecret, sponsorCoin, hsp, hextra_le, hver_sp⟩
+    ⟨hne, hsize, hfees_lt, hvalid, Crypto.pubkeySha3 sponsorSecret, sponsorCoin, hsp, hextra_le, hver_sp⟩
   have his : (applySponsoredTxDetailed rt start level height s fb).isSome :=
     (sponsoredValid_iff_applySponsoredTxDetailed_isSome rt start level height s fb).mp hsp_valid
   obtain ⟨out, hap⟩ := Option.isSome_iff_exists.mp his
-  obtain ⟨_, hcons, _, hsp_cust, _⟩ :=
+  obtain ⟨_, hsz_out, _, hcons, _, hsp_cust, _⟩ :=
     sponsored_custody_conservation_and_mutual_exclusion hinv hap
-  have hfee_sum : fb.tx.fees.toNat + fb.extraFee.toNat = minBlockFee := by
-    change tx.fees.toNat + extra.toNat = minBlockFee
-    omega
   let m1 := s.map.insert sponsorAddr (.account sponsorNextKey (sponsorCoin - extra))
   have hm1_sp : payAndRotateSponsorOnly start level s.map fb = some m1 :=
     (payAndRotateSponsorOnly_eq_some_iff start level s.map fb m1).mpr
-      ⟨hne, Crypto.pubkeySha3 sponsorSecret, sponsorCoin, hsp, hextra_le, hver_sp, rfl⟩
+      ⟨hne, hsize, hfees_lt, Crypto.pubkeySha3 sponsorSecret, sponsorCoin, hsp, hextra_le, hver_sp, rfl⟩
   have hap1 : applyTxDetailed rt start level height { map := m1, book := s.book } tx = some out := by
     rw [applySponsoredTxDetailed_eq_bind, hm1_sp] at hap
     exact hap
@@ -561,7 +584,339 @@ theorem neverStranded_under_congestion
     · dsimp only [fb, uFb, mkUnsignedFeeBump] at hget_sp'
       simp [keyOf, hget_sp']
     · exact absurd hmem (hno mk mI iI sl)
-  refine ⟨fb, out, rfl, hfee_sum, hsize, hsp_valid, hap, by omega,
+  refine ⟨fb, out, rfl, hfee_sum, hsz_out, hsp_valid, hap, by omega,
     hpaid_from, hpaid_sp, hrot_from, hrot_sp⟩
+
+/-! ## §4. Block-Level `applySponsoredBlock` (`List (Sum Tx FeeBump)`), Self-Metering, & Custody -/
+
+/-- Block transaction entry: either an unsponsored `Tx` or a detached-sponsored `FeeBump`. -/
+abbrev SponsoredEntry := Sum Tx FeeBump
+
+def sponsoredEntryTx : SponsoredEntry → Tx
+  | .inl tx => tx
+  | .inr fb => fb.tx
+
+/-- Optional explicit Step-1 work surcharge for a `FeeBump`'s sponsor verification and fixed-depth
+`State.HashedTrie` read/write walk (`2 * 64 * workNode = 16,384` work over a 64-level hashed trie;
+note also that under `blockSizeMax = 16,384`, `sponsorEnvelopeBytes = 1,104` already self-meters
+total Step-1 WOTS+C verifications and Step-1 account updates across the block to `≤ 14`, identical
+to unsponsored Kindelia's `⌊16384 / 1128⌋ = 14` ceiling!). -/
+abbrev hashedTrieSponsorWorkSurcharge : Nat := 2 * 64 * workNode
+
+def sponsoredEntryWork (surcharge : Nat) : SponsoredEntry → Nat
+  | .inl tx => tx.work.toNat
+  | .inr fb => fb.tx.work.toNat + surcharge
+
+def sponsoredEntrySize : SponsoredEntry → Nat
+  | .inl tx => tx.size.toNat
+  | .inr fb => fb.tx.size.toNat + sponsorEnvelopeBytes
+
+def sponsoredEntryFee : SponsoredEntry → Nat
+  | .inl tx => tx.fees.toNat
+  | .inr fb => fb.tx.fees.toNat + fb.extraFee.toNat
+
+/-- Number of Step-1 WOTS+C signature verifications and Step-1 account rotations performed by an entry. -/
+def sponsoredEntryStep1Ops : SponsoredEntry → Nat
+  | .inl _ => 1
+  | .inr _ => 2
+
+/-- Whether `a` is authorized as a Step-1 payer/rotator (`fromAddr` or `sponsorAddr`) of `e`. -/
+def entryTouchesAddr (a : Hash) : SponsoredEntry → Prop
+  | .inl tx => a = tx.fromAddr
+  | .inr fb => a = fb.tx.fromAddr ∨ a = fb.sponsorAddr
+
+/-- Block-level work and size budget predicate over `List (Sum Tx FeeBump)`, parameterized by
+`surcharge` (`0` for pure byte-envelope Step-1 metering, or e.g. `hashedTrieSponsorWorkSurcharge`). -/
+def SponsoredBlockBudgetsOk (surcharge : Nat := 0) (entries : List SponsoredEntry) : Prop :=
+  (∀ e ∈ entries, sponsoredEntryWork surcharge e ≤ blockWorkMax ∧ sponsoredEntrySize e ≤ blockSizeMax) ∧
+  entries.foldl (fun acc e => acc + sponsoredEntryWork surcharge e) 0 ≤ blockWorkMax ∧
+  entries.foldl (fun acc e => acc + sponsoredEntrySize e) 0 ≤ blockSizeMax
+
+def checkSponsoredBlockBudgets (surcharge : Nat := 0) (entries : List SponsoredEntry) : Bool :=
+  entries.all (fun e =>
+    decide (sponsoredEntryWork surcharge e ≤ blockWorkMax) &&
+    decide (sponsoredEntrySize e ≤ blockSizeMax)) &&
+  decide (entries.foldl (fun acc e => acc + sponsoredEntryWork surcharge e) 0 ≤ blockWorkMax) &&
+  decide (entries.foldl (fun acc e => acc + sponsoredEntrySize e) 0 ≤ blockSizeMax)
+
+theorem checkSponsoredBlockBudgets_iff (surcharge : Nat) (entries : List SponsoredEntry) :
+    checkSponsoredBlockBudgets surcharge entries = true ↔ SponsoredBlockBudgetsOk surcharge entries := by
+  simp [checkSponsoredBlockBudgets, SponsoredBlockBudgetsOk, and_assoc]
+
+private theorem foldl_add_shift {α : Type} (f : α → Nat) :
+    ∀ (es : List α) (init : Nat),
+      es.foldl (fun acc x => acc + f x) init = init + es.foldl (fun acc x => acc + f x) 0
+  | [], init => by simp
+  | x :: xs, init => by
+    simp only [List.foldl_cons, Nat.zero_add]
+    rw [foldl_add_shift f xs (init + f x), foldl_add_shift f xs (f x)]
+    omega
+
+private theorem foldl_map_le {α β : Type} (f : α → Nat) (g : β → Nat) (p : α → β)
+    (hle : ∀ x, g (p x) ≤ f x) :
+    ∀ (es : List α),
+      (es.map p).foldl (fun acc y => acc + g y) 0 ≤ es.foldl (fun acc x => acc + f x) 0
+  | [] => Nat.le_refl 0
+  | x :: xs => by
+    simp only [List.map_cons, List.foldl_cons, Nat.zero_add]
+    rw [foldl_add_shift g (xs.map p) (g (p x)), foldl_add_shift f xs (f x)]
+    exact Nat.add_le_add (hle x) (foldl_map_le f g p hle xs)
+
+/-- `SponsoredBlockBudgetsOk` strictly implies `Ledger.BlockBudgetsOk` on the underlying `Tx` list. -/
+theorem sponsoredBlockBudgetsOk_implies_blockBudgetsOk {surcharge : Nat} {entries : List SponsoredEntry}
+    (h : SponsoredBlockBudgetsOk surcharge entries) :
+    BlockBudgetsOk (entries.map sponsoredEntryTx) := by
+  obtain ⟨hall, hwork, hsize⟩ := h
+  have hw_le : ∀ e, (sponsoredEntryTx e).work.toNat ≤ sponsoredEntryWork surcharge e := by
+    intro e; cases e <;> simp [sponsoredEntryTx, sponsoredEntryWork]
+  have hs_le : ∀ e, (sponsoredEntryTx e).size.toNat ≤ sponsoredEntrySize e := by
+    intro e; cases e <;> simp [sponsoredEntryTx, sponsoredEntrySize]
+  refine ⟨?_,
+    Nat.le_trans (foldl_map_le (sponsoredEntryWork surcharge) (fun tx : Tx => tx.work.toNat) sponsoredEntryTx hw_le entries) hwork,
+    Nat.le_trans (foldl_map_le sponsoredEntrySize (fun tx : Tx => tx.size.toNat) sponsoredEntryTx hs_le entries) hsize⟩
+  intro tx hmem
+  obtain ⟨e, he, rfl⟩ := List.mem_map.mp hmem
+  obtain ⟨hw, hs⟩ := hall e he
+  exact ⟨Nat.le_trans (hw_le e) hw, Nat.le_trans (hs_le e) hs⟩
+
+/-- Apply a single `Sum Tx FeeBump` entry, returning `(nextState, entryFees)`. -/
+def applySponsoredEntry (rt : VmRuntime) (start level : UInt64) (height : Nat)
+    (s : LedgerState) : SponsoredEntry → Option (LedgerState × Nat)
+  | .inl tx => do
+    let s1 ← applyTx rt start level height s tx
+    some (s1, tx.fees.toNat)
+  | .inr fb => do
+    let s1 ← applySponsoredTx rt start level height s fb
+    some (s1, fb.tx.fees.toNat + fb.extraFee.toNat)
+
+/-- Fold `applySponsoredEntry` sequentially across `entries`, accumulating `totalFees`. -/
+def applySponsoredTxList (rt : VmRuntime) (start level : UInt64) (height : Nat)
+    (s : LedgerState) : List SponsoredEntry → Option (LedgerState × Nat)
+  | [] => some (s, 0)
+  | e :: rest => do
+    let (s1, f1) ← applySponsoredEntry rt start level height s e
+    let (sFinal, restFees) ← applySponsoredTxList rt start level height s1 rest
+    some (sFinal, f1 + restFees)
+
+/-- Consensus block state transition over mixed `List (Sum Tx FeeBump)` entries:
+1. Enforces `checkSponsoredBlockBudgets surcharge entries` (work `≤ 2^28`, size incl. `1,104`B
+   envelopes `≤ 2^14`);
+2. Applies `entries` sequentially via `applySponsoredTxList` (rolling back the block if any entry fails);
+3. Credits `mine` with `blockReward height + totalFees` (including all `extraFee` sponsor tips!). -/
+def applySponsoredBlock (rt : VmRuntime) (start level : UInt64) (height : Nat)
+    (s : LedgerState) (mine : Hash) (entries : List SponsoredEntry) (surcharge : Nat := 0) :
+    Option LedgerState := do
+  if checkSponsoredBlockBudgets surcharge entries then
+    let (sAfter, totalFees) ← applySponsoredTxList rt start level height s entries
+    let mapFinal ← creditMiner sAfter.map mine (blockReward height + totalFees)
+    some { sAfter with map := mapFinal }
+  else
+    none
+
+private theorem applySponsoredEntry_props {rt : VmRuntime} {start level : UInt64} {height : Nat}
+    {s s1 : LedgerState} {e : SponsoredEntry} {f1 : Nat}
+    (hinv : LedgerInv s)
+    (hap : applySponsoredEntry rt start level height s e = some (s1, f1)) :
+    LedgerInv s1 ∧
+    sumCoin s1 + f1 = sumCoin s ∧
+    1116 * sponsoredEntryStep1Ops e ≤ sponsoredEntrySize e ∧
+    (∀ a secret c, ¬ entryTouchesAddr a e → a = Crypto.pubkeySha3 secret →
+      s.map.get a = some (.account (Crypto.pubkeySha3 secret) c) →
+      (∃ c', s1.map.get a = some (.account (Crypto.pubkeySha3 secret) c') ∧ c.toNat ≤ c'.toNat) ∨
+      Nonempty (Crypto.HashBreak Crypto.sha3_256 (fun _ => False))) := by
+  cases e with
+  | inl tx =>
+    simp only [applySponsoredEntry, bind, Option.bind] at hap
+    cases htx : applyTx rt start level height s tx with
+    | none => simp [htx] at hap
+    | some stx =>
+      simp only [htx, Option.some.injEq, Prod.mk.injEq] at hap
+      obtain ⟨rfl, rfl⟩ := hap
+      have hv : TxValid start level s.map tx :=
+        (valid_iff_applyTx_isSome rt start level height s tx).mpr (Option.isSome_iff_exists.mpr ⟨_, htx⟩)
+      have hsz_1128 : txEmptyBytes + tx.body.size ≤ tx.size.toNat := hv.1
+      obtain ⟨out, hd, rfl⟩ := Option.map_eq_some_iff.mp htx
+      refine ⟨applyTxDetailed_preserves_inv hinv hd, txFeeConservationDetailed hinv hd, ?_, ?_⟩
+      · simp only [sponsoredEntryStep1Ops, sponsoredEntrySize, txEmptyBytes] at hsz_1128 ⊢
+        omega
+      · intro a secret c hnot haddr hacct
+        have hne : a ≠ tx.fromAddr := hnot
+        rcases (accountCustody hinv hd).2 a (Crypto.pubkeySha3 secret) c hne hacct with
+          hkeep | ⟨mk, _, _, sl, _, hhash⟩
+        · exact .inl hkeep
+        · exact .inr ⟨inst_account_takeover_collision mk sl secret (hhash.symm.trans haddr)⟩
+  | inr fb =>
+    simp only [applySponsoredEntry, bind, Option.bind] at hap
+    cases hfb : applySponsoredTx rt start level height s fb with
+    | none => simp [hfb] at hap
+    | some sfb =>
+      simp only [hfb, Option.some.injEq, Prod.mk.injEq] at hap
+      obtain ⟨rfl, rfl⟩ := hap
+      obtain ⟨out, hd, rfl⟩ := Option.map_eq_some_iff.mp hfb
+      have hsv : SponsoredValid start level s.map fb :=
+        (sponsoredValid_iff_applySponsoredTxDetailed_isSome rt start level height s fb).mpr
+          (Option.isSome_iff_exists.mpr ⟨out, hd⟩)
+      have hsz_1128 : txEmptyBytes + fb.tx.body.size ≤ fb.tx.size.toNat := hsv.2.2.2.1.1
+      obtain ⟨hinv_out, _, _, hcons, hcust3, _, _⟩ :=
+        sponsored_custody_conservation_and_mutual_exclusion hinv hd
+      refine ⟨hinv_out, by omega, ?_, ?_⟩
+      · simp only [sponsoredEntryStep1Ops, sponsoredEntrySize, txEmptyBytes, sponsorEnvelopeBytes] at hsz_1128 ⊢
+        omega
+      · intro a secret c hnot haddr hacct
+        have hne_from : a ≠ fb.tx.fromAddr := fun h => hnot (.inl h)
+        have hne_sp : a ≠ fb.sponsorAddr := fun h => hnot (.inr h)
+        rcases hcust3 a (Crypto.pubkeySha3 secret) c hne_from hne_sp hacct with
+          hkeep | ⟨mk, _, _, sl, _, hhash⟩
+        · exact .inl hkeep
+        · exact .inr ⟨inst_account_takeover_collision mk sl secret (hhash.symm.trans haddr)⟩
+
+private theorem applySponsoredTxList_props {rt : VmRuntime} {start level : UInt64} {height : Nat} :
+    ∀ (entries : List SponsoredEntry) {s sFinal : LedgerState} {totalFees : Nat},
+      LedgerInv s →
+      applySponsoredTxList rt start level height s entries = some (sFinal, totalFees) →
+      LedgerInv sFinal ∧
+      sumCoin sFinal + totalFees = sumCoin s ∧
+      1116 * entries.foldl (fun acc e => acc + sponsoredEntryStep1Ops e) 0 ≤
+        entries.foldl (fun acc e => acc + sponsoredEntrySize e) 0 ∧
+      (∀ a secret c, (∀ e ∈ entries, ¬ entryTouchesAddr a e) → a = Crypto.pubkeySha3 secret →
+        s.map.get a = some (.account (Crypto.pubkeySha3 secret) c) →
+        (∃ c', sFinal.map.get a = some (.account (Crypto.pubkeySha3 secret) c') ∧ c.toNat ≤ c'.toNat) ∨
+        Nonempty (Crypto.HashBreak Crypto.sha3_256 (fun _ => False)))
+  | [], s, sFinal, totalFees, hinv, hap => by
+    simp only [applySponsoredTxList, Option.some.injEq, Prod.mk.injEq] at hap
+    obtain ⟨rfl, rfl⟩ := hap
+    exact ⟨hinv, Nat.add_zero _, Nat.zero_le _, fun _ _ c _ _ hget => .inl ⟨c, hget, Nat.le_refl _⟩⟩
+  | e :: rest, s, sFinal, totalFees, hinv, hap => by
+    simp only [applySponsoredTxList, bind, Option.bind] at hap
+    cases he : applySponsoredEntry rt start level height s e with
+    | none => simp [he] at hap
+    | some res1 =>
+      rcases res1 with ⟨s1, f1⟩
+      simp only [he] at hap
+      cases hrest : applySponsoredTxList rt start level height s1 rest with
+      | none => simp [hrest] at hap
+      | some res2 =>
+        rcases res2 with ⟨s2, restFees⟩
+        simp only [hrest, Option.some.injEq, Prod.mk.injEq] at hap
+        obtain ⟨rfl, rfl⟩ := hap
+        obtain ⟨hinv1, hcons1, hops1, hcust1⟩ := applySponsoredEntry_props hinv he
+        obtain ⟨hinvF, hconsR, hopsR, hcustR⟩ := applySponsoredTxList_props rest hinv1 hrest
+        refine ⟨hinvF, by omega, ?_, ?_⟩
+        · simp only [List.foldl_cons, Nat.zero_add]
+          rw [foldl_add_shift sponsoredEntryStep1Ops rest (sponsoredEntryStep1Ops e),
+              foldl_add_shift sponsoredEntrySize rest (sponsoredEntrySize e)]
+          omega
+        · intro a secret c hall haddr hacct
+          rcases hcust1 a secret c (hall e List.mem_cons_self) haddr hacct with
+            ⟨c1, hget1, hle1⟩ | hbrk
+          · rcases hcustR a secret c1 (fun e' hm => hall e' (List.mem_cons_of_mem e hm)) haddr hget1 with
+              ⟨c2, hget2, hle2⟩ | hbrk2
+            · exact .inl ⟨c2, hget2, Nat.le_trans hle1 hle2⟩
+            · exact .inr hbrk2
+          · exact .inr hbrk
+
+private theorem creditMiner_preserves_account {map map' : State.Trie State.Entry}
+    {mine a k : Hash} {c : UInt64} {credit : Nat}
+    (hcm : creditMiner map mine credit = some map')
+    (ha : map.get a = some (.account k c)) :
+    ∃ c', map'.get a = some (.account k c') ∧ c.toNat ≤ c'.toNat := by
+  unfold creditMiner at hcm
+  by_cases ham : a = mine
+  · subst ham
+    rw [ha] at hcm
+    dsimp only at hcm
+    split at hcm
+    · rename_i hlt
+      injection hcm with hcm
+      subst hcm
+      have hnat : (UInt64.ofNat (c.toNat + credit)).toNat = c.toNat + credit :=
+        UInt64.toNat_ofNat_of_lt hlt
+      exact ⟨UInt64.ofNat (c.toNat + credit), State.Trie.get_insert_same _ _ _, by omega⟩
+    · cases hcm
+  · cases hget : map.get mine with
+    | none =>
+      simp only [hget] at hcm
+      split at hcm
+      · injection hcm with hcm
+        subst hcm
+        exact ⟨c, by rw [State.Trie.get_insert_ne _ _ ham]; exact ha, Nat.le_refl _⟩
+      · cases hcm
+    | some ent =>
+      cases ent with
+      | account km cm =>
+        simp only [hget] at hcm
+        split at hcm
+        · injection hcm with hcm
+          subst hcm
+          exact ⟨c, by rw [State.Trie.get_insert_ne _ _ ham]; exact ha, Nat.le_refl _⟩
+        · cases hcm
+      | contract cm mm sm =>
+        simp only [hget] at hcm
+        split at hcm
+        · injection hcm with hcm
+          subst hcm
+          exact ⟨c, by rw [State.Trie.get_insert_ne _ _ ham]; exact ha, Nat.le_refl _⟩
+        · cases hcm
+      | busy =>
+        simp [hget] at hcm
+
+/-- **Block-Level Theorem (`sponsoredBlock_conservation_custody_and_budgets`)**:
+Whenever `applySponsoredBlock rt start level height s mine entries surcharge = some s'` from `LedgerInv s`:
+1. `LedgerInv s'` holds;
+2. Both `SponsoredBlockBudgetsOk surcharge entries` and underlying `BlockBudgetsOk` hold;
+3. Exact block issuance: `sumCoin s' = sumCoin s + blockReward height` (all sender `fees` and
+   sponsor `extraFee` tips are conserved and credited to `mine` without `UInt64` overflow);
+4. **Step-1 Self-Metering (`≤ 14` WOTS+C & Trie Updates / Block)**: total Step-1 WOTS+C signature
+   verifications and Step-1 account rotations across the block never exceed `14` — identical to
+   unsponsored Kindelia's `⌊16384 / 1128⌋ = 14` per-block ceiling;
+5. **Block-Level WOTS Wallet Custody**: every WOTS wallet `a = pubkeySha3 secret` not touched as
+   a sender or sponsor by any entry in `entries` retains its key and non-decreasing coin balance
+   across the entire block (including miner crediting), up to a constructive `sha3_256` collision! -/
+theorem sponsoredBlock_conservation_custody_and_budgets
+    {rt : VmRuntime} {start level : UInt64} {height : Nat}
+    {s s' : LedgerState} {mine : Hash} {entries : List SponsoredEntry} {surcharge : Nat}
+    (hinv : LedgerInv s)
+    (hap : applySponsoredBlock rt start level height s mine entries surcharge = some s') :
+    LedgerInv s' ∧
+    SponsoredBlockBudgetsOk surcharge entries ∧
+    BlockBudgetsOk (entries.map sponsoredEntryTx) ∧
+    sumCoin s' = sumCoin s + blockReward height ∧
+    entries.foldl (fun acc e => acc + sponsoredEntryStep1Ops e) 0 ≤ 14 ∧
+    (∀ a secret c, (∀ e ∈ entries, ¬ entryTouchesAddr a e) → a = Crypto.pubkeySha3 secret →
+      s.map.get a = some (.account (Crypto.pubkeySha3 secret) c) →
+      (∃ c', s'.map.get a = some (.account (Crypto.pubkeySha3 secret) c') ∧ c.toNat ≤ c'.toNat) ∨
+      Nonempty (Crypto.HashBreak Crypto.sha3_256 (fun _ => False))) := by
+  unfold applySponsoredBlock at hap
+  cases hbud : checkSponsoredBlockBudgets surcharge entries with
+  | false => simp [hbud] at hap
+  | true =>
+    simp only [hbud, ↓reduceIte, bind, Option.bind] at hap
+    cases hlist : applySponsoredTxList rt start level height s entries with
+    | none => simp [hlist] at hap
+    | some res =>
+      rcases res with ⟨sAfter, totalFees⟩
+      simp only [hlist] at hap
+      cases hcm : creditMiner sAfter.map mine (blockReward height + totalFees) with
+      | none => simp [hcm] at hap
+      | some mapFinal =>
+        simp only [hcm, Option.some.injEq] at hap
+        subst hap
+        have hsBud : SponsoredBlockBudgetsOk surcharge entries :=
+          (checkSponsoredBlockBudgets_iff surcharge entries).mp hbud
+        obtain ⟨hinvA, hconsA, hops_le, hcustA⟩ := applySponsoredTxList_props entries hinv hlist
+        obtain ⟨hcanF, hnbF, hcoinF, _⟩ :=
+          creditMiner_preserves_inv_and_coin hinvA.canonical hinvA.noBusy hcm
+        have hsize_cap : entries.foldl (fun acc e => acc + sponsoredEntrySize e) 0 ≤ 16384 :=
+          hsBud.2.2
+        refine ⟨⟨hcanF, hnbF⟩, hsBud, sponsoredBlockBudgetsOk_implies_blockBudgetsOk hsBud,
+          ?_, by omega, ?_⟩
+        · unfold sumCoin at hconsA ⊢
+          dsimp only
+          omega
+        · intro a secret c hall haddr hacct
+          rcases hcustA a secret c hall haddr hacct with ⟨c1, hget1, hle1⟩ | hbrk
+          · obtain ⟨c2, hget2, hle2⟩ := creditMiner_preserves_account hcm hget1
+            exact .inl ⟨c2, hget2, Nat.le_trans hle1 hle2⟩
+          · exact .inr hbrk
 
 end Kindliad.Ledger

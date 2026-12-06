@@ -152,6 +152,7 @@ pub struct IrFile {
 struct LowerVar {
     mark: VarMark,
     rem_uses: u32,
+    seen_first: bool,
     slot: u32,
 }
 
@@ -425,8 +426,9 @@ impl<'a> FunLower<'a> {
     }
 
     fn lower_opr(&mut self, op: Op, a_id: u32, b_id: u32, p: &mut LowerPath) -> u32 {
-        let a_kind = &self.lf.terms[a_id as usize].kind;
-        let b_kind = &self.lf.terms[b_id as usize].kind;
+        let is_kindliad = self.book.spec_mode == crate::SpecMode::Kindliad;
+        let a_kind = self.lf.terms[a_id as usize].kind.clone();
+        let b_kind = self.lf.terms[b_id as usize].kind.clone();
         let lit = if matches!(b_kind, TermKind::Num { .. }) {
             1
         } else if matches!(a_kind, TermKind::Num { .. }) {
@@ -434,36 +436,156 @@ impl<'a> FunLower<'a> {
         } else {
             2
         };
-        p.itrs += 1 + u64::from(lit < 2);
 
         let terms_ab = [a_id, b_id];
         let mut slots = [0u32; 2];
         let mut taken = [0u8; 2]; // 0 = shared kept, 1 = consumed non-body, 2 = consumed body temp
 
-        for i in 0..2 {
-            let k = &self.lf.terms[terms_ab[i] as usize].kind;
-            if i != lit && !matches!(k, TermKind::Var { .. }) {
-                slots[i] = self.lower_term(terms_ab[i], p);
-                taken[i] = if matches!(k, TermKind::Cal { .. }) {
-                    1
-                } else {
-                    2
-                };
-            }
-        }
-        for i in 0..2 {
-            if let TermKind::Var { var_idx } = self.lf.terms[terms_ab[i] as usize].kind {
-                let v = &mut self.vars[p.vars_base + var_idx as usize];
-                slots[i] = v.slot;
-                let is_last = if v.mark != VarMark::Any {
-                    true
-                } else {
-                    v.rem_uses -= 1;
-                    v.rem_uses == 0
-                };
-                taken[i] = u8::from(is_last);
-                if !is_last {
+        if is_kindliad {
+            match lit {
+                1 => {
+                    if let TermKind::Var { var_idx } = a_kind {
+                        let v = &mut self.vars[p.vars_base + var_idx as usize];
+                        slots[0] = v.slot;
+                        let is_last = if v.mark != VarMark::Any {
+                            true
+                        } else {
+                            if !v.seen_first {
+                                v.seen_first = true;
+                            } else {
+                                p.itrs += 1;
+                            }
+                            v.rem_uses -= 1;
+                            v.rem_uses == 0
+                        };
+                        taken[0] = u8::from(is_last);
+                    } else {
+                        slots[0] = self.lower_term(a_id, p);
+                        taken[0] = if matches!(a_kind, TermKind::Cal { .. }) {
+                            1
+                        } else {
+                            2
+                        };
+                    }
+                    // Charge right-hand Num literal (+1) and operator (+1) AFTER `a` finishes
+                    p.itrs += 2;
+                }
+                0 => {
+                    // Charge left-hand Num literal (+1) BEFORE evaluating `b`
                     p.itrs += 1;
+                    if let TermKind::Var { var_idx } = b_kind {
+                        let v = &mut self.vars[p.vars_base + var_idx as usize];
+                        slots[1] = v.slot;
+                        let is_last = if v.mark != VarMark::Any {
+                            true
+                        } else {
+                            if !v.seen_first {
+                                v.seen_first = true;
+                            } else {
+                                p.itrs += 1;
+                            }
+                            v.rem_uses -= 1;
+                            v.rem_uses == 0
+                        };
+                        taken[1] = u8::from(is_last);
+                    } else {
+                        slots[1] = self.lower_term(b_id, p);
+                        taken[1] = if matches!(b_kind, TermKind::Cal { .. }) {
+                            1
+                        } else {
+                            2
+                        };
+                    }
+                    // Charge operator (+1) AFTER `b` finishes
+                    p.itrs += 1;
+                }
+                _ => {
+                    let deferred_a_var = if let TermKind::Var { var_idx } = a_kind {
+                        let v = &mut self.vars[p.vars_base + var_idx as usize];
+                        slots[0] = v.slot;
+                        if v.mark == VarMark::Any {
+                            if !v.seen_first {
+                                v.seen_first = true;
+                            } else {
+                                p.itrs += 1;
+                            }
+                        }
+                        Some(var_idx)
+                    } else {
+                        slots[0] = self.lower_term(a_id, p);
+                        taken[0] = if matches!(a_kind, TermKind::Cal { .. }) {
+                            1
+                        } else {
+                            2
+                        };
+                        None
+                    };
+
+                    if let TermKind::Var { var_idx } = b_kind {
+                        let v = &mut self.vars[p.vars_base + var_idx as usize];
+                        slots[1] = v.slot;
+                        let is_last = if v.mark != VarMark::Any {
+                            true
+                        } else {
+                            if !v.seen_first {
+                                v.seen_first = true;
+                            } else {
+                                p.itrs += 1;
+                            }
+                            v.rem_uses -= 1;
+                            v.rem_uses == 0
+                        };
+                        taken[1] = u8::from(is_last);
+                    } else {
+                        slots[1] = self.lower_term(b_id, p);
+                        taken[1] = if matches!(b_kind, TermKind::Cal { .. }) {
+                            1
+                        } else {
+                            2
+                        };
+                    }
+
+                    if let Some(va) = deferred_a_var {
+                        let v = &mut self.vars[p.vars_base + va as usize];
+                        let is_last = if v.mark != VarMark::Any {
+                            true
+                        } else {
+                            v.rem_uses -= 1;
+                            v.rem_uses == 0
+                        };
+                        taken[0] = u8::from(is_last);
+                    }
+                    // Charge operator (+1) AFTER both `a` and `b` finish
+                    p.itrs += 1;
+                }
+            }
+        } else {
+            p.itrs += 1 + u64::from(lit < 2);
+            for i in 0..2 {
+                let k = &self.lf.terms[terms_ab[i] as usize].kind;
+                if i != lit && !matches!(k, TermKind::Var { .. }) {
+                    slots[i] = self.lower_term(terms_ab[i], p);
+                    taken[i] = if matches!(k, TermKind::Cal { .. }) {
+                        1
+                    } else {
+                        2
+                    };
+                }
+            }
+            for i in 0..2 {
+                if let TermKind::Var { var_idx } = self.lf.terms[terms_ab[i] as usize].kind {
+                    let v = &mut self.vars[p.vars_base + var_idx as usize];
+                    slots[i] = v.slot;
+                    let is_last = if v.mark != VarMark::Any {
+                        true
+                    } else {
+                        v.rem_uses -= 1;
+                        v.rem_uses == 0
+                    };
+                    taken[i] = u8::from(is_last);
+                    if !is_last {
+                        p.itrs += 1;
+                    }
                 }
             }
         }
@@ -870,6 +992,7 @@ impl<'a> FunLower<'a> {
                                             self.vars.push(LowerVar {
                                                 mark,
                                                 rem_uses: 0,
+                                                seen_first: false,
                                                 slot: s,
                                             });
                                             p.vars_len += 1;
@@ -893,6 +1016,10 @@ impl<'a> FunLower<'a> {
                                     }
                                 }
                                 self.vars.truncate(p.vars_len);
+                                for v in &mut self.vars[p.vars_base..p.vars_len] {
+                                    v.rem_uses = 0;
+                                    v.seen_first = false;
+                                }
                                 for &(var_idx, uses) in &self.lf.body_uses[body_t as usize] {
                                     self.vars[p.vars_base + var_idx as usize].rem_uses = uses;
                                 }
@@ -1125,6 +1252,7 @@ impl<'a> FunLower<'a> {
     }
 
     fn lower_term(&mut self, t: u32, p: &mut LowerPath) -> u32 {
+        let is_kindliad = self.book.spec_mode == crate::SpecMode::Kindliad;
         let mut m_id = t;
         let mut w = 0u32;
         let mut n = 0u32;
@@ -1137,10 +1265,15 @@ impl<'a> FunLower<'a> {
                 break;
             }
         }
-        p.itrs += n as u64;
+        if !is_kindliad {
+            p.itrs += n as u64;
+        }
         let m_ty = self.lf.terms[m_id as usize].ty;
         let s = match self.lf.terms[m_id as usize].kind {
             TermKind::One => {
+                if is_kindliad {
+                    p.itrs += n as u64;
+                }
                 let dst = p.top;
                 p.top += 1;
                 self.note_slot(dst);
@@ -1151,9 +1284,14 @@ impl<'a> FunLower<'a> {
                 return dst;
             }
             TermKind::Tup { a, b } => {
-                p.itrs += 1;
+                if !is_kindliad {
+                    p.itrs += 1;
+                }
                 let sa = self.lower_term(a, p);
                 let sb = self.lower_term(b, p);
+                if is_kindliad {
+                    p.itrs += 1 + (n as u64);
+                }
                 debug_assert_eq!(p.caller_bump_cells, 0);
                 self.flush_expr_bump(p);
                 self.ops.push(IrOp::Tup {
@@ -1167,9 +1305,18 @@ impl<'a> FunLower<'a> {
                 let v = &mut self.vars[p.vars_base + var_idx as usize];
                 let vs = v.slot;
                 if v.mark == VarMark::Any {
+                    if is_kindliad {
+                        if !v.seen_first {
+                            v.seen_first = true;
+                        } else {
+                            p.itrs += 1;
+                        }
+                    }
                     v.rem_uses -= 1;
                     if v.rem_uses > 0 {
-                        p.itrs += 1;
+                        if !is_kindliad {
+                            p.itrs += 1;
+                        }
                         let dst = p.top;
                         p.top += 1;
                         self.note_slot(dst);
@@ -1194,6 +1341,9 @@ impl<'a> FunLower<'a> {
             _ => unreachable!(),
         };
         if n > 0 {
+            if is_kindliad {
+                p.itrs += n as u64;
+            }
             debug_assert_eq!(p.caller_bump_cells, 0);
             self.flush_expr_bump(p);
             let is_u64 = self.book.get_type(m_ty, self.body_types()).tag == TypeTag::U64;
@@ -1231,6 +1381,7 @@ impl<'a> FunLower<'a> {
                     self.vars.push(LowerVar {
                         mark,
                         rem_uses: 0,
+                        seen_first: false,
                         slot: s,
                     });
                     p.vars_len += 1;
@@ -1353,6 +1504,10 @@ impl<'a> FunLower<'a> {
 
         // Initialize `λ+x.` remaining use counts (relative to `p.vars_base`)
         self.vars.truncate(p.vars_len);
+        for v in &mut self.vars[p.vars_base..p.vars_len] {
+            v.rem_uses = 0;
+            v.seen_first = false;
+        }
         for &(var_idx, uses) in &self.lf.body_uses[t as usize] {
             self.vars[p.vars_base + var_idx as usize].rem_uses = uses;
         }

@@ -2,7 +2,7 @@
 //! canonical SHA3-256 off-wire state root, and `WitnessedReceipt`.
 
 use kindliad_jit::{
-    book_load, val_peel, Book, BookDef, Heap, TypeNode, TypeTag, Val, HIGH, UNIT,
+    book_load, val_peel, Book, BookDef, Heap, TypeNode, TypeTag, Val, BODY_TYPE_BIT, HIGH, UNIT,
 };
 use kindliad_sha3::{hash_bit, hash_from, sha3_256, Hash};
 
@@ -73,44 +73,85 @@ pub fn vm_init(book: &mut Book) -> VmTypes {
     }
 }
 
+#[inline]
+fn is_type_in_scope(t: u32, own_range: Option<(u32, u32)>, allow_body: bool) -> bool {
+    if (t & BODY_TYPE_BIT) != 0 {
+        allow_body
+    } else {
+        own_range.is_some_and(|(lo, hi)| t >= lo && t < hi)
+    }
+}
+
+#[inline]
+fn resolve_own_compound(
+    book: &Book,
+    mut t: u32,
+    body_types: &[TypeNode],
+    own_range: Option<(u32, u32)>,
+    allow_body: bool,
+) -> Option<TypeNode> {
+    if book.spec_mode == kindliad_sha3::SpecMode::Kindliad {
+        if !is_type_in_scope(t, own_range, allow_body) {
+            return None;
+        }
+        for _ in 0..16 {
+            let n = book.get_type(t, body_types);
+            if n.unroll != 0 && is_type_in_scope(n.unroll, own_range, allow_body) {
+                t = n.unroll;
+            } else {
+                break;
+            }
+        }
+        if !is_type_in_scope(t, own_range, allow_body) {
+            return None;
+        }
+    }
+    Some(book.get_type(t, body_types))
+}
+
 /// Check if `(arg_type, ret_type)` is a valid `main` signature:
-/// `S & @0 & U64 & U64 & @1 → (S & @1) | (@2 & S)`.
-/// Returns `Some(S)` if valid (`vm.c` `def_main`).
-pub fn check_main_sig(
+/// `S & @0 & U64 & U64 & @1 → (S & @1) | (@2 & S)` under explicit file/body ownership scope.
+/// Returns `Some(S)` if valid (`vm.c` `def_main`, `Kindliad/NanoBend/Parse.lean` `checkTxBodyMainSig`).
+pub fn check_main_sig_in_scope(
     book: &Book,
     vt: &VmTypes,
     arg_type: u32,
     ret_type: u32,
     body_types: &[TypeNode],
+    own_range: Option<(u32, u32)>,
+    allow_body: bool,
 ) -> Option<u32> {
     if arg_type == 0 || ret_type == 0 {
         return None;
     }
-    let arg0 = book.get_type(arg_type, body_types);
-    let ret = book.get_type(ret_type, body_types);
+    let arg0 = resolve_own_compound(book, arg_type, body_types, own_range, allow_body)?;
+    let ret = resolve_own_compound(book, ret_type, body_types, own_range, allow_body)?;
     if arg0.tag != TypeTag::And || ret.tag != TypeTag::Sum {
         return None;
     }
     let stat = arg0.a;
     let want = [vt.hash, vt.numb, vt.numb];
-    let mut cur = arg_type;
+    let mut cur_node = arg0;
     for &w in &want {
-        cur = book.get_type(cur, body_types).b;
-        let t = book.get_type(cur, body_types);
-        if t.tag != TypeTag::And || !book.type_one(t.a, w, body_types) {
+        let next_id = cur_node.b;
+        let t = resolve_own_compound(book, next_id, body_types, own_range, allow_body)?;
+        if t.tag != TypeTag::And
+            || !book.type_one_in_scope(t.a, w, body_types, own_range, allow_body)
+        {
             return None;
         }
+        cur_node = t;
     }
-    let final_arg = book.get_type(cur, body_types).b;
-    let done = book.get_type(ret.a, body_types);
-    let exec = book.get_type(ret.b, body_types);
-    if book.type_one(final_arg, vt.data, body_types)
+    let final_arg = cur_node.b;
+    let done = resolve_own_compound(book, ret.a, body_types, own_range, allow_body)?;
+    let exec = resolve_own_compound(book, ret.b, body_types, own_range, allow_body)?;
+    if book.type_one_in_scope(final_arg, vt.data, body_types, own_range, allow_body)
         && done.tag == TypeTag::And
         && exec.tag == TypeTag::And
-        && book.type_one(done.a, stat, body_types)
-        && book.type_one(done.b, vt.data, body_types)
-        && book.type_one(exec.a, vt.actn, body_types)
-        && book.type_one(exec.b, stat, body_types)
+        && book.type_one_in_scope(done.a, stat, body_types, own_range, allow_body)
+        && book.type_one_in_scope(done.b, vt.data, body_types, own_range, allow_body)
+        && book.type_one_in_scope(exec.a, vt.actn, body_types, own_range, allow_body)
+        && book.type_one_in_scope(exec.b, stat, body_types, own_range, allow_body)
     {
         Some(stat)
     } else {
@@ -118,26 +159,105 @@ pub fn check_main_sig(
     }
 }
 
-/// Check whether a Book definition is a valid `main` (`vm.c` `def_main`).
+/// Check if `(arg_type, ret_type)` is a valid transaction-body `main` signature:
+/// `S & @0 & U64 & U64 & @1 → (S & @1) | (@2 & S)` (body types structural, Book `@N` nominal).
+pub fn check_main_sig(
+    book: &Book,
+    vt: &VmTypes,
+    arg_type: u32,
+    ret_type: u32,
+    body_types: &[TypeNode],
+) -> Option<u32> {
+    check_main_sig_in_scope(book, vt, arg_type, ret_type, body_types, None, true)
+}
+
+/// Check whether a Book definition is a valid `main` (`vm.c` `def_main`):
+/// intra-file types in `def.file_idx` unify structurally, while `@0`/`@1`/`@2` and cross-file
+/// `@N` types remain strictly nominal.
 pub fn def_main(book: &Book, vt: &VmTypes, def: &BookDef) -> Option<u32> {
     if def.alias_type != 0 {
         return None;
     }
-    check_main_sig(book, vt, def.arg_type, def.ret_type, &[])
+    let f = book.files.get(def.file_idx as usize)?;
+    check_main_sig_in_scope(
+        book,
+        vt,
+        def.arg_type,
+        def.ret_type,
+        &[],
+        Some((f.types_start, f.types_end)),
+        false,
+    )
 }
 
-/// Check whether a Book definition is a valid `init : Data → S` (`vm.c` `def_init`).
-pub fn def_init(book: &Book, vt: &VmTypes, def: &BookDef, stat: u32) -> bool {
-    def.alias_type == 0
-        && def.arg_type != 0
-        && book.type_one(def.arg_type, vt.data, &[])
-        && book.type_one(def.ret_type, stat, &[])
+/// Check whether a Book definition is a valid `init : @1 → S` paired with `main` in
+/// `main_file_idx` (`vm.c` `def_init` & `Kindliad/Spec/Top.lean` `checkBookInst`):
+/// - `def.arg_type` must match Genesis `@1 Data` nominally (`f_init` does not own Genesis file 0);
+/// - when `def.file_idx == main_file_idx`, `def.ret_type` and `stat` unify structurally within
+///   that file (`SPEC.md` §6 L236);
+/// - when `def.file_idx != main_file_idx`, `def.ret_type` and `stat` must share an identical
+///   Book `@N` type ID (after unrolling any local `μX. @N` wrapper) or primitive `⊤`/`⊥`/`U64`
+///   (`SPEC.md` §6 L237).
+pub fn def_init(
+    book: &Book,
+    vt: &VmTypes,
+    def: &BookDef,
+    main_file_idx: u32,
+    stat: u32,
+) -> bool {
+    if def.alias_type != 0 || def.arg_type == 0 {
+        return false;
+    }
+    let Some(f_init) = book.files.get(def.file_idx as usize) else {
+        return false;
+    };
+    let init_own = Some((f_init.types_start, f_init.types_end));
+    if !book.type_one_in_scope(def.arg_type, vt.data, &[], init_own, false) {
+        return false;
+    }
+    if def.file_idx == main_file_idx {
+        book.type_one_in_scope(def.ret_type, stat, &[], init_own, false)
+    } else {
+        let init_ret = book.unroll_in_file(def.ret_type, def.file_idx);
+        let main_stat = book.unroll_in_file(stat, main_file_idx);
+        book.type_one_in_scope(init_ret, main_stat, &[], None, false)
+    }
 }
 
 /// Check whether `stat` is a valid Tx body state type `⊤ | K` (`exec.c` `type_body`).
-pub fn type_body(book: &Book, stat: u32, body_types: &[TypeNode]) -> bool {
+pub fn type_body(book: &Book, mut stat: u32, body_types: &[TypeNode]) -> bool {
+    if book.spec_mode == kindliad_sha3::SpecMode::Kindliad {
+        for _ in 0..16 {
+            if (stat & BODY_TYPE_BIT) == 0 {
+                break;
+            }
+            let u = book.get_type(stat, body_types).unroll;
+            if u != 0 {
+                stat = u;
+            } else {
+                break;
+            }
+        }
+    }
     let s = book.get_type(stat, body_types);
-    s.tag == TypeTag::Sum && book.get_type(s.a, body_types).tag == TypeTag::Top
+    if s.tag != TypeTag::Sum {
+        return false;
+    }
+    let mut sa = s.a;
+    if book.spec_mode == kindliad_sha3::SpecMode::Kindliad {
+        for _ in 0..16 {
+            if (sa & BODY_TYPE_BIT) == 0 {
+                break;
+            }
+            let u = book.get_type(sa, body_types).unroll;
+            if u != 0 {
+                sa = u;
+            } else {
+                break;
+            }
+        }
+    }
+    book.get_type(sa, body_types).tag == TypeTag::Top
 }
 
 // ---- Hash & Data value builders / readers (`vm.c`) ----

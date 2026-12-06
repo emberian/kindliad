@@ -16,23 +16,26 @@ pub use exec::{
 };
 pub use kindliad_sha3::{SpecMode, U256};
 pub use net::{
-    json_escape, validate_mempool_tx, Mempool, NodeEndpoint, PeerEntry, PeerManager, Penalty,
-    RequestBackoff, SubnetBucket, TrafficClass, DEFAULT_RPC_PORT, DEFAULT_UDP_PORT, MAX_PEERS,
-    MAX_PEERS_PER_SUBNET,
+    json_escape, validate_mempool_tx, Mempool, MempoolReject, NodeEndpoint, PeerEntry, PeerManager,
+    Penalty, RequestBackoff, SubnetBucket, TrafficClass, COOKIE_ROTATION_INTERVAL,
+    DEFAULT_RPC_PORT, DEFAULT_UDP_PORT, MAX_PEERS, MAX_PEERS_PER_SUBNET,
 };
 pub use state::{
-    check_main_sig, data_val, def_init, def_main, effects_root, encode_entry, encode_nat,
-    encode_val, encode_val_with_body_types, encode_val_with_scratch, entry_digest,
-    entry_digest_scratch, entry_digest_user, hash_val, map_none, state_get, state_put, state_root,
-    state_set, state_take, trie_empty_hash, trie_leaf_hash, trie_node_hash, type_body,
-    val_see_hash, vm_init, Entry, MerkleArena, TxFailTag, TxReceipt, VmTypes, WitnessedReceipt,
-    EMPTY_CHAIN_TAG, EMPTY_DATA, GENESIS_SOURCE, RECEIPT_BYTES, RECEIPT_DOMAIN_TAG, SIZE_USER,
+    check_main_sig, check_main_sig_in_scope, data_val, def_init, def_main, effects_root,
+    encode_entry, encode_nat, encode_val, encode_val_with_body_types, encode_val_with_scratch,
+    entry_digest, entry_digest_scratch, entry_digest_user, hash_val, map_none, state_get,
+    state_put, state_root, state_set, state_take, trie_empty_hash, trie_leaf_hash, trie_node_hash,
+    type_body, val_see_hash, vm_init, Entry, MerkleArena, TxFailTag, TxReceipt, VmTypes,
+    WitnessedReceipt, EMPTY_CHAIN_TAG, EMPTY_DATA, GENESIS_SOURCE, RECEIPT_BYTES,
+    RECEIPT_DOMAIN_TAG, SIZE_USER,
 };
-pub use storage::{full_fsync, BlockStore, WalletLatch};
+pub use storage::{
+    full_fsync, os_random_bytes, os_random_hash, sync_parent_dir, BlockStore, WalletLatch,
+};
 pub use wire::{
-    block_reward, Block, Head, NetMsg, PeerReassembler, Sha3Hasher, Tx, BLOCK_BYTES, BLOCK_SIZE,
-    BLOCK_WORK, CHUNK_MAX, HALVE_SHIFT, HEAD_BYTES, KI, LEAD_SECS, MAX_PACKET_COUNT, PACKET_MAX,
-    REWARD_KI, TX_BYTES,
+    block_reward, max_fragments_for_kind, Block, Head, NetMsg, PeerReassembler, Sha3Hasher, Tx,
+    BLOCK_BYTES, BLOCK_SIZE, BLOCK_WORK, CHUNK_MAX, HALVE_SHIFT, HEAD_BYTES, KI, LEAD_SECS,
+    MAX_PACKET_COUNT, PACKET_MAX, REASSEMBLY_TTL, REWARD_KI, TX_BYTES,
 };
 
 /// Build a canonical single-action Tx body matching `kindelia.c` (`BODY_HEAD` + `actn` + `BODY_TAIL`).

@@ -30,8 +30,20 @@ variable-difficulty ASERT cumulative-work (`cumWork`) fork choice, plus two prot
    - `varDiff_typical_implies_workChainGrowth`
    - `varDiff_typical_implies_workChainQuality`
    - `varDiff_typical_implies_commonPrefix` (integer work-unit injection `(b_adv, x - workLo b_adv)`)
-   - `honestAsertLineExec` & `honestAsertLineExec_typical`: concrete adversary-free baseline execution (`advWork = 0`) over real
-     `validChain` / `headHash` (`sha3_256`) / `asertDiff` / `cumWork` for any horizon `< 2^64`.
+   - `honestAsertLineExec` & `honestAsertLineExec_typical`: concrete adversary-free (`adv = []`,
+     `delta = 1`), unit-difficulty (`asertUnitNet = ⟨0, 0⟩`, `blockWork = 1`) steady-state witness
+     discharging axiom consistency and non-vacuity of `VarDiffDeltaTreeExec` + `VarDiffTypicalExecution`
+     over real `validChain` / `headHash` (`sha3_256`) / `asertDiff` / `cumWork` for any horizon `< 2^64`.
+   - **Modeling note on `chain_strict_rounds` vs 1-second timestamps**: `VarDiffDeltaTreeExec` indexes
+     discrete synchronous execution rounds `minedRound : Nat` with `chain_strict_rounds`
+     (`(chain r p)[i].minedRound < (chain r p)[i+1].minedRound`), which converts block-count slices
+     (`sliceLen ≥ minWindow`, `k ≥ minWindow`) directly into round spans (`wlen ≥ minWindow`). In
+     Kindelia's wire header rules (`validHeaderStep`, `clang/chain.c:408`: `parentTime ≤ b.time.toNat`),
+     multiple consecutive blocks may share the same coarse 1-second `b.time` (e.g. during a post-jump
+     difficulty drop or sub-second mining burst); `minedRound` therefore represents fine-grained
+     sequential mining slots rather than raw 1-second `b.time` (whereas allowing multi-block bursts
+     within a single `minedRound` requires cumulative-work-depth `W`-deep Common Prefix / Chain Quality
+     phrasing as in full GKL'17).
 -/
 
 namespace Kindliad.Chain
@@ -664,6 +676,9 @@ structure VarDiffDeltaTreeExec (net : NetParams) where
   chain_valid : ∀ r p, validChain net ((chain r p).map (·.header)) = true
   chain_heights : ∀ r p (i : Nat) (hi : i < (chain r p).length), (chain r p)[i].height = i + 1
   chain_origin : ∀ r p b, b ∈ chain r p → 1 ≤ b.minedRound ∧ b.minedRound < r ∧ b ∈ minedAt b.minedRound
+  /-- Strictly increasing discrete mining rounds along any adopted chain (`minedRound` indexes
+  sequential synchronous slots rather than coarse 1-second `header.time`, which satisfies
+  non-strict `parentTime ≤ b.time.toNat` in `validHeaderStep` / `clang/chain.c:408`). -/
   chain_strict_rounds : ∀ r p (i : Nat) (hi : i + 1 < (chain r p).length),
     (chain r p)[i].minedRound < (chain r p)[i + 1].minedRound
   /-- Unique tree ancestry (discharged constructively up to `HashBreak` by `headerChain_ancestry_or_collision`). -/
@@ -1972,9 +1987,11 @@ private theorem cumWork_honestAsert (n : Nat) (hn : n < UInt64.size) :
 private def honestAsertBlock (t : Nat) : TreeBlock :=
   ⟨t, t, t, true, honestAsertHeader (t - 1)⟩
 
-/-- Concrete non-vacuous `VarDiffDeltaTreeExec asertUnitNet` for any finite horizon
-`horizon < UInt64.size` (up to `2^64 - 1` seconds ≈ 584 billion years), using genuine SHA3-256
-header linking, monotone `UInt64` timestamps, `validChain`, and `cumWork`. -/
+/-- Concrete adversary-free (`adv = []`, `delta = 1`), steady-state unit-difficulty
+(`asertUnitNet = ⟨0, 0⟩`, `blockWork = 1`) witness inhabiting `VarDiffDeltaTreeExec asertUnitNet`
+for any finite horizon `horizon < UInt64.size` (up to `2^64 - 1` seconds ≈ 584 billion years),
+discharging axiom consistency over genuine SHA3-256 header linking, monotone `UInt64` timestamps,
+`validChain`, and `cumWork`. -/
 def honestAsertLineExec (horizon : Nat) (hhor : horizon < UInt64.size) :
     VarDiffDeltaTreeExec asertUnitNet where
   Party := Unit

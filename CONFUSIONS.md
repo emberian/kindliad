@@ -130,9 +130,8 @@ and shipped inside sprawling 100k+ LOC codebases.
 3. **Why the verifier is tiny (`< 4,000` LOC):**
    All heavy FFT/sumcheck work lives on the untrusted prover. The verifier only hashes Fiat–Shamir
    transcripts, checks a few dozen `SHA3-256` Merkle branches, and evaluates low-degree sumcheck
-   identities—which is why `leanEthereum/leanVM`'s complete zero-dependency, `#![forbid(unsafe_code)]`
-   verifier is **`3,695` lines of Rust** (with `0 sorry` Lean 4 RPM proofs), and a `WHIR` verifier
-   in `NanoBend` is **`~400` lines**.
+   identities—which is why `leanEthereum/leanVM`'s complete verifier is **`3,695` lines of Rust**
+   (with Lean 4 RPM proofs), and a `WHIR` verifier in `NanoBend` is **`~400` lines**.
 
 ---
 

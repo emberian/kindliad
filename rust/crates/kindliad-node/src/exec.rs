@@ -308,7 +308,8 @@ impl<'a> ExecCtx<'a> {
                 "Inst: the Book has no such entry",
             ));
         }
-        let Some(stat_ty) = def_main(self.book, self.vt, &self.book.defs[main_id as usize]) else {
+        let main_def = &self.book.defs[main_id as usize];
+        let Some(stat_ty) = def_main(self.book, self.vt, main_def) else {
             return ActnOutcome::Fail(StepFail::new(
                 TxFailTag::BadInst,
                 "Inst: not a main and the init of its state",
@@ -318,6 +319,7 @@ impl<'a> ExecCtx<'a> {
             self.book,
             self.vt,
             &self.book.defs[init_id as usize],
+            main_def.file_idx,
             stat_ty,
         ) {
             return ActnOutcome::Fail(StepFail::new(

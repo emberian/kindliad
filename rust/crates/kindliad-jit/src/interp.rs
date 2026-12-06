@@ -81,9 +81,35 @@ enum Cont {
 struct Frame {
     file: FileRef,
     fun_idx: usize,
-    vars: Vec<(Val, VarMark, u32)>,
+    vars: Vec<(Val, VarMark, u32, bool)>,
     pending_work: u64,
     conts: Vec<Cont>,
+}
+
+#[inline]
+fn read_var_priced(
+    vars: &mut [(Val, VarMark, u32, bool)],
+    var_idx: u32,
+    pending_work: &mut u64,
+    is_kindliad: bool,
+) -> Val {
+    let (v, mark, rem, seen_first) = &mut vars[var_idx as usize];
+    if *mark == VarMark::Any {
+        if is_kindliad {
+            if !*seen_first {
+                *seen_first = true;
+            } else {
+                *pending_work += 1;
+            }
+            *rem = rem.saturating_sub(1);
+        } else {
+            *rem -= 1;
+            if *rem > 0 {
+                *pending_work += 1;
+            }
+        }
+    }
+    *v
 }
 
 /// Evaluate a NanoBend function (in `body` if `book_entry` is `None`, or `Book[entry]`) on `arg`
@@ -228,9 +254,9 @@ pub fn eval_function(
                                 cur_s = todo.pop().unwrap();
                             }
                         }
-                        frame.vars.push((0, *mark, 0));
+                        frame.vars.push((0, *mark, 0, false));
                     } else {
-                        frame.vars.push((slots[s as usize], *mark, 0));
+                        frame.vars.push((slots[s as usize], *mark, 0, false));
                     }
                     cur_t = *next;
                 }
@@ -311,6 +337,7 @@ pub fn eval_function(
         }
 
         // Evaluate body expression `cur_t` (with tail-call detection on top-level `Cal`)
+        let is_kindliad = book.spec_mode == crate::SpecMode::Kindliad;
         let mut expr_t = cur_t;
         let mut is_tail_pos = true;
 
@@ -333,7 +360,9 @@ pub fn eval_function(
             }
             if n > 0 {
                 is_tail_pos = false;
-                frame.pending_work += n as u64;
+                if !is_kindliad {
+                    frame.pending_work += n as u64;
+                }
             }
             let m = &lf.terms[m_id as usize];
 
@@ -341,25 +370,31 @@ pub fn eval_function(
 
             match &m.kind {
                 TermKind::One => {
+                    if is_kindliad {
+                        frame.pending_work += n as u64;
+                    }
                     val_opt = Some((w | (1u32 << n)) as u64);
                 }
                 TermKind::Tup { a, b } => {
-                    frame.pending_work += 1;
+                    if !is_kindliad {
+                        frame.pending_work += 1;
+                    }
                     frame.conts.push(Cont::TupLeft { b: *b, w, n });
                     expr_t = *a;
                     is_tail_pos = false;
                     continue 'eval_expr;
                 }
                 TermKind::Var { var_idx } => {
-                    let (v, mark, rem) = &mut frame.vars[*var_idx as usize];
-                    if *mark == VarMark::Any {
-                        *rem -= 1;
-                        if *rem > 0 {
-                            frame.pending_work += 1;
-                        }
-                    }
-                    let mut out = *v;
+                    let mut out = read_var_priced(
+                        &mut frame.vars,
+                        *var_idx,
+                        &mut frame.pending_work,
+                        is_kindliad,
+                    );
                     if n > 0 {
+                        if is_kindliad {
+                            frame.pending_work += n as u64;
+                        }
                         let Some(wrapped) = apply_inj(heap, out, w, n, m.ty, book, btypes) else {
                             return Verdict::OutOfWork;
                         };
@@ -382,6 +417,9 @@ pub fn eval_function(
                     frame.pending_work += 1;
                     let mut out = *val;
                     if n > 0 {
+                        if is_kindliad {
+                            frame.pending_work += n as u64;
+                        }
                         let Some(wrapped) =
                             apply_inj(heap, out, w, n, book.u64_type, book, btypes)
                         else {
@@ -404,7 +442,9 @@ pub fn eval_function(
                     } else {
                         2
                     };
-                    frame.pending_work += 1 + u64::from(lit_side < 2);
+                    if !is_kindliad {
+                        frame.pending_work += 1 + u64::from(lit_side < 2);
+                    }
                     if n > 0 {
                         frame.conts.push(Cont::WrapInj {
                             w,
@@ -416,14 +456,16 @@ pub fn eval_function(
                         1 => {
                             let TermKind::Num { val: rhs } = *b_kind else { unreachable!() };
                             if let TermKind::Var { var_idx } = *a_kind {
-                                let (v, mark, rem) = &mut frame.vars[var_idx as usize];
-                                if *mark == VarMark::Any {
-                                    *rem -= 1;
-                                    if *rem > 0 {
-                                        frame.pending_work += 1;
-                                    }
+                                let av = read_var_priced(
+                                    &mut frame.vars,
+                                    var_idx,
+                                    &mut frame.pending_work,
+                                    is_kindliad,
+                                );
+                                if is_kindliad {
+                                    frame.pending_work += 2;
                                 }
-                                val_opt = Some(op.eval(*v, rhs));
+                                val_opt = Some(op.eval(av, rhs));
                             } else {
                                 frame.conts.push(Cont::OprLitR { op, rhs });
                                 expr_t = a_id;
@@ -433,15 +475,20 @@ pub fn eval_function(
                         }
                         0 => {
                             let TermKind::Num { val: lhs } = *a_kind else { unreachable!() };
+                            if is_kindliad {
+                                frame.pending_work += 1;
+                            }
                             if let TermKind::Var { var_idx } = *b_kind {
-                                let (v, mark, rem) = &mut frame.vars[var_idx as usize];
-                                if *mark == VarMark::Any {
-                                    *rem -= 1;
-                                    if *rem > 0 {
-                                        frame.pending_work += 1;
-                                    }
+                                let bv = read_var_priced(
+                                    &mut frame.vars,
+                                    var_idx,
+                                    &mut frame.pending_work,
+                                    is_kindliad,
+                                );
+                                if is_kindliad {
+                                    frame.pending_work += 1;
                                 }
-                                val_opt = Some(op.eval(lhs, *v));
+                                val_opt = Some(op.eval(lhs, bv));
                             } else {
                                 frame.conts.push(Cont::OprLitL { op, lhs });
                                 expr_t = b_id;
@@ -450,53 +497,34 @@ pub fn eval_function(
                             }
                         }
                         _ => {
-                            // Neither operand is a literal; evaluate non-Var operands left-to-right,
-                            // then consume Var operands (matching `opr_emit` order!).
                             match (a_kind, b_kind) {
                                 (TermKind::Var { var_idx: va }, TermKind::Var { var_idx: vb }) => {
                                     let (va, vb) = (*va, *vb);
-                                    let av = {
-                                        let (v, mark, rem) = &mut frame.vars[va as usize];
-                                        if *mark == VarMark::Any {
-                                            *rem -= 1;
-                                            if *rem > 0 {
-                                                frame.pending_work += 1;
-                                            }
-                                        }
-                                        *v
-                                    };
-                                    let bv = {
-                                        let (v, mark, rem) = &mut frame.vars[vb as usize];
-                                        if *mark == VarMark::Any {
-                                            *rem -= 1;
-                                            if *rem > 0 {
-                                                frame.pending_work += 1;
-                                            }
-                                        }
-                                        *v
-                                    };
+                                    let av = read_var_priced(
+                                        &mut frame.vars,
+                                        va,
+                                        &mut frame.pending_work,
+                                        is_kindliad,
+                                    );
+                                    let bv = read_var_priced(
+                                        &mut frame.vars,
+                                        vb,
+                                        &mut frame.pending_work,
+                                        is_kindliad,
+                                    );
+                                    if is_kindliad {
+                                        frame.pending_work += 1;
+                                    }
                                     val_opt = Some(op.eval(av, bv));
                                 }
                                 (TermKind::Var { var_idx: va }, _) => {
                                     let va = *va;
-                                    frame.conts.push(Cont::OprLeft {
-                                        op,
-                                        b_term: 0,
-                                        b_var: Some(va),
-                                    });
-                                    // Evaluate b first, then use var a as LHS!
-                                    // Note: use a dedicated continuation so operand order (a, b) is preserved.
-                                    frame.conts.pop();
-                                    let av = {
-                                        let (v, mark, rem) = &mut frame.vars[va as usize];
-                                        if *mark == VarMark::Any {
-                                            *rem -= 1;
-                                            if *rem > 0 {
-                                                frame.pending_work += 1;
-                                            }
-                                        }
-                                        *v
-                                    };
+                                    let av = read_var_priced(
+                                        &mut frame.vars,
+                                        va,
+                                        &mut frame.pending_work,
+                                        is_kindliad,
+                                    );
                                     frame.conts.push(Cont::OprRight { op, a_val: av });
                                     expr_t = b_id;
                                     is_tail_pos = false;
@@ -658,12 +686,18 @@ pub fn eval_function(
                         continue 'eval_expr;
                     }
                     Some(Cont::TupRight { a_val, w, n }) => {
+                        if is_kindliad {
+                            frame.pending_work += 1 + (n as u64);
+                        }
                         let Some(pair) = heap.try_alloc_run_pair(a_val, val) else {
                             return Verdict::OutOfWork;
                         };
                         val = (pair & HIGH) | ((w | (1u32 << n)) as u64);
                     }
                     Some(Cont::WrapInj { w, n, inner_ty }) => {
+                        if is_kindliad {
+                            frame.pending_work += n as u64;
+                        }
                         let btypes = get_body_types(frame.file);
                         let Some(wrapped) = apply_inj(heap, val, w, n, inner_ty, book, btypes)
                         else {
@@ -672,21 +706,29 @@ pub fn eval_function(
                         val = wrapped;
                     }
                     Some(Cont::OprLitR { op, rhs }) => {
+                        if is_kindliad {
+                            frame.pending_work += 2;
+                        }
                         val = op.eval(val, rhs);
                     }
                     Some(Cont::OprLitL { op, lhs }) => {
+                        if is_kindliad {
+                            frame.pending_work += 1;
+                        }
                         val = op.eval(lhs, val);
                     }
                     Some(Cont::OprLeft { op, b_term, b_var }) => {
                         if let Some(vb) = b_var {
-                            let (bv, mark, rem) = &mut frame.vars[vb as usize];
-                            if *mark == VarMark::Any {
-                                *rem -= 1;
-                                if *rem > 0 {
-                                    frame.pending_work += 1;
-                                }
+                            let bv = read_var_priced(
+                                &mut frame.vars,
+                                vb,
+                                &mut frame.pending_work,
+                                is_kindliad,
+                            );
+                            if is_kindliad {
+                                frame.pending_work += 1;
                             }
-                            val = op.eval(val, *bv);
+                            val = op.eval(val, bv);
                         } else {
                             frame.conts.push(Cont::OprRight { op, a_val: val });
                             expr_t = b_term;
@@ -695,6 +737,9 @@ pub fn eval_function(
                         }
                     }
                     Some(Cont::OprRight { op, a_val }) => {
+                        if is_kindliad {
+                            frame.pending_work += 1;
+                        }
                         val = op.eval(a_val, val);
                     }
                     Some(Cont::CallArgs {

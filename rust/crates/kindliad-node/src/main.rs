@@ -199,7 +199,13 @@ fn cmd_node(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let secret = sha3_256(format!("kindliad-cookie:{udp_addr}:{start}").as_bytes());
+    let secret = match kindliad_node::os_random_hash() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("kindliad: failed to read OS CSPRNG for cookie secret: {e}");
+            return 1;
+        }
+    };
     let mut endpoint = match NodeEndpoint::bind(udp_addr, rpc_addr, secret) {
         Ok(ep) => ep,
         Err(e) => {
@@ -217,6 +223,7 @@ fn cmd_node(args: &[String]) -> i32 {
     let mut last_decay = Instant::now();
     loop {
         let now = Instant::now();
+        endpoint.peers.maybe_rotate_cookie_secret(now);
         if now.saturating_duration_since(last_decay) >= Duration::from_secs(10) {
             endpoint.peers.decay_all();
             last_decay = now;
@@ -228,20 +235,23 @@ fn cmd_node(args: &[String]) -> i32 {
         let mut progressed = false;
         // Cap per-pass UDP drain so `now` clock refills and HTTP RPC never starve under UDP load.
         for _ in 0..64 {
-            if endpoint
-                .poll_udp_once(&mut chain, Some(&mut store), now, unix_secs)
-                .unwrap_or(false)
-            {
-                progressed = true;
-            } else {
-                break;
+            match endpoint.poll_udp_once(&mut chain, Some(&mut store), now, unix_secs) {
+                Ok(true) => progressed = true,
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("kindliad: fatal I/O error in P2P / BlockStore loop: {e}");
+                    return 1;
+                }
             }
         }
         for _ in 0..16 {
-            if endpoint.poll_rpc_once(&chain).unwrap_or(false) {
-                progressed = true;
-            } else {
-                break;
+            match endpoint.poll_rpc_once(&chain) {
+                Ok(true) => progressed = true,
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("kindliad: HTTP RPC accept error: {e}");
+                    break;
+                }
             }
         }
         if !progressed {

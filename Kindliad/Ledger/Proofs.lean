@@ -1597,9 +1597,8 @@ termination_by i _ => b.size - i
 private theorem bytesUpToZero_size_le (b : ByteArray) : (State.bytesUpToZero b).size ≤ b.size :=
   bytesUpToZero_go_size b 0 ByteArray.empty (by change 0 + (b.size - 0) ≤ b.size; omega)
 
-private theorem reachEntries_nil (b : State.Book) : b.reachEntries [] [] = (0, []) := by
-  unfold State.Book.reachEntries; simp only [List.filterMap_nil, List.length_nil]
-  generalize b.files.size * (b.entries.size + 1) + 0 + 1 = K; cases K <;> rfl
+private theorem reachEntries_nil (b : State.Book) : b.reachEntries [] [] = (0, []) :=
+  State.Book.reachEntries_nil b []
 
 private theorem callTopMain_root_eq {rt : VmRuntime} {oldBook : State.Book} {tx : Tx}
     {height : UInt64} {st : Step2State} {stat : State.PVal} {coin : UInt64}

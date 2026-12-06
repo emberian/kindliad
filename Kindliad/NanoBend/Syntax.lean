@@ -21,6 +21,26 @@ inductive Ty where
   | ref (n : Nat)
   deriving DecidableEq, Repr, Inhabited
 
+/-- Entry in a file's resolved type table (`SPEC.md` §6 L235-243, `clang/nanobend.c:1339-1374`):
+- `localDef body`: file-local type alias or `μX. body`, equal to its unrolling in both shape
+  checks and `tyEq`.
+- `bookDef bookId body`: cross-file `@bookId` imported from the global `Book`. Its structural
+  shape (`body`) is visible to introduction/elimination forms (`$`, `±`, `(,)`, `[a == b]`, `λ$`,
+  `λ!`, `λ{}`) and `μ` contractiveness, while in `tyEq` (`var` / `call`), a compound imported
+  type (`sum` / `and`) is nominal—equal only to `@bookId` itself (`⊤`, `⊥`, `U64` equal themselves
+  across files). -/
+inductive TyDef where
+  | localDef (body : Ty)
+  | bookDef (bookId : Nat) (body : Ty)
+  deriving DecidableEq, Repr, Inhabited
+
+def TyDef.body : TyDef → Ty
+  | .localDef b => b
+  | .bookDef _ b => b
+
+abbrev TyEntry := TyDef
+abbrev TyTable := Array TyDef
+
 /-- The thirteen operations on numbers. -/
 inductive Op where
   | add | sub | mulHi | mul | div | mod | band | bor | bxor | shl | shr | eq | lt

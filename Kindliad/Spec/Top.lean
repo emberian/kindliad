@@ -266,24 +266,74 @@ abbrev bookDefs : State.Book → Array NanoBend.Def := NanoBend.bookDefs
 /-- Extract the `NanoBend.TyTable` view of `b : State.Book` for `tyEq` checks. -/
 abbrev bookTyTable : State.Book → NanoBend.TyTable := NanoBend.bookTyTable
 
+/-- Unroll intra-file `μ` wrappers (`slot ∈ [bf.firstTySlot, bf.firstTySlot + bf.tySlotCount)` whose
+body is `.ref u`) belonging to `fIdx`, matching `Book::unroll_in_file` in `types.rs`. -/
+def unrollInFile (b : State.Book) (fIdx : Nat) : Nat → NanoBend.Ty → NanoBend.Ty
+  | 0, t => t
+  | fuel + 1, .ref j =>
+    if fIdx == 0 then .ref j
+    else
+      match b.files[fIdx]?, b.tyPool[j]? with
+      | some bf, some entry =>
+        if bf.firstTySlot ≤ j && j < bf.firstTySlot + bf.tySlotCount then
+          match entry.body with
+          | .ref u => unrollInFile b fIdx fuel (.ref u)
+          | _ => .ref j
+        else .ref j
+      | _, _ => .ref j
+  | _ + 1, t => t
+
+/-- Cross-file state-type equality between two distinct `Defn` files (`SPEC.md` §6 L237:
+"A type of another file is equal to itself only; `⊤`, `⊥`, `U64` to themselves"): either both
+unfold to the same primitive `.bot | .top | .u64`, or both resolve to the same sealed `.bookNominal`
+`TypeId` in `b.tyPool` (rejecting un-aliased inline `.sum`/`.and` written separately in two files). -/
+def crossFileStateEq (tbl : NanoBend.TyTable) (a b : NanoBend.Ty) : Bool :=
+  match NanoBend.eqHead tbl a, NanoBend.eqHead tbl b with
+  | .bot, .bot => true
+  | .top, .top => true
+  | .u64, .u64 => true
+  | .bookNominal id1 _, .bookNominal id2 _ => (id1 == id2) && NanoBend.tyEq tbl a b
+  | _, _ => false
+
 /-- Exact `SPEC.md` §8 L450-452 contract instantiation signature check (`def_main` & `def_init` in
-`clang/exec.c`): `init : @1 Data → S` and `main : S & (@0 Hash & (U64 & (U64 & @1 Data))) → IO S`
-where `IO S = (S & @1 Data) | (@2 Actn & S)`. -/
+`clang/vm.c` and `state.rs:177-225`):
+1. `dMain` in file `fMain` has signature `mainStat & (@0 Hash & (U64 & (U64 & @1 Data))) →
+   (mainStat & @1 Data) | (@2 Actn & mainStat)` under `fMain`'s intra-file `TyTable`;
+2. `dInit` in file `fInit` has `initArg` equal to nominal `@1 Data` under `fInit`'s `TyTable`;
+3. When `fMain == fInit` (same `Defn` file), `dInit.ret` equals `mainStat` structurally under
+   `fMain`'s intra-file `TyTable` (`SPEC.md` §6 L236); when `fMain != fInit` (cross-file `Inst`),
+   `dInit.ret` and `mainStat` (after unrolling any local `μ X. @N` wrappers in their respective
+   files) satisfy `crossFileStateEq (bookTyTable b)` (`SPEC.md` §6 L237). -/
 def checkBookInst (b : State.Book) (mainIdx initIdx : Nat) : Bool :=
   match b.entries[mainIdx]?, b.entries[initIdx]? with
-  | some (.fn dMain _), some (.fn dInit _) =>
+  | some (.fn dMain fMain), some (.fn dInit fInit) =>
     match dMain.arg, dInit.arg with
     | some mainArg, some initArg =>
-      let tbl := bookTyTable b
-      let S := dInit.ret
-      let dataTy := NanoBend.Ty.ref State.bookIdxData
-      let hashTy := NanoBend.Ty.ref State.bookIdxHash
-      let actnTy := NanoBend.Ty.ref State.bookIdxActn
-      let expectedMainArg := NanoBend.Ty.and S (.and hashTy (.and .u64 (.and .u64 dataTy)))
-      let expectedIo := NanoBend.Ty.sum (.and S dataTy) (.and actnTy S)
-      NanoBend.tyEq tbl initArg dataTy &&
-      NanoBend.tyEq tbl mainArg expectedMainArg &&
-      NanoBend.tyEq tbl dMain.ret expectedIo
+      let tblMain := NanoBend.bookTyTableForFile b fMain
+      let tblInit := NanoBend.bookTyTableForFile b fInit
+      match NanoBend.shapeForm tblMain mainArg with
+      | some (.and mainStat _) =>
+        let dataTy := NanoBend.Ty.ref State.bookIdxData
+        let hashTy := NanoBend.Ty.ref State.bookIdxHash
+        let actnTy := NanoBend.Ty.ref State.bookIdxActn
+        let expectedMainArg :=
+          NanoBend.Ty.and mainStat (.and hashTy (.and .u64 (.and .u64 dataTy)))
+        let expectedIo :=
+          NanoBend.Ty.sum (.and mainStat dataTy) (.and actnTy mainStat)
+        let mainOk :=
+          NanoBend.tyEq tblMain mainArg expectedMainArg &&
+          NanoBend.tyEq tblMain dMain.ret expectedIo
+        let initArgOk := NanoBend.tyEq tblInit initArg dataTy
+        let statOk :=
+          if fMain == fInit then
+            NanoBend.tyEq tblMain dInit.ret mainStat
+          else
+            let fuel := b.tyPool.size + 1
+            let initRet' := unrollInFile b fInit fuel dInit.ret
+            let mainStat' := unrollInFile b fMain fuel mainStat
+            crossFileStateEq (bookTyTable b) initRet' mainStat'
+        mainOk && initArgOk && statOk
+      | _ => false
     | _, _ => false
   | _, _ => false
 
@@ -312,10 +362,14 @@ structure WellFormedFrontend (fe : SourceFrontend) : Prop where
     ∃ tbl, NanoBend.checkDefs tbl defs = true ∧ NanoBend.checkDef tbl defs mainDef = true
   load_appends : ∀ b src b' numCount fnAdded tyMarks,
     fe.loadDefnFile b src = some (b', numCount, fnAdded, tyMarks) →
-    ∃ deps newEntries,
-      b' = b.appendFile (State.bytesUpToZero src).size tyMarks deps newEntries ∧
+    ∃ deps newPoolEntries newEntries,
+      b' = b.appendFile (State.bytesUpToZero src).size tyMarks deps newPoolEntries newEntries ∧
       fnAdded = newEntries.length ∧
-      b.entries.size ≤ b'.entries.size
+      b.entries.size ≤ b'.entries.size ∧
+      ∃ stTbl,
+        (∀ t, NanoBend.shapeForm (bookTyTable b') t = NanoBend.shapeForm stTbl t) ∧
+        (∀ i (hi : i < (bookDefs b').size), b.size ≤ i →
+          NanoBend.checkDefAt stTbl (bookDefs b') i (bookDefs b')[i] = true)
 
 /-- Concrete pure UTF-8 NanoBend `SourceFrontend` (`Kindliad.NanoBend.Parse`). -/
 def nanoBendFrontend : SourceFrontend where
@@ -754,10 +808,10 @@ theorem nanoBendVmRuntime_supportsTransferBody (recipient : Hash) (sendAmt : UIn
         NanoBend.parseTxBodyBytes_mkTransferSource hb]
   step_send := by
     intro b hb fromA h w far hw
-    let defs := bookDefs b ++ #[NanoBend.transferParsedDef b.size recipient sendAmt]
-    let mainD := NanoBend.transferParsedDef b.size recipient sendAmt
+    let defs := bookDefs b ++ #[NanoBend.transferParsedDef b.tyPool.size recipient sendAmt]
+    let mainD := NanoBend.transferParsedDef b.tyPool.size recipient sendAmt
     obtain ⟨pv, hraw, hwl, hcl, hdec⟩ :=
-      evalPValFromFar_transferMain_step1 defs b.size recipient fromA sendAmt h w far (by omega)
+      evalPValFromFar_transferMain_step1 defs b.tyPool.size recipient fromA sendAmt h w far (by omega)
     let callRes := Ledger.allocMainCallArg Ledger.bodyInitStatePVal fromA 0 h Ledger.emptyDataPVal far
     let rep := NanoBend.evalPValFromFar defs mainD callRes.1 w callRes.2
     refine ⟨pv, w - 21, rep.far, by omega, Nat.sub_le _ _, hcl, hdec, ?_⟩
@@ -771,10 +825,10 @@ theorem nanoBendVmRuntime_supportsTransferBody (recipient : Hash) (sendAmt : UIn
     rw [hraw, hwl]
   step_done := by
     intro b hb fromA h w far hw
-    let defs := bookDefs b ++ #[NanoBend.transferParsedDef b.size recipient sendAmt]
-    let mainD := NanoBend.transferParsedDef b.size recipient sendAmt
+    let defs := bookDefs b ++ #[NanoBend.transferParsedDef b.tyPool.size recipient sendAmt]
+    let mainD := NanoBend.transferParsedDef b.tyPool.size recipient sendAmt
     obtain ⟨pv, hraw, hwl, hcl, hdec⟩ :=
-      evalPValFromFar_transferMain_step2 defs b.size recipient fromA sendAmt h w far (by omega)
+      evalPValFromFar_transferMain_step2 defs b.tyPool.size recipient fromA sendAmt h w far (by omega)
     let callRes := Ledger.allocMainCallArg Ledger.afterSendStatPVal fromA 0 h Ledger.emptyDataPVal far
     let rep := NanoBend.evalPValFromFar defs mainD callRes.1 w callRes.2
     refine ⟨pv, w - 8, rep.far, by omega, Nat.sub_le _ _, hcl, hdec, ?_⟩

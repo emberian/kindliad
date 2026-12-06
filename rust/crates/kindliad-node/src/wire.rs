@@ -684,27 +684,66 @@ impl NetMsg {
     }
 }
 
+/// Maximum reassembly lifetime for an incomplete multi-packet UDP message (`P1-6`).
+pub const REASSEMBLY_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Per-`kind` upper bound on UDP fragment count (`1` for fixed small control messages,
+/// `17` for `<= 16,472`-byte `Block` / `Tx`, `32` for `Blocks` / `Next` / `Heads`, `0` unknown).
+#[inline]
+pub const fn max_fragments_for_kind(kind: u8) -> usize {
+    match kind {
+        b'h' | b'p' | b'g' => 1,
+        b'b' | b't' => 17,
+        b'a' | b'n' | b'd' => MAX_PACKET_COUNT,
+        _ => 0,
+    }
+}
+
 /// Per-peer 8-slot LRU out-of-order UDP message reassembler (`SPEC.md` section 10 & `net.c`).
+///
+/// Binds `kind` across all fragments of a slot, caps fragment count per `kind`, expires stale
+/// slots after [`REASSEMBLY_TTL`], and stores received chunks lazily (`0` amplification on 7-byte
+/// fragments).
 #[derive(Clone, Debug)]
 struct ReassemblySlot {
+    kind: u8,
     name: u32,
     count: u8,
     have_mask: u32,
-    last_len: usize,
     seen_seq: u64,
-    data: Vec<u8>,
+    started_at: std::time::Instant,
+    chunks: [Option<Box<[u8]>>; MAX_PACKET_COUNT],
 }
 
-impl Default for ReassemblySlot {
-    fn default() -> Self {
+impl ReassemblySlot {
+    fn empty(now: std::time::Instant) -> Self {
         Self {
+            kind: 0,
             name: 0,
             count: 0,
             have_mask: 0,
-            last_len: 0,
             seen_seq: 0,
-            data: Vec::new(),
+            started_at: now,
+            chunks: core::array::from_fn(|_| None),
         }
+    }
+
+    fn clear(&mut self) {
+        self.kind = 0;
+        self.name = 0;
+        self.count = 0;
+        self.have_mask = 0;
+        self.seen_seq = 0;
+        for c in &mut self.chunks {
+            *c = None;
+        }
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.chunks
+            .iter()
+            .map(|c| c.as_deref().map_or(0, <[u8]>::len))
+            .sum()
     }
 }
 
@@ -722,28 +761,39 @@ impl Default for PeerReassembler {
 
 impl PeerReassembler {
     pub fn new() -> Self {
+        let now = std::time::Instant::now();
         Self {
-            slots: core::array::from_fn(|_| ReassemblySlot::default()),
+            slots: core::array::from_fn(|_| ReassemblySlot::empty(now)),
             seq: 0,
         }
     }
 
     /// Total heap bytes currently allocated across all reassembly slot buffers (`0` when idle).
     pub fn allocated_bytes(&self) -> usize {
-        self.slots.iter().map(|s| s.data.capacity()).sum()
+        self.slots.iter().map(ReassemblySlot::allocated_bytes).sum()
     }
 
-    /// Feed one raw UDP datagram (`<= 1,024` bytes). Returns `Some((kind, payload))` when a
-    /// complete message is reassembled. Multi-packet messages require `peer_known == true`.
-    pub fn ingest(&mut self, pkt: &[u8], peer_known: bool) -> Option<(u8, Vec<u8>)> {
+    /// Feed one raw UDP datagram (`<= 1,024` bytes) at explicit timestamp `now`.
+    /// Returns `Some((kind, payload))` when a complete message is reassembled.
+    /// Multi-packet messages require `peer_known == true` and consistent `kind` across all fragments.
+    pub fn ingest_at(
+        &mut self,
+        pkt: &[u8],
+        peer_known: bool,
+        now: std::time::Instant,
+    ) -> Option<(u8, Vec<u8>)> {
         if pkt.len() < 7 || pkt.len() > PACKET_MAX {
             return None;
         }
         let kind = pkt[0];
+        let max_count = max_fragments_for_kind(kind);
+        if max_count == 0 {
+            return None;
+        }
         let name = u32::from_le_bytes(pkt[1..5].try_into().unwrap());
         let index = pkt[5];
         let count = pkt[6];
-        if count == 0 || (count as usize) > MAX_PACKET_COUNT || index >= count {
+        if count == 0 || (count as usize) > max_count || index >= count {
             return None;
         }
         if index + 1 < count && pkt.len() != PACKET_MAX {
@@ -755,6 +805,13 @@ impl PeerReassembler {
         }
         if !peer_known {
             return None;
+        }
+
+        // Expire stale partial slots first so abandoned fragments never pin RAM.
+        for s in &mut self.slots {
+            if s.count != 0 && now.saturating_duration_since(s.started_at) > REASSEMBLY_TTL {
+                s.clear();
+            }
         }
 
         // Find matching slot or LRU slot
@@ -771,43 +828,48 @@ impl PeerReassembler {
             }
         }
         let slot = &mut self.slots[chosen];
-        if !found || slot.count != count {
+        if found {
+            // Reject cross-kind / cross-count splicing on the same `name` (prevents P1-6
+            // `PowSync` -> `TxGossip` rate-limit bypass).
+            if slot.kind != kind || slot.count != count {
+                slot.clear();
+                return None;
+            }
+        } else {
+            slot.clear();
+            slot.kind = kind;
             slot.name = name;
             slot.count = count;
-            slot.have_mask = 0;
-            slot.last_len = 0;
+            slot.started_at = now;
         }
-        let needed = (count as usize).checked_mul(CHUNK_MAX)?;
-        if slot.data.len() < needed {
-            slot.data.resize(needed, 0);
-        }
+
         self.seq = self.seq.wrapping_add(1);
         slot.seen_seq = self.seq;
         slot.have_mask |= 1u32 << (index as u32);
-        let off = (index as usize).checked_mul(CHUNK_MAX)?;
-        let end = off.checked_add(chunk.len())?;
-        if end > slot.data.len() {
-            return None;
-        }
-        slot.data[off..end].copy_from_slice(chunk);
-        if index + 1 == count {
-            slot.last_len = chunk.len();
-        }
+        slot.chunks[index as usize] = Some(Box::from(chunk));
+
         let full_mask = ((1u64 << (count as u32)) - 1) as u32;
         if slot.have_mask == full_mask {
-            let prefix_len = ((count as usize) - 1).checked_mul(CHUNK_MAX)?;
-            let total_len = prefix_len.checked_add(slot.last_len)?;
-            if total_len > slot.data.len() {
-                return None;
+            let count_usize = count as usize;
+            let last_len = slot.chunks[count_usize - 1].as_deref()?.len();
+            let prefix_len = (count_usize - 1).checked_mul(CHUNK_MAX)?;
+            let total_len = prefix_len.checked_add(last_len)?;
+            let mut out = Vec::with_capacity(total_len);
+            for i in 0..count_usize {
+                let part = slot.chunks[i].take()?;
+                out.extend_from_slice(&part);
             }
-            slot.data.truncate(total_len);
-            let out = std::mem::take(&mut slot.data);
-            slot.count = 0;
-            slot.seen_seq = 0;
-            Some((kind, out))
+            let out_kind = slot.kind;
+            slot.clear();
+            Some((out_kind, out))
         } else {
             None
         }
+    }
+
+    /// Feed one raw UDP datagram (`<= 1,024` bytes) using `Instant::now()`.
+    pub fn ingest(&mut self, pkt: &[u8], peer_known: bool) -> Option<(u8, Vec<u8>)> {
+        self.ingest_at(pkt, peer_known, std::time::Instant::now())
     }
 }
 

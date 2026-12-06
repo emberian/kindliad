@@ -14,7 +14,8 @@ use crate::chain::{AddResult, Chain};
 use crate::state::Entry;
 use crate::storage::BlockStore;
 use crate::wire::{
-    NetMsg, PeerReassembler, Tx, BLOCK_SIZE, BLOCK_WORK, CHUNK_MAX, MAX_PACKET_COUNT, PACKET_MAX,
+    max_fragments_for_kind, NetMsg, PeerReassembler, Tx, BLOCK_SIZE, BLOCK_WORK, CHUNK_MAX,
+    MAX_PACKET_COUNT, PACKET_MAX,
 };
 
 pub const DEFAULT_UDP_PORT: u16 = 42_000;
@@ -50,6 +51,12 @@ pub const GLOBAL_TX_BUCKET_CAP: f64 = 256.0;
 pub const GLOBAL_TX_BUCKET_RATE_PER_SEC: f64 = 128.0;
 pub const GLOBAL_HELLO_BUCKET_CAP: f64 = 512.0;
 pub const GLOBAL_HELLO_BUCKET_RATE_PER_SEC: f64 = 256.0;
+pub const SUBNET_HELLO_BUCKET_CAP: f64 = 32.0;
+pub const SUBNET_HELLO_BUCKET_RATE_PER_SEC: f64 = 16.0;
+const SUBNET_HELLO_SLOTS: usize = 256;
+
+/// Cookie rotation interval (`10` minutes; accepts both `secret` and `prev_secret`).
+pub const COOKIE_ROTATION_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Subnet bucket (`/16` for IPv4, `/32` for IPv6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +75,19 @@ impl SubnetBucket {
             IpAddr::V6(v6) => {
                 let o = v6.octets();
                 SubnetBucket::V6Net32([o[0], o[1], o[2], o[3]])
+            }
+        }
+    }
+
+    #[inline]
+    fn slot_index(self) -> usize {
+        match self {
+            SubnetBucket::V4Net16([a, b]) => ((a as usize).wrapping_mul(131) ^ (b as usize)) & (SUBNET_HELLO_SLOTS - 1),
+            SubnetBucket::V6Net32([a, b, c, d]) => {
+                (((a as usize).wrapping_mul(131) ^ (b as usize))
+                    .wrapping_mul(137)
+                    ^ ((c as usize).wrapping_mul(149) ^ (d as usize)))
+                    & (SUBNET_HELLO_SLOTS - 1)
             }
         }
     }
@@ -92,14 +112,29 @@ impl TokenBucket {
         }
     }
 
-    pub fn try_consume(&mut self, cost: f64, now: Instant) -> bool {
+    #[inline]
+    pub fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.cap);
             self.last_refill = now;
         }
-        if self.tokens >= cost {
-            self.tokens -= cost;
+    }
+
+    #[inline]
+    pub fn can_afford(&mut self, cost: f64, now: Instant) -> bool {
+        self.refill(now);
+        self.tokens >= cost
+    }
+
+    #[inline]
+    pub fn debit_unchecked(&mut self, cost: f64) {
+        self.tokens = (self.tokens - cost).max(0.0);
+    }
+
+    pub fn try_consume(&mut self, cost: f64, now: Instant) -> bool {
+        if self.can_afford(cost, now) {
+            self.debit_unchecked(cost);
             true
         } else {
             false
@@ -184,17 +219,38 @@ impl PeerEntry {
     }
 }
 
-/// Eclipse-resistant peer manager with `/16` subnet bucketing, anchor pinning, handshake cookie
-/// tokens (`H(secret | ip | port)`), bounded `MAX_PEERS` LRU table, global ingress buckets, and
-/// strictly isolated PoW vs Tx CPU/packet budgets.
+/// Eclipse-resistant peer manager with `/16` subnet bucketing, anchor pinning, rotating handshake
+/// cookie tokens (`H(secret | ip | port)`), bounded `MAX_PEERS` LRU table, global + per-subnet
+/// ingress buckets, and strictly isolated PoW vs Tx CPU/packet budgets.
 pub struct PeerManager {
     secret: Hash,
+    prev_secret: Hash,
+    last_secret_rotation: Instant,
     peers: HashMap<SocketAddr, PeerEntry>,
     anchors: HashSet<SocketAddr>,
     touch_seq: u64,
     global_pow_budget: TokenBucket,
     global_tx_budget: TokenBucket,
     global_hello_budget: TokenBucket,
+    subnet_hello_budgets: Vec<TokenBucket>,
+}
+
+fn token_with_secret(secret: &Hash, addr: SocketAddr) -> u64 {
+    let mut seed = [0u8; 50];
+    seed[..32].copy_from_slice(secret);
+    let len = match addr.ip() {
+        IpAddr::V4(v4) => {
+            seed[32..36].copy_from_slice(&v4.octets());
+            seed[36..38].copy_from_slice(&addr.port().to_be_bytes());
+            38
+        }
+        IpAddr::V6(v6) => {
+            seed[32..48].copy_from_slice(&v6.octets());
+            seed[48..50].copy_from_slice(&addr.port().to_be_bytes());
+            50
+        }
+    };
+    hash_numb(sha3_256(&seed[..len]), 0)
 }
 
 impl PeerManager {
@@ -202,6 +258,8 @@ impl PeerManager {
         let now = Instant::now();
         Self {
             secret,
+            prev_secret: secret,
+            last_secret_rotation: now,
             peers: HashMap::new(),
             anchors: HashSet::new(),
             touch_seq: 0,
@@ -220,6 +278,15 @@ impl PeerManager {
                 GLOBAL_HELLO_BUCKET_RATE_PER_SEC,
                 now,
             ),
+            subnet_hello_budgets: (0..SUBNET_HELLO_SLOTS)
+                .map(|_| {
+                    TokenBucket::new(
+                        SUBNET_HELLO_BUCKET_CAP,
+                        SUBNET_HELLO_BUCKET_RATE_PER_SEC,
+                        now,
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -253,23 +320,44 @@ impl PeerManager {
         self.peers.get(addr).is_some_and(|p| p.proved_handshake)
     }
 
-    /// Compute the anti-spoofing handshake token for `addr` (`net.c` `net_token`, zero heap allocs).
+    /// Compute the current anti-spoofing handshake token for `addr` (`net.c` `net_token`, zero heap allocs).
     pub fn token_for(&self, addr: SocketAddr) -> u64 {
-        let mut seed = [0u8; 50];
-        seed[..32].copy_from_slice(&self.secret);
-        let len = match addr.ip() {
-            IpAddr::V4(v4) => {
-                seed[32..36].copy_from_slice(&v4.octets());
-                seed[36..38].copy_from_slice(&addr.port().to_be_bytes());
-                38
-            }
-            IpAddr::V6(v6) => {
-                seed[32..48].copy_from_slice(&v6.octets());
-                seed[48..50].copy_from_slice(&addr.port().to_be_bytes());
-                50
-            }
-        };
-        hash_numb(sha3_256(&seed[..len]), 0)
+        token_with_secret(&self.secret, addr)
+    }
+
+    /// Verify an incoming handshake/query token against either the active cookie secret or the
+    /// immediately preceding epoch's secret (`P0-1` seamless rotation).
+    pub fn valid_token_for(&self, addr: SocketAddr, token: u64) -> bool {
+        token == token_with_secret(&self.secret, addr)
+            || token == token_with_secret(&self.prev_secret, addr)
+    }
+
+    /// Rotate the cookie secret explicitly (`prev_secret <- secret`, `secret <- new_secret`).
+    pub fn rotate_cookie_secret(&mut self, new_secret: Hash, now: Instant) {
+        self.prev_secret = self.secret;
+        self.secret = new_secret;
+        self.last_secret_rotation = now;
+    }
+
+    /// Rotate the cookie secret from OS randomness when [`COOKIE_ROTATION_INTERVAL`] has elapsed.
+    pub fn maybe_rotate_cookie_secret(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_secret_rotation) < COOKIE_ROTATION_INTERVAL {
+            return false;
+        }
+        let next = crate::storage::os_random_hash().unwrap_or_else(|_| {
+            let mut ratchet = [0u8; 48];
+            ratchet[..32].copy_from_slice(&self.secret);
+            ratchet[32..40].copy_from_slice(&self.touch_seq.to_le_bytes());
+            ratchet[40..48].copy_from_slice(
+                &(now
+                    .saturating_duration_since(self.last_secret_rotation)
+                    .as_nanos() as u64)
+                    .to_le_bytes(),
+            );
+            sha3_256(&ratchet)
+        });
+        self.rotate_cookie_secret(next, now);
+        true
     }
 
     fn evict_lru_if_needed(&mut self) {
@@ -320,8 +408,7 @@ impl PeerManager {
                 .peers
                 .values()
                 .filter(|p| {
-                    !p.is_anchor
-                        && p.proved_handshake
+                    p.proved_handshake
                         && p.addr != addr
                         && SubnetBucket::of(&p.addr) == target_bucket
                 })
@@ -389,8 +476,9 @@ impl PeerManager {
 
     /// Admit a message of `class` with CPU/packet `cost` from `addr`.
     ///
-    /// Enforces both the global class ingress bucket and the per-peer class bucket.
-    /// PoW sync messages draw ONLY from PoW budgets; unproved Tx gossip draws ONLY from Tx budgets.
+    /// Atomically verifies BOTH the global class ingress bucket and the per-peer class bucket
+    /// before debiting either, so a single noisy peer rejected by its per-peer bucket can NEVER
+    /// drain `global_pow_budget` or `global_tx_budget` (`P1-5`).
     pub fn admit_message(
         &mut self,
         addr: SocketAddr,
@@ -401,25 +489,35 @@ impl PeerManager {
         if self.is_graylisted(&addr) {
             return false;
         }
-        let global_ok = match class {
-            TrafficClass::PowSync => self.global_pow_budget.try_consume(cost, now),
-            TrafficClass::TxGossip => self.global_tx_budget.try_consume(cost, now),
+        let global_can = match class {
+            TrafficClass::PowSync => self.global_pow_budget.can_afford(cost, now),
+            TrafficClass::TxGossip => self.global_tx_budget.can_afford(cost, now),
         };
-        if !global_ok {
+        if !global_can {
             return false;
         }
         let entry = self.observe(addr, now);
-        match class {
+        let peer_ok = match class {
             TrafficClass::PowSync => entry.pow_budget.try_consume(cost, now),
             TrafficClass::TxGossip => entry.tx_budget.try_consume(cost, now),
+        };
+        if !peer_ok {
+            return false;
         }
+        match class {
+            TrafficClass::PowSync => self.global_pow_budget.debit_unchecked(cost),
+            TrafficClass::TxGossip => self.global_tx_budget.debit_unchecked(cost),
+        }
+        true
     }
 
     /// Ingest one raw UDP packet from `addr`:
     /// - Spoofed/unproved non-`Hello` packets are dropped in `O(1)` BEFORE `admit_message` or
     ///   `peers` insertion (`0` `global_pow_budget` drained, `0` peer eviction, `0` heap allocs).
-    /// - Unproved single-packet `Hello` handshakes use a dedicated `global_hello_budget` and
+    /// - Unproved single-packet `Hello` handshakes use per-`/16` + global `Hello` budgets and
     ///   stateless cookie challenges (`token_for(addr)`) without inserting into `self.peers`.
+    /// - Unauthenticated malformed UDP datagrams are dropped without score penalties so off-path
+    ///   spoofers cannot graylist honest peers (`P1-7`).
     pub fn ingest_udp_packet(
         &mut self,
         addr: SocketAddr,
@@ -430,9 +528,13 @@ impl PeerManager {
             return None;
         }
         let kind = pkt[0];
+        let max_count = max_fragments_for_kind(kind);
+        if max_count == 0 {
+            return None;
+        }
         let index = pkt[5];
         let count = pkt[6];
-        if count == 0 || (count as usize) > MAX_PACKET_COUNT || index >= count {
+        if count == 0 || (count as usize) > max_count || index >= count {
             return None;
         }
         if index + 1 < count && pkt.len() != PACKET_MAX {
@@ -442,9 +544,17 @@ impl PeerManager {
             if kind != b'h' || count != 1 {
                 return None;
             }
-            if self.is_graylisted(&addr) || !self.global_hello_budget.try_consume(1.0, now) {
+            if self.is_graylisted(&addr) {
                 return None;
             }
+            let s_idx = SubnetBucket::of(&addr).slot_index();
+            if !self.subnet_hello_budgets[s_idx].can_afford(1.0, now)
+                || !self.global_hello_budget.can_afford(1.0, now)
+            {
+                return None;
+            }
+            self.subnet_hello_budgets[s_idx].debit_unchecked(1.0);
+            self.global_hello_budget.debit_unchecked(1.0);
             return NetMsg::decode_payload(b'h', &pkt[7..]);
         }
 
@@ -456,7 +566,7 @@ impl PeerManager {
         if !self.admit_message(addr, class, 1.0, now) {
             return None;
         }
-        let decoded = if count == 1 {
+        if count == 1 {
             NetMsg::decode_payload(kind, &pkt[7..])
         } else {
             let entry = self.peers.get_mut(&addr)?;
@@ -466,15 +576,8 @@ impl PeerManager {
             let (akind, owned_payload) = entry
                 .reassembler
                 .get_or_insert_with(PeerReassembler::new)
-                .ingest(pkt, true)?;
+                .ingest_at(pkt, true, now)?;
             NetMsg::decode_payload_owned(akind, owned_payload)
-        };
-        match decoded {
-            Some(msg) => Some(msg),
-            None => {
-                self.penalize(addr, Penalty::InvalidMessage, now);
-                None
-            }
         }
     }
 
@@ -606,28 +709,71 @@ impl<K: std::hash::Hash + Eq> RequestBackoff<K> {
     }
 }
 
-fn validate_mempool_tx_key(chain: &Chain, tx: &Tx) -> Result<Hash, &'static str> {
+/// Structured mempool rejection reason (`P1-8`: separates normal gossip races/capacity limits
+/// from static consensus-bound violations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MempoolReject {
+    MempoolFull,
+    ConflictingLowerFee,
+    AccountCannotPayFee,
+    StaleOrInvalidSignature,
+    ConsensusLimitExceeded,
+    SizeBelowWireBytes,
+}
+
+impl MempoolReject {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MempoolFull => "mempool full",
+            Self::ConflictingLowerFee => "conflicting transaction for account requires higher fee",
+            Self::AccountCannotPayFee => "the account cannot pay the fee",
+            Self::StaleOrInvalidSignature => "the signature is not of the account's key",
+            Self::ConsensusLimitExceeded => "transaction exceeds consensus work or size limit",
+            Self::SizeBelowWireBytes => "size is less than the bytes of the transaction",
+        }
+    }
+
+    pub const fn is_benign_race(self) -> bool {
+        matches!(
+            self,
+            Self::MempoolFull
+                | Self::ConflictingLowerFee
+                | Self::AccountCannotPayFee
+                | Self::StaleOrInvalidSignature
+        )
+    }
+}
+
+impl core::fmt::Display for MempoolReject {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for MempoolReject {}
+
+fn validate_mempool_tx_key(chain: &Chain, tx: &Tx) -> Result<Hash, MempoolReject> {
     if tx.work > BLOCK_WORK || tx.size > BLOCK_SIZE || tx.body.len() >= FILE_MOST {
-        return Err("transaction exceeds consensus work or size limit");
+        return Err(MempoolReject::ConsensusLimitExceeded);
     }
     if tx.size < tx.wire_bytes() {
-        return Err("size is less than the bytes of the transaction");
+        return Err(MempoolReject::SizeBelowWireBytes);
     }
     let Entry::User { key, coin } = chain.entry(tx.from) else {
-        return Err("the account cannot pay the fee");
+        return Err(MempoolReject::AccountCannotPayFee);
     };
     if coin < tx.fees {
-        return Err("the account cannot pay the fee");
+        return Err(MempoolReject::AccountCannotPayFee);
     }
     if !tx.verify_signed(chain.start, chain.level, key) {
-        return Err("the signature is not of the account's key");
+        return Err(MempoolReject::StaleOrInvalidSignature);
     }
     Ok(key)
 }
 
 /// Validate a candidate mempool transaction against static consensus limits and current account
 /// WOTS key/fee balance on `chain`.
-pub fn validate_mempool_tx(chain: &Chain, tx: &Tx) -> Result<Hash, &'static str> {
+pub fn validate_mempool_tx(chain: &Chain, tx: &Tx) -> Result<Hash, MempoolReject> {
     let _ = validate_mempool_tx_key(chain, tx)?;
     Ok(tx.hash())
 }
@@ -750,6 +896,20 @@ impl std::ops::Index<usize> for Mempool {
     }
 }
 
+const MAX_RPC_CONNS: usize = 32;
+const RPC_CONN_DEADLINE: Duration = Duration::from_millis(500);
+
+struct PendingRpcConn {
+    stream: TcpStream,
+    deadline: Instant,
+    buf: Vec<u8>,
+    hdr_end: Option<usize>,
+    method: String,
+    path: String,
+    content_len: usize,
+    sent_continue: bool,
+}
+
 /// Live non-blocking UDP (`:42000`) + HTTP/1.1 RPC (`:8420`) network endpoint.
 pub struct NodeEndpoint {
     pub udp: UdpSocket,
@@ -759,6 +919,7 @@ pub struct NodeEndpoint {
     out_seq: u32,
     out_buf: Vec<u8>,
     tip_backoff: RequestBackoff<Hash>,
+    rpc_conns: Vec<PendingRpcConn>,
 }
 
 impl NodeEndpoint {
@@ -779,6 +940,7 @@ impl NodeEndpoint {
                 Duration::from_millis(250),
                 Duration::from_secs(8),
             ),
+            rpc_conns: Vec::with_capacity(16),
         })
     }
 
@@ -835,7 +997,7 @@ impl NodeEndpoint {
     }
 
     /// Insert a transaction into the mempool with `O(1)` hash deduplication BEFORE WOTS `sign_open`.
-    pub fn submit_mempool_tx(&mut self, chain: &Chain, tx: Tx) -> Result<Hash, &'static str> {
+    pub fn submit_mempool_tx(&mut self, chain: &Chain, tx: Tx) -> Result<Hash, MempoolReject> {
         let tx_hash = tx.hash();
         self.insert_mempool_tx_with_hash(chain, tx, tx_hash)
     }
@@ -845,7 +1007,7 @@ impl NodeEndpoint {
         chain: &Chain,
         tx: Tx,
         tx_hash: Hash,
-    ) -> Result<Hash, &'static str> {
+    ) -> Result<Hash, MempoolReject> {
         // 1. O(1) deduplication BEFORE 275 us WOTS `sign_open`!
         if self.mempool.contains_hash(&tx_hash) {
             return Ok(tx_hash);
@@ -854,7 +1016,7 @@ impl NodeEndpoint {
         let mut replacing_same_sender = false;
         if let Some(existing) = self.mempool.pending_for(&tx.from) {
             if tx.fees <= existing.fees {
-                return Err("conflicting transaction for account requires higher fee");
+                return Err(MempoolReject::ConflictingLowerFee);
             }
             replacing_same_sender = true;
         }
@@ -863,7 +1025,7 @@ impl NodeEndpoint {
         if !replacing_same_sender && self.mempool.len() >= MAX_MEMPOOL_TXS {
             match self.mempool.min_fee_entry() {
                 Some((min_h, min_fee)) if tx.fees > min_fee => evict_hash = Some(min_h),
-                _ => return Err("mempool full"),
+                _ => return Err(MempoolReject::MempoolFull),
             }
         }
         // 4. Full consensus + WOTS verification only for genuinely new candidate Txs.
@@ -876,6 +1038,7 @@ impl NodeEndpoint {
     }
 
     /// Process at most one pending UDP datagram. Returns `Ok(true)` if a datagram was read.
+    /// Disk I/O errors from `store.append_block` are propagated to the caller (`P1-9`).
     pub fn poll_udp_once(
         &mut self,
         chain: &mut Chain,
@@ -886,7 +1049,17 @@ impl NodeEndpoint {
         let mut buf = [0u8; PACKET_MAX + 16];
         let (n, peer) = match self.udp.recv_from(&mut buf) {
             Ok(pair) => pair,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(false);
+            }
             Err(e) => return Err(e),
         };
         let Some(msg) = self.peers.ingest_udp_packet(peer, &buf[..n], now) else {
@@ -902,14 +1075,19 @@ impl NodeEndpoint {
                 ask,
                 who,
             } => {
+                let yours_ok = self.peers.valid_token_for(peer, yours);
                 if start != chain.start || level != chain.level as u64 {
-                    self.peers.penalize(peer, Penalty::ProtocolViolation, now);
+                    // Only penalize if the sender proved live return-path ownership via our
+                    // secret cookie (`P1-7`: prevents off-path wrong-`start` Hello framing!).
+                    if yours_ok {
+                        self.peers.penalize(peer, Penalty::ProtocolViolation, now);
+                    }
                     return Ok(true);
                 }
-                let expected = self.peers.token_for(peer);
-                if yours == expected && mine != 0 {
+                if yours_ok && mine != 0 {
                     self.peers.mark_handshake_proved(peer, mine, now);
                 }
+                let expected = self.peers.token_for(peer);
                 let proved = self.peers.is_handshake_proved(&peer);
                 if ask != 0 && mine != 0 {
                     let reply = NetMsg::Hello {
@@ -948,10 +1126,10 @@ impl NodeEndpoint {
                         }
                     }
                     NetMsg::Get { yours, hashes } => {
-                        if yours == self.peers.token_for(peer) {
+                        if self.peers.valid_token_for(peer, yours) {
                             for h in hashes.into_iter().take(8) {
                                 if let Some(&idx) = chain.index.get(&h) {
-                                    if !chain.links[idx].bad {
+                                    if !chain.links[idx].bad && chain.verify_link_applied(idx) {
                                         let blk = NetMsg::Block {
                                             raw: chain.links[idx].raw.clone(),
                                         };
@@ -973,13 +1151,10 @@ impl NodeEndpoint {
                         }
                     }
                     NetMsg::Tx { raw } => {
-                        match Tx::decode_exact(&raw) {
-                            Some((tx, tx_hash)) => {
-                                if self.insert_mempool_tx_with_hash(chain, tx, tx_hash).is_err() {
-                                    self.peers.penalize(peer, Penalty::InvalidMessage, now);
-                                }
-                            }
-                            None => self.peers.penalize(peer, Penalty::InvalidMessage, now),
+                        // Unauthenticated UDP `Tx` datagrams carry neither a cookie token nor PoW:
+                        // never penalize `peer` on malformed/stale/full-mempool `Tx` (`P1-7` & `P1-8`).
+                        if let Some((tx, tx_hash)) = Tx::decode_exact(&raw) {
+                            let _ = self.insert_mempool_tx_with_hash(chain, tx, tx_hash);
                         }
                     }
                     NetMsg::Next { .. } | NetMsg::Heads { .. } | NetMsg::Hello { .. } => {}
@@ -1003,7 +1178,9 @@ impl NodeEndpoint {
             (AddResult::Took, Some(idx)) => {
                 let bhash = chain.links[idx].hash;
                 self.tip_backoff.clear(&bhash);
-                if chain.links[idx].bad {
+                // Verify WOTS + execution even on lower-work side-fork blocks BEFORE rewarding,
+                // persisting to `blocks.log`, or serving on `Get` (`P0-2`)!
+                if chain.links[idx].bad || !chain.verify_link_applied(idx) {
                     self.peers.penalize(peer, Penalty::InvalidMessage, now);
                 } else {
                     self.peers.reward_pow_delivery(peer, now);
@@ -1015,32 +1192,75 @@ impl NodeEndpoint {
                     }
                 }
             }
-            (AddResult::Took, None) | (AddResult::Void, _) => {
-                self.peers.penalize(peer, Penalty::InvalidMessage, now);
-            }
-            (AddResult::Have | AddResult::Lone | AddResult::Soon, _) => {}
+            // Do not penalize on 0-PoW `Void` datagrams (prevents off-path 8-byte `b'b'` framing, `P1-7`).
+            (AddResult::Took, None)
+            | (AddResult::Void, _)
+            | (AddResult::Have | AddResult::Lone | AddResult::Soon, _) => {}
         }
         Ok(())
     }
 
-    /// Accept and serve at most one HTTP/1.1 RPC connection (`GET /head`, `POST /tx`).
+    /// Non-blocking HTTP/1.1 RPC poll (`GET /head`, `POST /tx`, `Expect: 100-continue`).
+    ///
+    /// Advances all in-flight RPC connections without blocking UDP P2P sync (`0 ms` stall under
+    /// slowloris, `P1-9`), enforcing a strict `500 ms` total per-connection deadline.
+    /// Returns `Ok(true)` when at least one HTTP request finished (served or rejected/timed out).
     pub fn poll_rpc_once(&mut self, chain: &Chain) -> io::Result<bool> {
-        let (mut stream, _) = match self.rpc.accept() {
-            Ok(pair) => pair,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        let deadline = Instant::now() + Duration::from_millis(500);
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-        stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+        let now = Instant::now();
+        while self.rpc_conns.len() < MAX_RPC_CONNS {
+            match self.rpc.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(true)?;
+                    self.rpc_conns.push(PendingRpcConn {
+                        stream,
+                        deadline: now + RPC_CONN_DEADLINE,
+                        buf: Vec::with_capacity(2048),
+                        hdr_end: None,
+                        method: String::new(),
+                        path: String::new(),
+                        content_len: 0,
+                        sent_continue: false,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
 
-        let Some((method, path, body)) = read_http_request(&mut stream, deadline) else {
-            let _ = write_http_json(&mut stream, 400, "Bad Request", r#"{"ok":false,"error":"malformed http request"}"#);
-            return Ok(true);
-        };
+        let mut completed_any = false;
+        let mut i = 0usize;
+        while i < self.rpc_conns.len() {
+            let tick_now = Instant::now();
+            match step_rpc_conn(&mut self.rpc_conns[i], tick_now) {
+                RpcStep::Pending => {
+                    i += 1;
+                }
+                RpcStep::Reject { code, status, msg } => {
+                    let mut conn = self.rpc_conns.swap_remove(i);
+                    let json = format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg));
+                    let _ = write_http_json(&mut conn.stream, code, status, &json);
+                    completed_any = true;
+                }
+                RpcStep::Ready { method, path, body } => {
+                    let mut conn = self.rpc_conns.swap_remove(i);
+                    self.serve_http_request(&mut conn.stream, chain, &method, &path, body);
+                    completed_any = true;
+                }
+            }
+        }
+        Ok(completed_any)
+    }
 
-        match (method.as_str(), path.as_str()) {
+    fn serve_http_request(
+        &mut self,
+        stream: &mut TcpStream,
+        chain: &Chain,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+    ) {
+        match (method, path) {
             ("GET", "/head") => {
                 let json = format!(
                     "{{\"height\":{},\"best_hash\":\"{}\",\"state_root\":\"{}\",\"receipt_tip\":\"{}\",\"mempool_len\":{}}}",
@@ -1050,7 +1270,7 @@ impl NodeEndpoint {
                     hex_encode(&chain.receipt_chain_tip()),
                     self.mempool.len()
                 );
-                let _ = write_http_json(&mut stream, 200, "OK", &json);
+                let _ = write_http_json(stream, 200, "OK", &json);
             }
             ("POST", "/tx") => {
                 let raw_opt = if let Ok(s) = std::str::from_utf8(&body) {
@@ -1066,7 +1286,7 @@ impl NodeEndpoint {
                 match raw_opt.and_then(|raw| Tx::decode_exact(&raw)) {
                     None => {
                         let _ = write_http_json(
-                            &mut stream,
+                            stream,
                             400,
                             "Bad Request",
                             r#"{"ok":false,"error":"invalid tx wire encoding"}"#,
@@ -1078,27 +1298,248 @@ impl NodeEndpoint {
                                 "{{\"ok\":true,\"tx_hash\":\"{}\"}}",
                                 hex_encode(&tx_hash)
                             );
-                            let _ = write_http_json(&mut stream, 200, "OK", &json);
+                            let _ = write_http_json(stream, 200, "OK", &json);
                         }
                         Err(reason) => {
-                            let escaped = json_escape(reason);
+                            let escaped = json_escape(reason.as_str());
                             let json = format!("{{\"ok\":false,\"error\":\"{escaped}\"}}");
-                            let _ = write_http_json(&mut stream, 400, "Bad Request", &json);
+                            let _ = write_http_json(stream, 400, "Bad Request", &json);
                         }
                     },
                 }
             }
             _ => {
                 let _ = write_http_json(
-                    &mut stream,
+                    stream,
                     404,
                     "Not Found",
                     r#"{"ok":false,"error":"not found"}"#,
                 );
             }
         }
-        Ok(true)
     }
+}
+
+enum RpcStep {
+    Pending,
+    Reject {
+        code: u16,
+        status: &'static str,
+        msg: &'static str,
+    },
+    Ready {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+    },
+}
+
+enum ParsedHeaders {
+    Ok {
+        method: String,
+        path: String,
+        content_len: usize,
+        expect_continue: bool,
+    },
+    Reject {
+        code: u16,
+        status: &'static str,
+        msg: &'static str,
+    },
+}
+
+fn parse_http_headers(hdr_bytes: &[u8]) -> ParsedHeaders {
+    let Ok(hdr_str) = std::str::from_utf8(hdr_bytes) else {
+        return ParsedHeaders::Reject {
+            code: 400,
+            status: "Bad Request",
+            msg: "malformed http request",
+        };
+    };
+    let mut lines = hdr_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return ParsedHeaders::Reject {
+            code: 400,
+            status: "Bad Request",
+            msg: "malformed http request",
+        };
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(path), Some(_version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return ParsedHeaders::Reject {
+            code: 400,
+            status: "Bad Request",
+            msg: "malformed http request",
+        };
+    };
+    if parts.next().is_some() {
+        return ParsedHeaders::Reject {
+            code: 400,
+            status: "Bad Request",
+            msg: "malformed http request",
+        };
+    }
+
+    let mut seen_content_len: Option<usize> = None;
+    let mut expect_continue = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return ParsedHeaders::Reject {
+                code: 400,
+                status: "Bad Request",
+                msg: "malformed http header",
+            };
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return ParsedHeaders::Reject {
+                code: 501,
+                status: "Not Implemented",
+                msg: "transfer-encoding not supported",
+            };
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            if seen_content_len.is_some() {
+                return ParsedHeaders::Reject {
+                    code: 400,
+                    status: "Bad Request",
+                    msg: "duplicate content-length",
+                };
+            }
+            let Ok(cl) = val.parse::<usize>() else {
+                return ParsedHeaders::Reject {
+                    code: 400,
+                    status: "Bad Request",
+                    msg: "invalid content-length",
+                };
+            };
+            if cl > 65_536 {
+                return ParsedHeaders::Reject {
+                    code: 400,
+                    status: "Bad Request",
+                    msg: "payload too large",
+                };
+            }
+            seen_content_len = Some(cl);
+        } else if key.eq_ignore_ascii_case("expect") {
+            if val.eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            } else {
+                return ParsedHeaders::Reject {
+                    code: 417,
+                    status: "Expectation Failed",
+                    msg: "unsupported expect header",
+                };
+            }
+        }
+    }
+
+    ParsedHeaders::Ok {
+        method: method.to_string(),
+        path: path.to_string(),
+        content_len: seen_content_len.unwrap_or(0),
+        expect_continue,
+    }
+}
+
+fn step_rpc_conn(conn: &mut PendingRpcConn, now: Instant) -> RpcStep {
+    let mut chunk = [0u8; 2048];
+    let mut eof = false;
+
+    loop {
+        let max_total = match conn.hdr_end {
+            Some(he) => he + 4 + conn.content_len,
+            None => 8192 + 65_536,
+        };
+        if conn.buf.len() >= max_total {
+            break;
+        }
+        let want = (max_total - conn.buf.len()).min(chunk.len());
+        match conn.stream.read(&mut chunk[..want]) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => conn.buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return RpcStep::Reject {
+                    code: 400,
+                    status: "Bad Request",
+                    msg: "malformed http request",
+                };
+            }
+        }
+    }
+
+    if conn.hdr_end.is_none() {
+        let search_limit = conn.buf.len().min(8192);
+        if let Some(he) = conn.buf[..search_limit]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            match parse_http_headers(&conn.buf[..he]) {
+                ParsedHeaders::Reject { code, status, msg } => {
+                    return RpcStep::Reject { code, status, msg };
+                }
+                ParsedHeaders::Ok {
+                    method,
+                    path,
+                    content_len,
+                    expect_continue,
+                } => {
+                    conn.hdr_end = Some(he);
+                    conn.method = method;
+                    conn.path = path;
+                    conn.content_len = content_len;
+                    if expect_continue
+                        && !conn.sent_continue
+                        && conn.buf.len() < he + 4 + content_len
+                    {
+                        conn.sent_continue = true;
+                        let _ = write_nonblocking_bounded(
+                            &mut conn.stream,
+                            b"HTTP/1.1 100 Continue\r\n\r\n",
+                            Duration::from_millis(25),
+                        );
+                    }
+                }
+            }
+        } else if conn.buf.len() >= 8192 {
+            return RpcStep::Reject {
+                code: 400,
+                status: "Bad Request",
+                msg: "malformed http request",
+            };
+        }
+    }
+
+    if let Some(he) = conn.hdr_end {
+        let body_start = he + 4;
+        let needed_end = body_start + conn.content_len;
+        if conn.buf.len() >= needed_end {
+            let body = conn.buf[body_start..needed_end].to_vec();
+            let method = std::mem::take(&mut conn.method);
+            let path = std::mem::take(&mut conn.path);
+            return RpcStep::Ready { method, path, body };
+        }
+    }
+
+    if eof || now >= conn.deadline {
+        return RpcStep::Reject {
+            code: 400,
+            status: "Bad Request",
+            msg: "malformed http request",
+        };
+    }
+
+    RpcStep::Pending
 }
 
 /// Escape a string for safe inclusion inside a JSON string literal (`\\`, `"`, `\n`, `\r`, `\t`,
@@ -1125,75 +1566,33 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
-fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Option<(String, String, Vec<u8>)> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 1024];
-    let mut scan_from = 0usize;
-    let hdr_end = loop {
-        if buf.len() >= 4 {
-            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-                break scan_from + rel;
+fn write_nonblocking_bounded(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    max_wait: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + max_wait;
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "http rpc socket closed on write",
+                ));
             }
-            scan_from = buf.len() - 3;
-        }
-        if buf.len() >= 8192 {
-            return None;
-        }
-        let rem = deadline.checked_duration_since(Instant::now())?;
-        if rem.is_zero() {
-            return None;
-        }
-        stream.set_read_timeout(Some(rem)).ok()?;
-        let n = match stream.read(&mut chunk) {
-            Ok(0) => return None,
-            Ok(n) => n,
+            Ok(n) => data = &data[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-        buf.extend_from_slice(&chunk[..n]);
-    };
-
-    let hdr_str = std::str::from_utf8(&buf[..hdr_end]).ok()?;
-    let mut lines = hdr_str.split("\r\n");
-    let req_line = lines.next()?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let path = parts.next()?.to_string();
-
-    let mut content_len = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().ok()?;
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_micros(200));
             }
+            Err(e) => return Err(e),
         }
     }
-    if content_len > 65_536 {
-        return None;
-    }
-
-    let body_start = hdr_end.checked_add(4)?;
-    let already = buf.len().checked_sub(body_start)?;
-    let initial_take = already.min(content_len);
-    let initial_end = body_start.checked_add(initial_take)?;
-    let mut body = Vec::with_capacity(content_len.min(4096));
-    body.extend_from_slice(&buf[body_start..initial_end]);
-    while body.len() < content_len {
-        let rem = deadline.checked_duration_since(Instant::now())?;
-        if rem.is_zero() {
-            return None;
-        }
-        stream.set_read_timeout(Some(rem)).ok()?;
-        let want = (content_len - body.len()).min(chunk.len());
-        let n = match stream.read(&mut chunk[..want]) {
-            Ok(0) => return None,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-        body.extend_from_slice(&chunk[..n]);
-    }
-    Some((method, path, body))
+    let _ = stream.flush();
+    Ok(())
 }
 
 fn write_http_json(stream: &mut TcpStream, code: u16, status: &str, body: &str) -> io::Result<()> {
@@ -1201,6 +1600,5 @@ fn write_http_json(stream: &mut TcpStream, code: u16, status: &str, body: &str) 
         "HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()
+    write_nonblocking_bounded(stream, resp.as_bytes(), Duration::from_millis(50))
 }

@@ -555,6 +555,7 @@ impl<'a> Parser<'a> {
                 }
                 b'(' => {
                     self.pos += 1;
+                    self.skip();
                     conts.push(AstCont::TupOpen {
                         elem_start_line: self.cur_line,
                     });
@@ -568,6 +569,7 @@ impl<'a> Parser<'a> {
                         (d.alias_type != 0, d.alias_type == 0 && d.arg_type == 0)
                     };
                     if self.take("(") {
+                        self.skip();
                         conts.push(AstCont::CallOpen {
                             call_line: line,
                             target: CallTarget::Book(idx),
@@ -624,6 +626,7 @@ impl<'a> Parser<'a> {
                     if let Some(&var_idx) = self.vars_in_scope.get(&name) {
                         self.alloc_term_line(line, TermKind::Var { var_idx })
                     } else if self.take("(") {
+                        self.skip();
                         let fid = self.get_or_reserve_fun(&name);
                         conts.push(AstCont::CallOpen {
                             call_line: line,
@@ -704,6 +707,7 @@ impl<'a> Parser<'a> {
                                 self.alloc_term_line(call_line, TermKind::Cal { target, arg: val });
                         } else {
                             self.need(",")?;
+                            self.skip();
                             let next_start = self.cur_line;
                             conts.push(AstCont::CallOpen {
                                 call_line,
@@ -759,6 +763,7 @@ impl<'a> Parser<'a> {
                             }
                         } else {
                             self.need(",")?;
+                            self.skip();
                             let next_start = self.cur_line;
                             conts.push(AstCont::TupLhs {
                                 pair_line,
@@ -972,11 +977,13 @@ pub fn book_load_bytes_with_mode(
         Ok(loaded) => {
             let added = book.defs.len() as u32 - mark.defs;
             if added > 0 {
+                let types_end = book.types.len() as u32;
                 book.files.push(BookFile {
                     text: loaded.text.clone(),
                     byte_len: loaded.byte_len,
                     book_start: mark.defs,
                     types_start: mark.types,
+                    types_end,
                     parsed: loaded,
                 });
             } else {

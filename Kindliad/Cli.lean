@@ -5,21 +5,24 @@ import Kindliad
 
 Generates locked TSV test vectors over stdout for differential verification against the Rust
 reference interpreter and native JIT (`diff_against_lean.rs`):
-- **Format A (`EVAL`)**: 49 typechecked (`checkDefs` + `checkDef` + `HasTy`) NanoBend evaluation
+- **Format A (`EVAL`)**: 55 typechecked (`checkDefs` + `checkDef` + `HasTy`) NanoBend evaluation
   vectors covering all 13 `U64` operations and wrap/zero/shift-64 edge cases, path linearity and
   `λ+` dynamic use charges, kept cell reads (`2^7`), `Mat` erasing vs opening arms on boxed `U64`,
   sign-row overflow (`> 20` over pairs, `> 40` over `$`), `μ`-list recursion, `D3` intra-file `μ`
-  unrolling, `D6` local-vs-Book call provenance equivalence, `D1`/`Far` exact `2^18` window
+  unrolling, `D6` local-vs-Book call provenance equivalence, multi-statement `Defn` books with `μ`
+  and cross-file `H = @0` / `T = S` alias sharing, post-order `Inj`/`Tup`/`Opr` and `λ+` 1st-use-free
+  work-timing (`f1..f4`), `D1`/`Far` exact `2^18` window
   boundary, `1024`-cell hot-page reuse, `257`-page FIFO ring thrashing where `coldLeft < workLeft`
   clamps remaining work, `no_arm`, and `out_of_work` (step, kept-read, and cold-read exhaustion).
-- **Format B (`TX_RESET` / `TX`)**: 8 end-to-end Winternitz-signed wire transactions (with ground
+- **Format B (`TX_RESET` / `TX`)**: 10 end-to-end Winternitz-signed wire transactions (with ground
   `byteSum == 4080` salt) executed through `Ledger.applyTxDetailed (Spec.nanoBendVmRuntime fe)`,
   covering contract `Defn` + `Inst`, multi-call cross-invocation `FarState` cold reads (`> 2^18`
   fresh cells born between two calls to the same contract in one `Tx`), mid-transaction `Defn` OOM
   atomic rollback, `Hash` action execution + 4-limb digest verification, `Send` to an unallocated
   address (`+10` trie cells), `Inst` inheriting a prefunded user account's balance, `.busy`
-  self-reentrancy rejection + `Book`/map rollback, and insufficient-coin `Send` rollback after a
-  state write.
+  self-reentrancy rejection + `Book`/map rollback, insufficient-coin `Send` rollback after a
+  state write, nested unguarded `μ X. (μ Y. X) | ⊤` `Defn` rejection, and multi-statement `Defn`
+  with `μ` + cross-file `H = @0` / `T = S` alias sharing.
 -/
 
 namespace Kindliad.Cli
@@ -365,7 +368,55 @@ def evalCorpus : List EvalCase := [
       "thrash : U64 & L → U64 = λ! λ+r. λxs. t_step(([r == 0], (r, xs)));\n" ++
       "run_all : L & U64 → U64 = λ! λxs. λ-pad. thrash((95, xs));\n" ++
       "f : U64 → U64 = λr0. run_all((p_loop((257, -$)), churn([262150 + r0])));"
-    arg := .u64 0, fuel := 6000000 }
+    arg := .u64 0, fuel := 6000000 },
+
+  -- 8. Multi-statement `Defn` book with `μ`, cross-file `H = @0` / `T = S` aliases, and `f1..f4` work timing (6 cases)
+  { name := "defn_mu_list_book_call"
+    bookSrc? := some
+      ("L = μ X. ⊤ | (U64 & X);\n" ++
+       "f : L → L = λx. x;\n")
+    bodySrc :=
+      "tail_sum : @3 → U64 = λ{ -: λ$ 0; +: λ! λh. λt. [h + tail_sum(@4(t))] };\n" ++
+      "run : U64 → U64 = λ+x. tail_sum(@4(+(x, +([x + 1], -$))));"
+    arg := .u64 20, fuel := 500 },
+  { name := "cross_file_alias_hash_and_chain"
+    bookSrc? := some
+      ("H = @0;\n" ++
+       "S = ⊤ | ⊤;\n" ++
+       "T = S;\n" ++
+       "id_h : H → @0 = λx. x;\n" ++
+       "id_st : S → T = λx. x;\n")
+    bodySrc :=
+      "use_h : @0 → @3 = λx. x;\n" ++
+      "use_st : @4 → @5 = λx. x;\n" ++
+      "fst_h : @3 → U64 = λ! λa. λ-r. a;\n" ++
+      "chk : @5 & U64 → U64 = λ! λ{ -: λ$ λn. n; +: λ$ λn. [n + 1] };\n" ++
+      "run : U64 → U64 = λx. chk((use_st(@7(-$)), fst_h(use_h(@6((x, (1, (2, 3))))))));"
+    arg := .u64 41, fuel := 500 },
+  { name := "work_timing_f1_inj_fail"
+    bodySrc :=
+      "empty_mat : ⊤ | ⊤ → U64 = λ{ +: λ$ 0 };\n" ++
+      "fail : U64 → U64 = λ-x. empty_mat(-$);\n" ++
+      "f1 : U64 → U64 | ⊤ = λx. -(fail(x));"
+    arg := .u64 7, fuel := 6 },
+  { name := "work_timing_f2_tup_fail"
+    bodySrc :=
+      "empty_mat : ⊤ | ⊤ → U64 = λ{ +: λ$ 0 };\n" ++
+      "fail : U64 → U64 = λ-x. empty_mat(-$);\n" ++
+      "f2 : U64 → U64 & U64 = λx. (fail(x), 0);"
+    arg := .u64 7, fuel := 6 },
+  { name := "work_timing_f3_opr_fail"
+    bodySrc :=
+      "empty_mat : ⊤ | ⊤ → U64 = λ{ +: λ$ 0 };\n" ++
+      "fail : U64 → U64 = λ-x. empty_mat(-$);\n" ++
+      "f3 : U64 → U64 = λx. [fail(x) + 1];"
+    arg := .u64 7, fuel := 6 },
+  { name := "work_timing_f4_many_var_fail"
+    bodySrc :=
+      "empty_mat : ⊤ | ⊤ → U64 = λ{ +: λ$ 0 };\n" ++
+      "fail : U64 → U64 = λ-x. empty_mat(-$);\n" ++
+      "f4 : U64 → U64 & U64 = λ+x. (fail(x), x);"
+    arg := .u64 7, fuel := 6 }
 ]
 
 def runEvalCase (c : EvalCase) : IO String := do
@@ -705,11 +756,77 @@ def emitTxSuite : IO (List String) := do
       s8.map.get unallocatedAddr != some (.account unallocatedAddr 25000) then
     throw (IO.userError "tx_send_insufficient_coin_rejected failed atomic Step-2 rollback")
 
-  return [resetLine, tx1Line, tx2Line, tx3Line, tx4Line, tx5Line, tx6Line, tx7Line, tx8Line]
+  let secret9 := Crypto.sha3_256 "kindliad-diff-seed-9".toUTF8
+  let key9 := Crypto.pubkeySha3 secret9
+  let secret10 := Crypto.sha3_256 "kindliad-diff-seed-10".toUTF8
+  let key10 := Crypto.pubkeySha3 secret10
+
+  -- Tx 9: Attempts `Defn` with nested unguarded `T = μ X. (μ Y. X) | ⊤;` -> rejected (`body_ok = false`)
+  let badMuDefnExpr := renderDataExpr (strToCodeWords "T = μ X. (μ Y. X) | ⊤;\nf : T → T = λx. x;\n")
+  let tx9BodySrc :=
+    "B = ⊤ | ⊤;\n" ++
+    "main : B & (@0 & (U64 & (U64 & @1))) → (B & @1) | (@2 & B) =\n" ++
+    "  λ! λ{\n" ++
+    s!"    -: λ$ λ-rest. +(-{badMuDefnExpr}, +$);\n" ++
+    "    +: λ$ λ-rest. -( +$, -$ )\n" ++
+    "  };\n"
+  let tx9Unsigned : Ledger.Tx := {
+    fromAddr := seedAddr
+    nextKey  := key9
+    fees     := 500
+    work     := 200000
+    size     := 4096
+    salt     := 0
+    body     := tx9BodySrc.toUTF8
+    sign     := default
+  }
+  let tx9 ← grindAndSignTx start level secret8 tx9Unsigned
+  let (out9, tx9Line) ←
+    runAndFormatTx rt "tx_nested_unguarded_mu_defn_rejected" start level height s8 tx9
+  let s9 := out9.state
+  if out9.bodyOk || out9.workLeft != 0 || out9.codeCells != 0 || s9.book.size != s8.book.size then
+    throw (IO.userError "tx_nested_unguarded_mu_defn_rejected failed to reject unguarded nested mu")
+
+  -- Tx 10: Loads `Defn` #1 (`@6 L = μ X. ⊤ | (U64 & X)`, `@7 f : L → L`, `@8 H = @0`, `@9 S = ⊤ | ⊤`,
+  -- `@10 T = S`) followed by `Defn` #2 consuming `@6..@10` across files -> `body_ok = true`!
+  let defn1Expr := renderDataExpr (strToCodeWords
+    "L = μ X. ⊤ | (U64 & X);\nf : L → L = λx. x;\nH = @0;\nS = ⊤ | ⊤;\nT = S;\n")
+  let defn2Expr := renderDataExpr (strToCodeWords
+    "tail : @6 → @6 = λ{ -: λ$ -$; +: λ! λ-h. λt. @7(t) };\nidH : @8 → @0 = λx. x;\nidST : @9 → @10 = λx. x;\n")
+  let tx10BodySrc :=
+    "B = ⊤ | (⊤ | ⊤);\n" ++
+    "main : B & (@0 & (U64 & (U64 & @1))) → (B & @1) | (@2 & B) =\n" ++
+    "  λ! λ{\n" ++
+    s!"    -: λ$ λ-rest. +(-{defn1Expr}, +(-$));\n" ++
+    "    +: λ{\n" ++
+    s!"      -: λ$ λ-rest. +(-{defn2Expr}, +(+$));\n" ++
+    "      +: λ$ λ-rest. -(+(+$), -$)\n" ++
+    "    }\n" ++
+    "  };\n"
+  let tx10Unsigned : Ledger.Tx := {
+    fromAddr := seedAddr
+    nextKey  := key10
+    fees     := 1000
+    work     := 500000
+    size     := 8192
+    salt     := 0
+    body     := tx10BodySrc.toUTF8
+    sign     := default
+  }
+  let tx10 ← grindAndSignTx start level secret9 tx10Unsigned
+  let (out10, tx10Line) ←
+    runAndFormatTx rt "tx_defn_mu_and_alias_sharing" start level height s9 tx10
+  let s10 := out10.state
+  if !out10.bodyOk || s10.book.size != 14 then
+    throw (IO.userError "tx_defn_mu_and_alias_sharing failed expected Book advancement to 14 entries")
+
+  return [resetLine, tx1Line, tx2Line, tx3Line, tx4Line, tx5Line, tx6Line, tx7Line, tx8Line, tx9Line, tx10Line]
 
 end Kindliad.Cli
 
 def main : IO Unit := do
+  if (Kindliad.NanoBend.loadEvalCase none "T = μ X. (μ Y. X) | ⊤;\nf : U64 → U64 = λx. x;\n").isSome then
+    throw (IO.userError "regression check failed: loadEvalCase accepted nested unguarded mu")
   for c in Kindliad.Cli.evalCorpus do
     let line ← Kindliad.Cli.runEvalCase c
     IO.println line

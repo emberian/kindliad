@@ -50,29 +50,84 @@ def bookDefs (b : State.Book) : Array Def :=
 
 /-- Extract the `TyTable` view of `b : State.Book` for `shapeForm` and `tyEq` checks. -/
 def bookTyTable (b : State.Book) : TyTable :=
-  b.entries.mapIdx fun idx entry =>
-    match entry with
-    | .ty t _ => .bookDef idx t
-    | .fn _ _ => .bookDef idx .bot
+  b.tyPool
 
-@[simp] theorem size_bookTyTable (b : State.Book) : (bookTyTable b).size = b.entries.size := by
-  simp [bookTyTable]
+@[simp] theorem size_bookTyTable (b : State.Book) : (bookTyTable b).size = b.tyPool.size := rfl
 
 theorem bookTyTable_hasGenesis {b : State.Book} (hb : b.HasGenesis) :
     (bookTyTable b)[0]? = some (.bookDef 0 State.genesisHashTy) ∧
     (bookTyTable b)[1]? = some (.bookDef 1 State.genesisDataTy) ∧
-    (bookTyTable b)[2]? = some (.bookDef 2 State.genesisActnTy) := by
-  have hsz := hb.size_ge_three
-  obtain ⟨h0, h1, h2⟩ := hb
-  have hget : ∀ (i : Nat) (hi : i < b.entries.size) (t : Ty),
-      b.entries[i]? = some (.ty t 0) → (bookTyTable b)[i]? = some (.bookDef i t) := by
-    intro i hi t hent
-    rw [Array.getElem?_eq_getElem hi] at hent
-    injection hent with hent
-    unfold bookTyTable
-    rw [Array.getElem?_eq_getElem (by simp [hi]), Array.getElem_mapIdx]
-    simp [hent]
-  exact ⟨hget 0 (by omega) _ h0, hget 1 (by omega) _ h1, hget 2 (by omega) _ h2⟩
+    (bookTyTable b)[2]? = some (.bookDef 2 State.genesisActnTy) :=
+  ⟨hb.2.2.2.1, hb.2.2.2.2.1, hb.2.2.2.2.2⟩
+
+/-- Reconstruct file `fIdx`'s intra-file `TyTable` view over `b.tyPool`, unsealing slots
+`[bf.firstTySlot, bf.firstTySlot + bf.tySlotCount)` back to `.localDef` (`type_own` in
+`clang/nanobend.c:1341` and `check.rs:49-55`; Genesis file `0` stays nominal). -/
+def bookTyTableForFile (b : State.Book) (fIdx : Nat) : TyTable :=
+  if fIdx == 0 then b.tyPool
+  else
+    match b.files[fIdx]? with
+    | none => b.tyPool
+    | some bf =>
+      b.tyPool.mapIdx fun j entry =>
+        if bf.firstTySlot ≤ j && j < bf.firstTySlot + bf.tySlotCount then
+          .localDef entry.body
+        else
+          entry
+
+/-- Seal newly allocated file-local type slots `j ≥ poolBase` into cross-file nominal `.bookDef j`
+entries after intra-file checking completes (`L.types_from` advance in `clang/nanobend.c`). -/
+def sealPoolFrom (poolBase : Nat) (tbl : TyTable) : TyTable :=
+  tbl.mapIdx fun j entry =>
+    if j < poolBase then entry
+    else match entry with
+      | .localDef body => .bookDef j body
+      | .bookDef bid body => .bookDef bid body
+
+@[simp] theorem size_sealPoolFrom (poolBase : Nat) (tbl : TyTable) :
+    (sealPoolFrom poolBase tbl).size = tbl.size := by
+  simp [sealPoolFrom]
+
+private theorem getElem?_sealPoolFrom_body (poolBase : Nat) (tbl : TyTable) (i : Nat) :
+    ((sealPoolFrom poolBase tbl)[i]?).map TyDef.body = (tbl[i]?).map TyDef.body := by
+  by_cases hi : i < tbl.size
+  · have hi' : i < (sealPoolFrom poolBase tbl).size := by simpa using hi
+    rw [Array.getElem?_eq_getElem hi, Array.getElem?_eq_getElem hi']
+    simp only [sealPoolFrom, Array.getElem_mapIdx, Option.map_some]
+    split
+    · rfl
+    · cases tbl[i] <;> rfl
+  · have hi' : ¬ i < (sealPoolFrom poolBase tbl).size := by simpa using hi
+    rw [Array.getElem?_eq_none (Nat.le_of_not_lt hi),
+        Array.getElem?_eq_none (Nat.le_of_not_lt hi')]
+
+private theorem chaseShape_sealPoolFrom (poolBase : Nat) (tbl : TyTable) :
+    ∀ (k : Nat) (t : Ty), chaseShape (sealPoolFrom poolBase tbl) k t = chaseShape tbl k t
+  | 0, _ => rfl
+  | _ + 1, .bot | _ + 1, .top | _ + 1, .u64 | _ + 1, .sum _ _ | _ + 1, .and _ _ => rfl
+  | k + 1, .ref i => by
+    simp only [chaseShape]
+    have hb := getElem?_sealPoolFrom_body poolBase tbl i
+    cases hs : (sealPoolFrom poolBase tbl)[i]? with
+    | none =>
+      cases ht : tbl[i]? with
+      | none => rfl
+      | some _ => rw [hs, ht] at hb; cases hb
+    | some d1 =>
+      cases ht : tbl[i]? with
+      | none => rw [hs, ht] at hb; cases hb
+      | some d2 =>
+        rw [hs, ht] at hb
+        injection hb with hb_eq
+        dsimp only
+        rw [hb_eq]
+        exact chaseShape_sealPoolFrom poolBase tbl k _
+
+theorem shapeForm_sealPoolFrom (poolBase : Nat) (tbl : TyTable) (t : Ty) :
+    shapeForm (sealPoolFrom poolBase tbl) t = shapeForm tbl t := by
+  unfold shapeForm
+  rw [size_sealPoolFrom]
+  exact chaseShape_sealPoolFrom poolBase tbl (tbl.size + 1) t
 
 /-! ## §2. Exact NanoBend UTF-8 Stream Lexer (`SPEC.md` §6) -/
 
@@ -309,7 +364,7 @@ private def parseTypeAtom : Nat → Array BookEntryDesc → ParseState → List 
       let s3 ← takeBytes s2 [46] -- '.'
       let slot := st.tbl.size
       let st1 : ParseState := { st with
-        tbl := st.tbl.push (.localDef .bot)
+        tbl := st.tbl.push (.localDef (.ref slot))
         typeMarks := st.typeMarks + 1
         aliases := (name, .ref slot) :: st.aliases
       }
@@ -529,13 +584,30 @@ private def parseItemsLoop : Nat → Nat → Bool → Array BookEntryDesc →
         else do
           let (ty, st1, s3) ← parseType subFuel bookDescs st s2
           let s4 ← takeBytes s3 [59] -- ';'
-          let slot := st1.tbl.size
-          let st2 : ParseState := { st1 with
-            tbl := st1.tbl.push (.localDef ty)
-            aliases := (name, .ref slot) :: st1.aliases
-          }
-          parseItemsLoop fuel subFuel alignBookSlots bookDescs
-            (.tyAlias name slot ty :: acc) lastFun? st2 s4
+          bif alignBookSlots then
+            match ty with
+            | .ref j =>
+              let st2 : ParseState := { st1 with
+                aliases := (name, .ref j) :: st1.aliases
+              }
+              parseItemsLoop fuel subFuel alignBookSlots bookDescs
+                (.tyAlias name j (.ref j) :: acc) lastFun? st2 s4
+            | _ =>
+              let slot := st1.tbl.size
+              let st2 : ParseState := { st1 with
+                tbl := st1.tbl.push (.localDef ty)
+                aliases := (name, .ref slot) :: st1.aliases
+              }
+              parseItemsLoop fuel subFuel alignBookSlots bookDescs
+                (.tyAlias name slot (.ref slot) :: acc) lastFun? st2 s4
+          else
+            let slot := st1.tbl.size
+            let st2 : ParseState := { st1 with
+              tbl := st1.tbl.push (.localDef ty)
+              aliases := (name, .ref slot) :: st1.aliases
+            }
+            parseItemsLoop fuel subFuel alignBookSlots bookDescs
+              (.tyAlias name slot ty :: acc) lastFun? st2 s4
       else do
         let s2 ← takeBytes s1 [58] -- ':'
         let (fid, st0) := getOrReserveFun st name
@@ -554,12 +626,10 @@ private def parseItemsLoop : Nat → Nat → Bool → Array BookEntryDesc →
           let s5 ← takeBytes s4 [61] -- '='
           let (tree, st3, s6) ← parseTree subFuel bookDescs [] st2 s5
           let s7 ← takeBytes s6 [59] -- ';'
-          let tblNext :=
-            bif alignBookSlots then st3.tbl.push (.bookDef st3.tbl.size .bot) else st3.tbl
           let funs' := st3.funs.modify fid fun slot => { slot with
             defined := true, arg := arg?, ret := retTy, tree := tree, stmtIdx := stmtIdx
           }
-          let st4 : ParseState := { st3 with tbl := tblNext, funs := funs' }
+          let st4 : ParseState := { st3 with tbl := st3.tbl, funs := funs' }
           parseItemsLoop fuel subFuel alignBookSlots bookDescs
             (.funDef name fid :: acc) (some fid) st4 s7
 
@@ -626,9 +696,8 @@ private def buildBookEntries (resolvedFuns : Array Def) :
 /-! ## §4. Transaction Body, `Defn` File, and Standalone `EVAL` Loaders -/
 
 private def bookDescsOf (b : State.Book) : Array BookEntryDesc :=
-  b.entries.mapIdx fun idx entry =>
-    match entry with
-    | .ty _ _ => { ty? := some (.ref idx), fnConst? := none }
+  b.entries.map fun
+    | .ty aliasTy _ => { ty? := some aliasTy, fnConst? := none }
     | .fn d _ => { ty? := none, fnConst? := some d.arg.isNone }
 
 @[simp] private theorem size_bookDescsOf (b : State.Book) :
@@ -639,18 +708,8 @@ private theorem bookDescsOf_hasGenesis {b : State.Book} (hb : b.HasGenesis) :
     (bookDescsOf b)[0]? = some { ty? := some (.ref 0), fnConst? := none } ∧
     (bookDescsOf b)[1]? = some { ty? := some (.ref 1), fnConst? := none } ∧
     (bookDescsOf b)[2]? = some { ty? := some (.ref 2), fnConst? := none } := by
-  have hsz := hb.size_ge_three
-  obtain ⟨h0, h1, h2⟩ := hb
-  have hget : ∀ (i : Nat) (hi : i < b.entries.size) (t : Ty),
-      b.entries[i]? = some (.ty t 0) →
-      (bookDescsOf b)[i]? = some { ty? := some (.ref i), fnConst? := none } := by
-    intro i hi t hent
-    rw [Array.getElem?_eq_getElem hi] at hent
-    injection hent with hent
-    unfold bookDescsOf
-    rw [Array.getElem?_eq_getElem (by simp [hi]), Array.getElem_mapIdx]
-    simp [hent]
-  exact ⟨hget 0 (by omega) _ h0, hget 1 (by omega) _ h1, hget 2 (by omega) _ h2⟩
+  obtain ⟨h0, h1, h2, _, _, _⟩ := hb
+  simp [bookDescsOf, h0, h1, h2]
 
 /-- Check `main` signature `S & (@0 & (U64 & (U64 & @1))) → (S & @1) | (@2 & S)` and `type_body`
 (`S = ⊤ | K`) for a transaction body's `last_fun` (`SPEC.md` §8, `state.rs:77-139`, `exec.rs:584-598`). -/
@@ -720,6 +779,7 @@ def loadDefnBytes (book : State.Book) (rawSrc : ByteArray) :
     none
   else
     let bookBase := book.size
+    let poolBase := book.tyPool.size
     let stInit : ParseState := {
       tbl := bookTyTable book, typeMarks := 0, aliases := [], funs := #[], bookDeps := []
     }
@@ -743,14 +803,18 @@ def loadDefnBytes (book : State.Book) (rawSrc : ByteArray) :
           match buildBookEntries resolvedFuns items with
           | none => none
           | some newEntries =>
-            let book' := book.appendFile clean.size stDone.typeMarks stDone.bookDeps newEntries
+            let sealedPool := sealPoolFrom poolBase stDone.tbl
+            let newPoolEntries := sealedPool.extract poolBase sealedPool.size
+            let book' := book.appendFile clean.size stDone.typeMarks stDone.bookDeps
+              newPoolEntries newEntries
             let fullDefs := bookDefs book'
-            let fnsOk := stDone.funs.toList.all fun f =>
-              let bIdx := bookBase + f.stmtIdx
+            let poolOk := newEntries.isEmpty || (book'.tyPool == sealedPool)
+            let fnsOk := (List.range newEntries.length).all fun k =>
+              let bIdx := bookBase + k
               match fullDefs[bIdx]? with
               | some d => checkDefAt stDone.tbl fullDefs bIdx d
               | none => false
-            if fnsOk then
+            if poolOk && fnsOk then
               some (book', (clean.size + 7) / 8, newEntries.length, stDone.typeMarks)
             else
               none
@@ -767,11 +831,12 @@ def loadEvalCase (bookSrc? : Option String) (bodySrc : String) :
   if let some bStr := bookSrc? then
     let bBytes := bStr.toUTF8
     if bBytes.size > Ledger.txBodyMax then none
+    let poolBase := tbl.size
     let stInit : ParseState := {
       tbl := tbl, typeMarks := 0, aliases := [], funs := #[], bookDeps := []
     }
     let (items, _, stDone) ←
-      parseItemsLoop (bBytes.size + 4) (bBytes.size * 4 + 32) false bookDescs [] none stInit
+      parseItemsLoop (bBytes.size + 4) (bBytes.size * 4 + 32) true bookDescs [] none stInit
         bBytes.data.toList
     if !(stDone.funs.toList.all LocalFunSlot.defined) then none
     let baseDense := denseDefs.size
@@ -781,13 +846,11 @@ def loadEvalCase (bookSrc? : Option String) (bodySrc : String) :
     let localList ← resolveLocalDefs resolveBook stDone.funs.toList
     let defsAfterBook := denseDefs ++ localList.toArray
     if !checkDefs stDone.tbl defsAfterBook then none
-    let mut tblSealed := stDone.tbl
+    let tblSealed := sealPoolFrom poolBase stDone.tbl
     for item in items do
-      let bIdx := bookDescs.size
       match item with
-      | .tyAlias _ slot body =>
-        tblSealed := tblSealed.modify slot (fun _ => .bookDef bIdx body)
-        bookDescs := bookDescs.push { ty? := some (.ref slot), fnConst? := none }
+      | .tyAlias _ _ aliasTy =>
+        bookDescs := bookDescs.push { ty? := some aliasTy, fnConst? := none }
         bookFnDense := bookFnDense.push none
       | .funDef _ fid =>
         let isConst := (stDone.funs[fid]?.map fun s => s.arg.isNone).getD false
@@ -900,10 +963,14 @@ theorem parseTxBodyBytes_genesis_checkDefs {src : ByteArray}
 theorem loadDefnBytes_appends {b b' : State.Book} {src : ByteArray}
     {numCount fnAdded tyMarks : Nat}
     (h : loadDefnBytes b src = some (b', numCount, fnAdded, tyMarks)) :
-    ∃ deps newEntries,
-      b' = b.appendFile (State.bytesUpToZero src).size tyMarks deps newEntries ∧
+    ∃ deps newPoolEntries newEntries,
+      b' = b.appendFile (State.bytesUpToZero src).size tyMarks deps newPoolEntries newEntries ∧
       fnAdded = newEntries.length ∧
-      b.entries.size ≤ b'.entries.size := by
+      b.entries.size ≤ b'.entries.size ∧
+      ∃ stTbl,
+        (∀ t, shapeForm (bookTyTable b') t = shapeForm stTbl t) ∧
+        (∀ i (hi : i < (bookDefs b').size), b.size ≤ i →
+          checkDefAt stTbl (bookDefs b') i (bookDefs b')[i] = true) := by
   unfold loadDefnBytes at h
   dsimp only at h
   split at h; · cases h
@@ -922,11 +989,48 @@ theorem loadDefnBytes_appends {b b' : State.Book} {src : ByteArray}
       | some newEntries =>
         rw [hbe] at h; dsimp only at h
         split at h
-        · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        · rename_i hchecks
+          simp only [Bool.and_eq_true] at hchecks
+          obtain ⟨hpool, hfns⟩ := hchecks
+          simp only [Option.some.injEq, Prod.mk.injEq] at h
           obtain ⟨rfl, _, rfl, rfl⟩ := h
-          refine ⟨stDone.bookDeps, newEntries, rfl, rfl, ?_⟩
-          unfold State.Book.appendFile
-          split <;> simp
+          let sealedPool := sealPoolFrom b.tyPool.size stDone.tbl
+          let newPoolEntries := sealedPool.extract b.tyPool.size sealedPool.size
+          let book' := b.appendFile (State.bytesUpToZero src).size stDone.typeMarks
+            stDone.bookDeps newPoolEntries newEntries
+          refine ⟨stDone.bookDeps, newPoolEntries, newEntries, rfl, rfl, ?_, ?_⟩
+          · unfold State.Book.appendFile
+            split <;> simp
+          · cases hempty : newEntries.isEmpty
+            · simp only [hempty, Bool.false_or, beq_iff_eq] at hpool
+              refine ⟨stDone.tbl, fun t => ?_, fun i hi hge => ?_⟩
+              · change shapeForm book'.tyPool t = shapeForm stDone.tbl t
+                rw [hpool]
+                exact shapeForm_sealPoolFrom b.tyPool.size stDone.tbl t
+              · have hlen_gen : ∀ np,
+                    (b.appendFile (State.bytesUpToZero src).size stDone.typeMarks stDone.bookDeps
+                      np newEntries).entries.size = b.entries.size + newEntries.length := by
+                  intro np; unfold State.Book.appendFile; simp [hempty]
+                have hi_raw : i < b.entries.size + newEntries.length := by
+                  rw [size_bookDefs, hlen_gen] at hi
+                  exact hi
+                have hk : i - b.size < newEntries.length := by
+                  change b.entries.size ≤ i at hge
+                  change i - b.entries.size < newEntries.length
+                  omega
+                have hik : b.size + (i - b.size) = i := by omega
+                have hall := List.all_eq_true.mp hfns (i - b.size) (List.mem_range.mpr hk)
+                rw [hik, Array.getElem?_eq_getElem hi] at hall
+                exact hall
+            · refine ⟨bookTyTable book', fun _ => rfl, fun i hi hge => ?_⟩
+              exfalso
+              have hb_gen : ∀ np,
+                  b.appendFile (State.bytesUpToZero src).size stDone.typeMarks stDone.bookDeps
+                    np newEntries = b := by
+                intro np; unfold State.Book.appendFile; simp [hempty]
+              rw [size_bookDefs, hb_gen] at hi
+              change b.entries.size ≤ i at hge
+              omega
         · cases h
 
 /-! ## §6. Concrete UTF-8 Transfer Source (`mkTransferSource`) & Verified Parsing -/
@@ -1431,17 +1535,17 @@ private theorem parseTransferBytes_aux {b : State.Book} (hb : b.HasGenesis)
     parseItemsLoop 199 812 false (bookDescsOf b) [] none
       { tbl := bookTyTable b, typeMarks := 0, aliases := [], funs := #[], bookDeps := [] }
       (transferPrefixBytes ++ transferTailBytes l0 l1 l2 l3 sendAmt) =
-    some ([.tyAlias "S" b.size (.sum .top .top), .funDef "main" 0],
+    some ([.tyAlias "S" b.tyPool.size (.sum .top .top), .funDef "main" 0],
           some 0,
           { tbl := (bookTyTable b).push (.localDef (.sum .top .top))
             typeMarks := 10
-            aliases := [("S", .ref b.size)]
+            aliases := [("S", .ref b.tyPool.size)]
             funs := #[{ name := "main"
                         defined := true
-                        arg := some (.and (.ref b.size)
+                        arg := some (.and (.ref b.tyPool.size)
                           (.and (.ref State.bookIdxHash) (.and .u64 (.and .u64 (.ref State.bookIdxData)))))
-                        ret := .sum (.and (.ref b.size) (.ref State.bookIdxData))
-                          (.and (.ref State.bookIdxActn) (.ref b.size))
+                        ret := .sum (.and (.ref b.tyPool.size) (.ref State.bookIdxData))
+                          (.and (.ref State.bookIdxActn) (.ref b.tyPool.size))
                         tree := rawTransferMainFnLimbs l0 l1 l2 l3 sendAmt
                         stmtIdx := 1 }]
             bookDeps := [] }) := by
@@ -1499,15 +1603,16 @@ private theorem parseTransferBytes_aux {b : State.Book} (hb : b.HasGenesis)
 For *every* `b : State.Book` containing the three Genesis types `@0 Hash`, `@1 Data`, `@2 Actn`
 (`b.HasGenesis`), *every* 32-byte `recipient : Hash`, and *every* `sendAmt : UInt64`,
 `parseTxBodyBytes b (mkTransferSource recipient sendAmt)` lexes, parses, resolves, bidirectionally
-typechecks, path-linearity checks, and `main`-signature checks to `transferParsedDef b.size` with
-empty Book code dependencies `[]`! -/
+typechecks, path-linearity checks, and `main`-signature checks to `transferParsedDef b.tyPool.size`
+with empty Book code dependencies `[]`! -/
 theorem parseTxBodyBytes_mkTransferSource {b : State.Book} (hb : b.HasGenesis)
     (recipient : Hash) (sendAmt : UInt64) :
     parseTxBodyBytes b (mkTransferSource recipient sendAmt) =
-      some (bookDefs b ++ #[transferParsedDef b.size recipient sendAmt],
-            transferParsedDef b.size recipient sendAmt,
+      some (bookDefs b ++ #[transferParsedDef b.tyPool.size recipient sendAmt],
+            transferParsedDef b.tyPool.size recipient sendAmt,
             []) := by
   have hsz3 : 3 ≤ b.entries.size := hb.size_ge_three
+  have htsz3 : 3 ≤ b.tyPool.size := hb.tyPool_size_ge_three
   obtain ⟨ht0, ht1, ht2⟩ := bookTyTable_hasGenesis hb
   unfold parseTxBodyBytes
   dsimp only
@@ -1527,8 +1632,8 @@ theorem parseTxBodyBytes_mkTransferSource {b : State.Book} (hb : b.HasGenesis)
   have htbl2 : tblFinal[2]? = some (.bookDef 2 State.genesisActnTy) := by
     rw [Array.getElem?_push, ite_eq_right_iff.mpr (fun h => absurd h (by simp; omega))]
     exact ht2
-  have htblS : tblFinal[b.size]? = some (.localDef (.sum .top .top)) := by
-    have hszT : (bookTyTable b).size = b.size := size_bookTyTable b
+  have htblS : tblFinal[b.tyPool.size]? = some (.localDef (.sum .top .top)) := by
+    have hszT : (bookTyTable b).size = b.tyPool.size := size_bookTyTable b
     rw [← hszT, Array.getElem?_push_size]
   have hparse := parseTransferBytes_aux hb
     (recipient.limb ⟨0, by decide⟩)
@@ -1554,7 +1659,7 @@ theorem parseTxBodyBytes_mkTransferSource {b : State.Book} (hb : b.HasGenesis)
   rw [hresFn]
   dsimp only [bind, Option.bind]
   -- Now discharge `checkDefAt`, `checkDef`, and `checkTxBodyMainSig` under `tblFinal`!
-  have hsS : shapeForm tblFinal (.ref b.size) = some (.sum .top .top) := by
+  have hsS : shapeForm tblFinal (.ref b.tyPool.size) = some (.sum .top .top) := by
     rw [shapeForm_ref tblFinal htblS]; rfl
   have hs0 : shapeForm tblFinal (.ref State.bookIdxHash) =
       some (.and .u64 (.and .u64 (.and .u64 .u64))) := by
@@ -1564,7 +1669,7 @@ theorem parseTxBodyBytes_mkTransferSource {b : State.Book} (hb : b.HasGenesis)
     rw [shapeForm_ref tblFinal htbl1]; rfl
   have hs2 : shapeForm tblFinal (.ref State.bookIdxActn) = some State.genesisActnTy := by
     rw [shapeForm_ref tblFinal htbl2]; rfl
-  let mainD := transferParsedDef b.size recipient sendAmt
+  let mainD := transferParsedDef b.tyPool.size recipient sendAmt
   let fullD := bookDefs b ++ #[mainD]
   have hchkAt : checkDefAt tblFinal fullD (b.size + 0) mainD = true := by
     simp [mainD, fullD, checkDefAt, transferParsedDef, transferMainFn, valToExp,
@@ -1589,5 +1694,35 @@ theorem parseTxBodyBytes_mkTransferSource {b : State.Book} (hb : b.HasGenesis)
   dsimp only
   rw [hr1]
   simp only [List.all_cons, List.all_nil, Bool.and_true, hm0, hchkAt, hchkDef, hchkSig, ↓reduceIte]
+
+/-! ### Regression Sanity Checks (`P0-1`, `P0-2`, `P0-4`) -/
+
+/-- `P0-4` regression: nested unguarded `μ X. (μ Y. X) | ⊤` and `μ X. ⊤ | (μ Y. X)` are rejected
+by the NanoBend type parser (matching `parser.rs` `"a fixed point of nothing"` and `clang/nanobend.c`). -/
+theorem nested_unguarded_mu_rejected :
+    (parseItemsLoop 64 256 true (bookDescsOf State.Book.genesis) [] none
+      { tbl := bookTyTable State.Book.genesis, typeMarks := 0, aliases := [], funs := #[], bookDeps := [] }
+      "T = μ X. (μ Y. X) | ⊤;\nf : T → T = λx. x;\n".toUTF8.data.toList).isNone = true ∧
+    (parseItemsLoop 64 256 true (bookDescsOf State.Book.genesis) [] none
+      { tbl := bookTyTable State.Book.genesis, typeMarks := 0, aliases := [], funs := #[], bookDeps := [] }
+      "T = μ X. ⊤ | (μ Y. X);\nf : T → T = λx. x;\n".toUTF8.data.toList).isNone = true := by
+  decide
+
+/-- `P0-1` & `P0-2` regression: `S = ⊤ | ⊤; T = S;` and `H = @0;` in `alignBookSlots = true` mode
+reuse the target `TypeId` (`.ref 0` for `H`, shared `.ref 3` for `S` and `T`) and `L = μ X. ...`
+reuses its `μ` slot without corrupting `tyPool` indices. -/
+theorem defn_mu_and_alias_sharing_slots :
+    (match parseItemsLoop 128 512 true (bookDescsOf State.Book.genesis) [] none
+        { tbl := bookTyTable State.Book.genesis, typeMarks := 0, aliases := [], funs := #[], bookDeps := [] }
+        [76, 61, 206, 188, 88, 46, 226, 138, 164, 124, 85, 54, 52, 38, 88, 59,
+         72, 61, 64, 48, 59,
+         83, 61, 226, 138, 164, 124, 226, 138, 164, 59,
+         84, 61, 83, 59] with
+     | some ([.tyAlias _ sL (.ref rL), .tyAlias _ sH (.ref rH),
+              .tyAlias _ sS (.ref rS), .tyAlias _ sT (.ref rT)], _, st) =>
+       sL == 3 && rL == 3 && sH == 0 && rH == 0 && sS == 4 && rS == 4 && sT == 4 && rT == 4 &&
+       st.tbl.size == 5
+     | _ => false) = true := by
+  decide +kernel
 
 end Kindliad.NanoBend

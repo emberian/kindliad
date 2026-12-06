@@ -752,46 +752,61 @@ fn type_one_coinductive_equirecursive_bisimulation_kindliad_vs_kindelia_c() {
     let stream1_c = book_c.defs[1].alias_type;
     let stream2_c = book_c.defs[2].alias_type;
 
-    // Body file defining `MuList = μX. @0;`, `UnrolledList = ⊤ | (U64 & @0);`, and local `BodyStream2 = μW. U64 | (U64 | W);`
+    // Body file defining `MuList = μX. @0;`, `UnrolledList = ⊤ | (U64 & @0);`,
+    // `BodyStream1 = μV. U64 | V;`, and `BodyStream2 = μW. U64 | (U64 | W);`
     let body_src = "\
         id_ml : (μX. @0) → (μX. @0) = λx. x;\n\
         id_ul : (⊤ | (U64 & @0)) → (⊤ | (U64 & @0)) = λx. x;\n\
+        id_s1 : (μV. U64 | V) → (μV. U64 | V) = λx. x;\n\
         id_s2 : (μW. U64 | (U64 | W)) → (μW. U64 | (U64 | W)) = λx. x;\n";
     let body_k = body_load(&mut book_k, body_src).unwrap();
     let body_c = body_load(&mut book_c, body_src).unwrap();
 
     let mu_list_k = body_k.funs[0].arg_type;
     let unrolled_list_k = body_k.funs[1].arg_type;
-    let body_stream2_k = body_k.funs[2].arg_type;
+    let body_stream1_k = body_k.funs[2].arg_type;
+    let body_stream2_k = body_k.funs[3].arg_type;
 
     let mu_list_c = body_c.funs[0].arg_type;
     let unrolled_list_c = body_c.funs[1].arg_type;
-    let body_stream2_c = body_c.funs[2].arg_type;
+    let body_stream1_c = body_c.funs[2].arg_type;
+    let body_stream2_c = body_c.funs[3].arg_type;
 
-    // 1. Cross-file imported `@List` unrolling (`μX. @List` and `⊤ | U64 & @List` vs `@List`):
+    let f1_k = &book_k.files[1];
+    let f1_scope_k = Some((f1_k.types_start, f1_k.types_end));
+    let f1_c = &book_c.files[1];
+    let f1_scope_c = Some((f1_c.types_start, f1_c.types_end));
+
+    // 1. Cross-file imported `@List`: `μX. @0` unrolls directly to `@0` (`ca == cb`), whereas
+    //    cross-file structural expansion `⊤ | (U64 & @0)` MUST remain distinct from nominal `@0` (`P0-3`)!
     assert!(book_k.type_one(mu_list_k, list_ty_k, &body_k.body_types));
-    assert!(book_k.type_one(unrolled_list_k, list_ty_k, &body_k.body_types));
+    assert!(!book_k.type_one(unrolled_list_k, list_ty_k, &body_k.body_types));
     assert!(!book_c.type_one(mu_list_c, list_ty_c, &body_c.body_types));
     assert!(!book_c.type_one(unrolled_list_c, list_ty_c, &body_c.body_types));
 
-    // 2. Multi-step / 2-unrolled equirecursive structural equality (`μX. U64 | (U64 | X)` vs `μY. U64 | Y`):
+    // 2. Intra-file 2-unrolled equirecursive structural equality (`μX. U64 | (U64 | X)` vs `μY. U64 | Y`),
+    //    paired with strict cross-file `@N` nominality between `body` and `file1` (`P0-3`):
     assert!(
-        book_k.type_one(stream2_k, stream1_k, &[]),
-        "SpecMode::Kindliad must unify 2-unrolled μX. U64 | (U64 | X) with μY. U64 | Y"
+        book_k.type_one_in_scope(stream2_k, stream1_k, &[], f1_scope_k, false),
+        "SpecMode::Kindliad must unify same-file 2-unrolled μX. U64 | (U64 | X) with μY. U64 | Y"
     );
     assert!(
-        book_k.type_one(body_stream2_k, stream1_k, &body_k.body_types),
-        "SpecMode::Kindliad must unify body 2-unrolled stream with Book Stream1"
+        book_k.type_one(body_stream2_k, body_stream1_k, &body_k.body_types),
+        "SpecMode::Kindliad must unify same-body 2-unrolled stream with 1-step stream"
     );
     assert!(
-        !book_c.type_one(stream2_c, stream1_c, &[]),
+        !book_k.type_one(body_stream2_k, stream1_k, &body_k.body_types),
+        "SpecMode::Kindliad must keep cross-file Book @N compound types nominal"
+    );
+    assert!(
+        !book_c.type_one_in_scope(stream2_c, stream1_c, &[], f1_scope_c, false),
         "SpecMode::KindeliaC must preserve nominal inequality on distinct μ nodes"
     );
-    assert!(!book_c.type_one(body_stream2_c, stream1_c, &body_c.body_types));
+    assert!(!book_c.type_one(body_stream2_c, body_stream1_c, &body_c.body_types));
 
     // 3. Soundness negative checks: structurally distinct cycles and invalid/open Nil IDs MUST reject!
-    assert!(!book_k.type_one(bad_stream_k, stream1_k, &[]));
-    assert!(!book_k.type_one(bad_stream_k, stream2_k, &[]));
+    assert!(!book_k.type_one_in_scope(bad_stream_k, stream1_k, &[], f1_scope_k, false));
+    assert!(!book_k.type_one_in_scope(bad_stream_k, stream2_k, &[], f1_scope_k, false));
     assert!(!book_k.type_one(0, 999_999, &[]));
     assert!(book_k.type_one(0, 0, &[]));
 }
@@ -1485,8 +1500,9 @@ fn frontend_and_incremental_jit_linear_scaling_and_small_stack_safety() {
         let c1 = book.defs[0].alias_type;
         let c2 = book.defs[1].alias_type;
         let bad = book.defs[2].alias_type;
-        assert!(book.type_one(c1, c2, &[]));
-        assert!(!book.type_one(c1, bad, &[]));
+        let f0_scope = Some((book.files[0].types_start, book.files[0].types_end));
+        assert!(book.type_one_in_scope(c1, c2, &[], f0_scope, false));
+        assert!(!book.type_one_in_scope(c1, bad, &[], f0_scope, false));
         let dt = t0.elapsed();
         assert!(
             dt.as_millis() < 250,
@@ -1973,4 +1989,139 @@ fn interpreter_and_jit_deep_non_tail_recursion_above_2p20() {
     let vj_oow = jit.run(entry, n, &mut hj_oow, short_fuel, short_fuel);
     assert_eq!(vi_oow, Verdict::OutOfWork);
     assert_eq!(vj_oow, Verdict::OutOfWork);
+}
+
+#[test]
+fn kindliad_post_order_work_timing_seen_first_var_any_and_multiline_tup_line() {
+    // 1. Exact post-subexpression work timing (`f1..f5`) and `VarMark::Any` (`λ+x.`) `seen_first`
+    //    charging under `SpecMode::Kindliad` (`neon_eye_lean_stack` P0-5):
+    //    - `fail : (⊤ | ⊤) → U64 = λ{ -: λ$ 0; };` called with `+$` (`1` = right arm) fails with
+    //      `NoArm` after paying:
+    //        call(1) + mat(1) = 2 work inside `fail`.
+    //    - `f1(t) = -(fail(t))` (`Inj`): outer `-` sign (+1) MUST NOT be pre-charged before `fail(t)`!
+    //    - `f2(t) = (fail(t), 0)` (`Tup`): neither `0` (+1) nor `,` (+1) may be pre-charged before `fail(t)`!
+    //    - `f3(t) = [fail(t) + 1]` (`Opr` left fail): neither `1` (+1) nor `+` (+1) may be pre-charged!
+    //    - `f4(t) = [1 + fail(t)]` (`Opr` right fail): literal `1` (+1) IS evaluated left-to-right
+    //      before `fail(t)`, whereas `+` (+1) is NOT pre-charged!
+    //    - `f5(t) = λ+x. (fail(t), x)` (used on `x` after `fail(t)`): 1st syntactic use of `λ+x.`
+    //      charges `0` dup work; 2nd syntactic use charges `+1`!
+    //    - `f6(x) = [x + [x + 1]]` (`λ+x.` nested inside right operand of `Opr`): outer left `x`
+    //      MUST NOT have its slot clobbered in place by inner `[x + 1]`!
+    let src = "\
+        fail : (⊤ | ⊤) → U64 = λ{ -: λ$ 0; };\n\
+        f1 : (⊤ | ⊤) → (U64 | ⊤) = λt. -(fail(t));\n\
+        f2 : (⊤ | ⊤) → (U64 & U64) = λt. (fail(t), 0);\n\
+        f3 : (⊤ | ⊤) → U64 = λt. [fail(t) + 1];\n\
+        f4 : (⊤ | ⊤) → U64 = λt. [1 + fail(t)];\n\
+        f5 : U64 & (⊤ | ⊤) → (U64 & U64) = λ! λ+x. λt. ([x + fail(t)], x);\n\
+        f6 : U64 → U64 = λ+x. [x + [x + 1]];\n";
+
+    let mut book = Book::with_spec_mode(SpecMode::Kindliad);
+    assert_eq!(book_load(&mut book, src).unwrap(), 7);
+    let jit = CompiledJit::compile(&book, None, &[0]).unwrap();
+    let mut inc = IncrementalJit::new();
+    inc.ensure_book_file_compiled(&book, 0).unwrap();
+
+    // Also verify both `arm64` and `x86_64` emitters compile cleanly!
+    let body_copy = body_load(&mut book, src).unwrap();
+    let (arm_code, x86_code) = jit::compile_both_arches_for_test(&book, &body_copy);
+    assert!(!arm_code.is_empty() && !x86_code.is_empty());
+
+    // `+$` in `(⊤ | ⊤)` is inline tag `0b11 = 3` (bit 0 = 1 right arm, bit 1 = 1 sentinel).
+    let plus_one: Val = 3;
+
+    // Expected exact work burned BEFORE `NoArm` in `SpecMode::Kindliad`:
+    // - Calling top-level Book `f_i` from host: `eval_function` / `jit.run` enters `f_i` directly:
+    //   - `f1(+$)`: `λt` (1) + `Cal fail` (1) + `fail λ{` (1) = 3 work! (NOT 4!)
+    //   - `f2(+$)`: `λt` (1) + `Cal fail` (1) + `fail λ{` (1) = 3 work! (NOT 4 or 5!)
+    //   - `f3(+$)`: `λt` (1) + `Cal fail` (1) + `fail λ{` (1) = 3 work! (NOT 5!)
+    //   - `f4(+$)`: `λt` (1) + `1` (1) + `Cal fail` (1) + `fail λ{` (1) = 4 work! (1 paid, `+` NOT paid!)
+    let expected_burned = [(1u32, 3u64), (2, 3), (3, 3), (4, 4)];
+    for (def_id, want_work) in expected_burned {
+        // Test exact cutoff: at `fuel = want_work`, `NoArm` is reached! At `fuel = want_work - 1`, `OutOfWork`!
+        let off = jit.book_entry_offset(def_id).unwrap();
+        let mut hi = Heap::new();
+        let mut hj = Heap::new();
+        let mut hinc = Heap::new();
+        let vi = eval_function(&book, None, Some(def_id), None, Some(plus_one), &mut hi, want_work, want_work);
+        let vj = jit.run(off, plus_one, &mut hj, want_work, want_work);
+        let vinc = inc.run_book(def_id, plus_one, &mut hinc, want_work, want_work);
+        assert_eq!(
+            vi,
+            Verdict::NoArm {
+                fun_name: "fail".to_string(),
+                side: 1,
+            },
+            "def {def_id} Interpreter at exact fuel={want_work}"
+        );
+        assert_eq!(vj, vi, "def {def_id} CompiledJit vs Interpreter at fuel={want_work}");
+        assert_eq!(vinc, vi, "def {def_id} IncrementalJit vs Interpreter at fuel={want_work}");
+
+        let short = want_work - 1;
+        let vi_s = eval_function(&book, None, Some(def_id), None, Some(plus_one), &mut hi, short, short);
+        let vj_s = jit.run(off, plus_one, &mut hj, short, short);
+        let vinc_s = inc.run_book(def_id, plus_one, &mut hinc, short, short);
+        assert_eq!(vi_s, Verdict::OutOfWork, "def {def_id} must hit OutOfWork at {short}");
+        assert_eq!(vj_s, Verdict::OutOfWork);
+        assert_eq!(vinc_s, Verdict::OutOfWork);
+    }
+
+    // Check `f5((10, +$))`: 1st syntactic read of `λ+x.` inside `[x + fail(t)]` charges `0` dup work
+    // (`!seen_first`), whereas the 2nd use `, x` has not run yet!
+    // Work before `NoArm`: `λ!` (1) + `λ+x`(1) + `λt`(1) + `x` (0!) + `Cal fail`(1) + `fail λ{`(1) = 5!
+    {
+        let mut hi = Heap::new();
+        let p_i = hi.alloc_run_pair(10, plus_one);
+        let mut hj = Heap::new();
+        let p_j = hj.alloc_run_pair(10, plus_one);
+        let want_f5 = 5u64;
+        let off5 = jit.book_entry_offset(5).unwrap();
+        let vi5 = eval_function(&book, None, Some(5), None, Some(p_i), &mut hi, want_f5, want_f5);
+        let vj5 = jit.run(off5, p_j, &mut hj, want_f5, want_f5);
+        assert_eq!(
+            vi5,
+            Verdict::NoArm {
+                fun_name: "fail".to_string(),
+                side: 1,
+            }
+        );
+        assert_eq!(vj5, vi5);
+        let p_i2 = hi.alloc_run_pair(10, plus_one);
+        let p_j2 = hj.alloc_run_pair(10, plus_one);
+        assert_eq!(
+            eval_function(&book, None, Some(5), None, Some(p_i2), &mut hi, want_f5 - 1, want_f5 - 1),
+            Verdict::OutOfWork
+        );
+        assert_eq!(
+            jit.run(off5, p_j2, &mut hj, want_f5 - 1, want_f5 - 1),
+            Verdict::OutOfWork
+        );
+    }
+
+    // Check `f6(40) = [40 + [40 + 1]] == 81` (slot preservation when `a = Var` and `b` consumes last use of `x`!):
+    {
+        let off6 = jit.book_entry_offset(6).unwrap();
+        let mut hi = Heap::new();
+        let mut hj = Heap::new();
+        let vi6 = eval_function(&book, None, Some(6), None, Some(40), &mut hi, 100, 100);
+        let vj6 = jit.run(off6, 40, &mut hj, 100, 100);
+        assert_eq!(vi6, vj6);
+        assert_eq!(
+            vj6,
+            Verdict::Ok {
+                value: 81,
+                fuel_left: 95,
+                cold_left: 100,
+            }
+        );
+    }
+
+    // 2. P2-5: Multiline `TupOpen` diagnostic line number must point to the offending element's line (line 3), not `(` (line 1)!
+    let bad_multiline = "bad : U64 & U64 = (\n\n  $,\n  0\n);\n";
+    let mut b_err = Book::new();
+    let err_msg = body_load(&mut b_err, bad_multiline).unwrap_err();
+    assert!(
+        err_msg.contains("line 3"),
+        "multiline tuple element error should report line 3, got: {err_msg}"
+    );
 }

@@ -2472,3 +2472,595 @@ fn merkle_arena_gc_compact_sampled_audit_and_canonical_fail_tags() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn neon_round4_consensus_nominality_wallet_p2p_and_http_rpc_hardening() {
+    use crate::{
+        check_main_sig, def_init, def_main, max_fragments_for_kind, os_random_hash,
+        MempoolReject, COOKIE_ROTATION_INTERVAL, REASSEMBLY_TTL,
+    };
+    use kindliad_jit::{body_load, book_load};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::net::TcpStream;
+
+    // =========================================================================
+    // 1. P0-3: Cross-file `@N` nominality in `check_main_sig`, `def_main`, and `def_init`
+    // =========================================================================
+    {
+        let mut book_k = Book::with_spec_mode(SpecMode::Kindliad);
+        let vt_k = vm_init(&mut book_k);
+        let mut book_c = Book::with_spec_mode(SpecMode::KindeliaC);
+        let vt_c = vm_init(&mut book_c);
+
+        // (a) Tx body redeclaring `H = U64 & U64 & U64 & U64` instead of `@0` MUST be rejected
+        //     under `SpecMode::Kindliad` (matching Lean `checkTxBodyMainSig` & `vm.c`), whereas
+        //     inline `(⊤ | ⊤)` written multiple times in `main` unifies in `SpecMode::Kindliad`
+        //     (`SPEC.md` §6 L236) while remaining distinct in `SpecMode::KindeliaC` (`vm.c:117`)!
+        let spoof_hash_body = "\
+            H = U64 & U64 & U64 & U64;\n\
+            S = ⊤ | ⊤;\n\
+            main : S & H & U64 & U64 & @1 → (S & @1) | (@2 & S) =\n\
+              λ! λ-s. λ! λ-h. λ! λ-c. λ! λ-t. λ-d. -(+$ , -$);\n";
+        let bk = body_load(&mut book_k, spoof_hash_body).unwrap();
+        let fk = &bk.funs[bk.last_fun.unwrap() as usize];
+        assert!(
+            check_main_sig(&book_k, &vt_k, fk.arg_type, fk.ret_type, &bk.body_types).is_none(),
+            "SpecMode::Kindliad check_main_sig MUST reject structural spoof of nominal @0 Hash"
+        );
+
+        let inline_stat_body = "\
+            main : (⊤ | ⊤) & @0 & U64 & U64 & @1 → ((⊤ | ⊤) & @1) | (@2 & (⊤ | ⊤)) =\n\
+              λ! λ-s. λ! λ-h. λ! λ-c. λ! λ-t. λ-d. -(+$ , -$);\n";
+        let ik = body_load(&mut book_k, inline_stat_body).unwrap();
+        let ic = body_load(&mut book_c, inline_stat_body).unwrap();
+        let ifk = &ik.funs[ik.last_fun.unwrap() as usize];
+        let ifc = &ic.funs[ic.last_fun.unwrap() as usize];
+        assert!(
+            check_main_sig(&book_k, &vt_k, ifk.arg_type, ifk.ret_type, &ik.body_types).is_some(),
+            "SpecMode::Kindliad check_main_sig must unify inline body (⊤ | ⊤) structurally"
+        );
+        assert!(
+            check_main_sig(&book_c, &vt_c, ifc.arg_type, ifc.ret_type, &ic.body_types).is_none(),
+            "SpecMode::KindeliaC check_main_sig preserves vm.c nominal node comparison"
+        );
+
+        // (b) Cross-file `Inst`: File 1 defines `SA = U64 & U64; init : @1 → SA` (`@3, @4`),
+        //     File 2 defines `SB = U64 & U64; main : SB & ...` (`@5, @6`), and `main_shared : @3 & ...` (`@7`).
+        let defn_f1 = "\
+            SA = U64 & U64;\n\
+            init : @1 → SA = λ-d. (0, 0);\n";
+        let defn_f2 = "\
+            SB = U64 & U64;\n\
+            main_sep : SB & @0 & U64 & U64 & @1 → (SB & @1) | (@2 & SB) =\n\
+              λ! λs. λ! λ-h. λ! λ-c. λ! λ-t. λ-d. -(s, -$);\n\
+            main_shared : @3 & @0 & U64 & U64 & @1 → (@3 & @1) | (@2 & @3) =\n\
+              λ! λs. λ! λ-h. λ! λ-c. λ! λ-t. λ-d. -(s, -$);\n\
+            init_same_f2 : @1 → (U64 & U64) = λ-d. (0, 0);\n";
+        assert_eq!(book_load(&mut book_k, defn_f1).unwrap(), 2); // @3 SA, @4 init
+        assert_eq!(book_load(&mut book_k, defn_f2).unwrap(), 4); // @5 SB, @6 main_sep, @7 main_shared, @8 init_same_f2
+
+        let d_init_f1 = &book_k.defs[4];
+        let d_main_sep = &book_k.defs[6];
+        let d_main_shared = &book_k.defs[7];
+        let d_init_same_f2 = &book_k.defs[8];
+
+        let stat_sep = def_main(&book_k, &vt_k, d_main_sep).expect("valid def_main for main_sep");
+        let stat_shared =
+            def_main(&book_k, &vt_k, d_main_shared).expect("valid def_main for main_shared");
+
+        assert!(
+            !def_init(&book_k, &vt_k, d_init_f1, d_main_sep.file_idx, stat_sep),
+            "cross-file Inst with distinct nominal SA (@3) vs SB (@5) MUST be rejected"
+        );
+        assert!(
+            def_init(
+                &book_k,
+                &vt_k,
+                d_init_f1,
+                d_main_shared.file_idx,
+                stat_shared
+            ),
+            "cross-file Inst sharing identical nominal @3 SA MUST succeed"
+        );
+        assert!(
+            def_init(
+                &book_k,
+                &vt_k,
+                d_init_same_f2,
+                d_main_sep.file_idx,
+                stat_sep
+            ),
+            "same-file Inst unifying inline (U64 & U64) with SB MUST succeed (SPEC.md §6 L236)"
+        );
+    }
+
+    // =========================================================================
+    // 2. P0-1 + P1-5 + P1-6 + P1-7: Cookie rotation, atomic budgets, kind-bound lazy reassembly & anti-framing
+    // =========================================================================
+    {
+        let r1 = os_random_hash().unwrap();
+        let r2 = os_random_hash().unwrap();
+        assert_ne!(r1, r2, "OS CSPRNG cookie secrets must be non-deterministic");
+
+        let mut pm = PeerManager::new(r1);
+        let t0 = Instant::now();
+        let peer_h = test_addr(198, 51, 100, 42, 42000);
+        let tok_epoch1 = pm.token_for(peer_h);
+        assert!(pm.valid_token_for(peer_h, tok_epoch1));
+
+        // Rotate secret -> both `tok_epoch1` (prev) and `tok_epoch2` (curr) remain valid; 2nd rotation retires `tok_epoch1`!
+        let t1 = t0 + COOKIE_ROTATION_INTERVAL + Duration::from_secs(1);
+        assert!(pm.maybe_rotate_cookie_secret(t1));
+        let tok_epoch2 = pm.token_for(peer_h);
+        assert_ne!(tok_epoch1, tok_epoch2);
+        assert!(pm.valid_token_for(peer_h, tok_epoch1));
+        assert!(pm.valid_token_for(peer_h, tok_epoch2));
+
+        let t2 = t1 + COOKIE_ROTATION_INTERVAL;
+        assert!(pm.maybe_rotate_cookie_secret(t2));
+        assert!(!pm.valid_token_for(peer_h, tok_epoch1));
+        assert!(pm.valid_token_for(peer_h, tok_epoch2));
+
+        // P1-5: Noisy peer rejected by per-peer bucket MUST NOT drain global_pow_budget or global_tx_budget!
+        let noisy = test_addr(203, 0, 113, 77, 42000);
+        let g_pow_start = pm.global_pow_available();
+        let g_tx_start = pm.global_tx_available();
+        for _ in 0..3_000 {
+            let _ = pm.admit_message(noisy, TrafficClass::PowSync, 1.0, t2);
+            let _ = pm.admit_message(noisy, TrafficClass::TxGossip, 1.0, t2);
+        }
+        assert!(
+            pm.global_pow_available() >= g_pow_start - 256.0 - 1e-6,
+            "single noisy peer must never drain > POW_BUCKET_CAP from global_pow_budget"
+        );
+        assert!(
+            pm.global_tx_available() >= g_tx_start - 16.0 - 1e-6,
+            "single noisy peer must never drain > TX_BUCKET_CAP from global_tx_budget"
+        );
+        assert!(
+            pm.admit_message(peer_h, TrafficClass::PowSync, 1.0, t2),
+            "honest peer PowSync must remain unstarved"
+        );
+        assert!(
+            pm.admit_message(peer_h, TrafficClass::TxGossip, 1.0, t2),
+            "honest peer TxGossip must remain unstarved"
+        );
+
+        // P1-6: PeerReassembler kind-binding, count bounds, 0B amplification on 7B packets, and 10s TTL!
+        assert_eq!(max_fragments_for_kind(b'h'), 1);
+        assert_eq!(max_fragments_for_kind(b'p'), 1);
+        assert_eq!(max_fragments_for_kind(b'g'), 1);
+        assert_eq!(max_fragments_for_kind(b'b'), 17);
+        assert_eq!(max_fragments_for_kind(b't'), 17);
+        assert_eq!(max_fragments_for_kind(b'Z'), 0);
+
+        let mut reasm = PeerReassembler::new();
+        // 7-byte last-fragment spam (`index = 16, count = 17`, 0 payload bytes) allocates 0 heap bytes!
+        for slot_i in 0..8u32 {
+            let mut tiny = [0u8; 7];
+            tiny[0] = b'b';
+            tiny[1..5].copy_from_slice(&slot_i.to_le_bytes());
+            tiny[5] = 16;
+            tiny[6] = 17;
+            assert!(reasm.ingest_at(&tiny, true, t2).is_none());
+        }
+        assert_eq!(
+            reasm.allocated_bytes(),
+            0,
+            "7-byte empty final fragments must allocate 0 heap bytes (0x amplification)"
+        );
+
+        // Cross-kind splicing (`b'b'` fragment 0 + `b't'` fragment 1 on same `name`) MUST be rejected!
+        let tx_2pkt = NetMsg::Tx {
+            raw: vec![0x42u8; 1_500],
+        }
+        .to_packets(999)
+        .unwrap();
+        assert_eq!(tx_2pkt.len(), 2);
+        let mut disguised_f0 = tx_2pkt[0].clone();
+        disguised_f0[0] = b'b'; // pretend to be PowSync!
+        assert!(reasm.ingest_at(&disguised_f0, true, t2).is_none());
+        assert!(
+            reasm.ingest_at(&tx_2pkt[1], true, t2).is_none(),
+            "cross-kind fragment splicing (b'b' -> b't') must be rejected and cleared"
+        );
+
+        // Valid 2-packet `Tx` allocation expires after `REASSEMBLY_TTL`!
+        assert!(reasm.ingest_at(&tx_2pkt[0], true, t2).is_none());
+        assert_eq!(reasm.allocated_bytes(), CHUNK_MAX);
+        // Trigger expiry via another multi-packet arrival at `t2 + REASSEMBLY_TTL + 1s`
+        let other_pkts = NetMsg::Block {
+            raw: vec![0x11u8; 1_500],
+        }
+        .to_packets(1000)
+        .unwrap();
+        assert!(reasm
+            .ingest_at(&other_pkts[0], true, t2 + REASSEMBLY_TTL + Duration::from_secs(1))
+            .is_none());
+        assert_eq!(
+            reasm.allocated_bytes(),
+            CHUNK_MAX,
+            "expired slot buffer must be freed after REASSEMBLY_TTL"
+        );
+    }
+
+    // =========================================================================
+    // 3. P0-2 + P1-7 + P1-8 + P1-9: Side-fork log poisoning defense, off-path anti-framing,
+    //    benign MempoolReject immunity, and non-blocking HTTP RPC `Expect: 100-continue`!
+    // =========================================================================
+    let dir = std::env::temp_dir().join(format!(
+        "kindliad_neon_r4_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let start = 1_700_000_000u64;
+    let level = 4u32;
+    let s0 = wallet_secret(b"neon-alice", start, level, 0);
+    let s1 = wallet_secret(b"neon-alice", start, level, 1);
+    let alice = sign_key(s0);
+
+    let mut chain = Chain::new(start, level, ExecBackend::Jit);
+    let store_path = dir.join("blocks.log");
+    let (mut store, _, _) = BlockStore::open_and_verify(&store_path, &mut chain).unwrap();
+
+    // Mine 2 canonical blocks `b0`, `b1` and persist them
+    let (p0, _, t_p0, d0) = chain.next_diff();
+    let (b0, _, b0_hash) = mine_block(p0, t_p0 + 1, alice, vec![], d0, 0, 1_000_000).unwrap();
+    let b0_raw = b0.encode();
+    assert_eq!(chain.add_block(&b0_raw, None), AddResult::Took);
+    store.append_block(&b0_raw).unwrap();
+
+    let (p1, _, t_p1, d1) = chain.next_diff();
+    let (b1, _, _) = mine_block(p1, t_p1 + 1, alice, vec![], d1, 100, 1_000_000).unwrap();
+    let b1_raw = b1.encode();
+    assert_eq!(chain.add_block(&b1_raw, None), AddResult::Took);
+    store.append_block(&b1_raw).unwrap();
+    let len_before_sidefork = store.valid_len();
+
+    let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut node = NodeEndpoint::bind(lo, lo, os_random_hash().unwrap()).unwrap();
+    let udp_node = node.udp_local_addr().unwrap();
+    let rpc_node = node.rpc_local_addr().unwrap();
+
+    let honest_sock = std::net::UdpSocket::bind(lo).unwrap();
+    let honest_addr = honest_sock.local_addr().unwrap();
+    let tok_h = node.peers.token_for(honest_addr);
+    node.peers
+        .mark_handshake_proved(honest_addr, 7777, Instant::now());
+    assert!(!node.peers.is_graylisted(&honest_addr));
+
+    // P1-7: Send unauthenticated 8-byte malformed Tip/Tx/Block + unauthenticated wrong-`start` Hello
+    // from `honest_addr` -> `honest_addr` MUST NOT be graylisted!
+    let spoof_wrong_hello = NetMsg::Hello {
+        start: start + 999,
+        level: level as u64,
+        mine: 123,
+        yours: 0, // unauthenticated!
+        ask: 0,
+        who: 0,
+    }
+    .to_packets(1)
+    .unwrap();
+    honest_sock.send_to(&spoof_wrong_hello[0], udp_node).unwrap();
+    honest_sock
+        .send_to(&[b'p', 2, 0, 0, 0, 0, 1, 0xFF], udp_node)
+        .unwrap();
+    honest_sock
+        .send_to(&[b't', 3, 0, 0, 0, 0, 1, 0xFF], udp_node)
+        .unwrap();
+    honest_sock
+        .send_to(&[b'b', 4, 0, 0, 0, 0, 1, 0xFF], udp_node)
+        .unwrap();
+    for _ in 0..8 {
+        if !node
+            .poll_udp_once(&mut chain, Some(&mut store), Instant::now(), start + 10)
+            .unwrap()
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(
+        !node.peers.is_graylisted(&honest_addr),
+        "off-path unauthenticated 0-PoW packets MUST NEVER graylist a proved honest peer"
+    );
+    let _ = tok_h;
+
+    // P0-2: Attacker peer sends a PoW-valid LOWER-WORK side-fork block attached to `b0_hash`
+    // containing a forged WOTS signature! Node MUST verify it, reject it BEFORE `store.append_block`,
+    // and restart cleanly via `BlockStore::open_and_verify`!
+    let attacker_sock = std::net::UdpSocket::bind(lo).unwrap();
+    let attacker_addr = attacker_sock.local_addr().unwrap();
+    node.peers
+        .mark_handshake_proved(attacker_addr, 8888, Instant::now());
+
+    let mut bad_side_tx = Tx {
+        from: alice,
+        next: sign_key(s1),
+        fees: 100,
+        work: 10_000,
+        size: TX_BYTES,
+        salt: 0,
+        body: Vec::new(),
+        sign: [0u8; 1024],
+    };
+    bad_side_tx.sign_with(start, level, s0);
+    bad_side_tx.sign[0] ^= 0xFF; // corrupt WOTS signature!
+    let side_diff = kindliad_sha3::diff_at(start, level, 1, t_p0 + 1);
+    let (bad_side_blk, _, bad_side_hash) = mine_block(
+        b0_hash,
+        t_p0 + 2,
+        alice,
+        vec![bad_side_tx],
+        side_diff,
+        500_000,
+        2_000_000,
+    )
+    .unwrap();
+    let bad_side_pkts = NetMsg::Block {
+        raw: bad_side_blk.encode(),
+    }
+    .to_packets(55)
+    .unwrap();
+    for p in &bad_side_pkts {
+        attacker_sock.send_to(p, udp_node).unwrap();
+    }
+    for _ in 0..8 {
+        if !node
+            .poll_udp_once(&mut chain, Some(&mut store), Instant::now(), start + 10)
+            .unwrap()
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(
+        store.valid_len(),
+        len_before_sidefork,
+        "invalid side-fork block MUST NOT be persisted to blocks.log"
+    );
+    let side_idx = *chain.index.get(&bad_side_hash).unwrap();
+    assert!(
+        chain.links[side_idx].bad,
+        "invalid side-fork block must be marked bad immediately"
+    );
+    drop(store);
+
+    let mut restart_chain = Chain::new(start, level, ExecBackend::Jit);
+    let (_reopened_store, verified_n, _) =
+        BlockStore::open_and_verify(&store_path, &mut restart_chain).unwrap();
+    assert_eq!(verified_n, 2, "node must restart cleanly without bricking");
+
+    // P1-9: HTTP RPC `Expect: 100-continue` (`curl --data-binary @tx.bin` with >= 1,128 B binary Tx),
+    // `501` Transfer-Encoding, `400` duplicate Content-Length, and 0ms non-blocking slowloris!
+    let mut valid_tx = Tx {
+        from: alice,
+        next: sign_key(s1),
+        fees: 500,
+        work: 10_000,
+        size: TX_BYTES,
+        salt: 0,
+        body: Vec::new(),
+        sign: [0u8; 1024],
+    };
+    valid_tx.sign_with(start, level, s0);
+    let valid_tx_raw = valid_tx.encode();
+    assert!(valid_tx_raw.len() >= 1_128);
+
+    // Open 6 idle slowloris sockets FIRST — `poll_rpc_once` MUST stay < 10 ms non-blocking!
+    let mut idle_conns = Vec::new();
+    for _ in 0..6 {
+        let mut s = TcpStream::connect(rpc_node).unwrap();
+        s.write_all(b"GET /he").unwrap();
+        idle_conns.push(s);
+    }
+    let t_poll = Instant::now();
+    let _ = node.poll_rpc_once(&chain).unwrap();
+    assert!(
+        t_poll.elapsed() < Duration::from_millis(25),
+        "poll_rpc_once must be non-blocking even with 6 concurrent slowloris sockets"
+    );
+
+    // `curl --data-binary` client waiting for `HTTP/1.1 100 Continue` BEFORE sending `valid_tx_raw`!
+    let curl_client = std::thread::spawn(move || {
+        let mut s = TcpStream::connect(rpc_node).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let hdr = format!(
+            "POST /tx HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+            valid_tx_raw.len()
+        );
+        s.write_all(hdr.as_bytes()).unwrap();
+        s.flush().unwrap();
+
+        // Wait for `100 Continue` before sending a single byte of body!
+        let mut cont_buf = [0u8; 64];
+        let mut seen = Vec::new();
+        loop {
+            let n = s.read(&mut cont_buf).unwrap();
+            assert!(n > 0, "closed before 100 Continue");
+            seen.extend_from_slice(&cont_buf[..n]);
+            if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let cont_str = String::from_utf8_lossy(&seen);
+        assert!(
+            cont_str.starts_with("HTTP/1.1 100 Continue"),
+            "expected 100 Continue, got: {cont_str:?}"
+        );
+
+        s.write_all(&valid_tx_raw).unwrap();
+        s.flush().unwrap();
+        let mut final_resp = String::new();
+        s.read_to_string(&mut final_resp).unwrap();
+        final_resp
+    });
+
+    for _ in 0..40 {
+        let _ = node.poll_rpc_once(&chain).unwrap();
+        if node.mempool.len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let curl_resp = curl_client.join().unwrap();
+    assert!(
+        curl_resp.starts_with("HTTP/1.1 200 OK") && curl_resp.contains("\"ok\":true"),
+        "Expect: 100-continue binary POST /tx must succeed, got: {curl_resp:?}"
+    );
+    assert_eq!(node.mempool.len(), 1);
+
+    // P1-8: Benign `MempoolReject` variants (`ConflictingLowerFee`) carry structured classification
+    let mut low_rbf = valid_tx.clone();
+    low_rbf.fees = 400;
+    assert_eq!(
+        node.submit_mempool_tx(&chain, low_rbf),
+        Err(MempoolReject::ConflictingLowerFee)
+    );
+    assert!(MempoolReject::ConflictingLowerFee.is_benign_race());
+
+    // `Transfer-Encoding: chunked` -> `501 Not Implemented`; duplicate `Content-Length` -> `400 Bad Request`
+    {
+        let mut te_conn = TcpStream::connect(rpc_node).unwrap();
+        te_conn
+            .write_all(b"POST /tx HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            .unwrap();
+        for _ in 0..10 {
+            if node.poll_rpc_once(&chain).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut r = String::new();
+        te_conn.read_to_string(&mut r).unwrap();
+        assert!(r.starts_with("HTTP/1.1 501 Not Implemented"), "got: {r:?}");
+
+        let mut dup_conn = TcpStream::connect(rpc_node).unwrap();
+        dup_conn
+            .write_all(b"POST /tx HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n0000")
+            .unwrap();
+        for _ in 0..10 {
+            if node.poll_rpc_once(&chain).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut r2 = String::new();
+        dup_conn.read_to_string(&mut r2).unwrap();
+        assert!(
+            r2.starts_with("HTTP/1.1 400 Bad Request") && r2.contains("duplicate content-length"),
+            "got: {r2:?}"
+        );
+    }
+    drop(idle_conns);
+
+    // =========================================================================
+    // 4. P1-1..4: WalletLatch backup-overwrite defense, non-rewind on committed-record corruption,
+    //    oversized `Tx` upfront rejection, and `0644` `.tmp` hardening!
+    // =========================================================================
+    let wpath = dir.join("hardened_wallet.wal");
+    let wbackup = dir.join("backup_wallet.wal");
+    let mut wl = WalletLatch::create_new(&wpath, os_random_hash().unwrap(), start, level).unwrap();
+
+    // P1-3: Oversized Tx (`body.len() > BLOCK_SIZE - TX_BYTES`) MUST be rejected upfront without
+    // poisoning `wl` or advancing `next_index`!
+    let mut huge_tx = Tx {
+        from: ZERO_HASH,
+        next: ZERO_HASH,
+        fees: 100,
+        work: 1_000,
+        size: BLOCK_SIZE,
+        salt: 0,
+        body: vec![b' '; (BLOCK_SIZE - TX_BYTES + 8) as usize],
+        sign: [0u8; 1024],
+    };
+    assert!(wl.sign_next_tx(&mut huge_tx).is_err());
+    assert_eq!(wl.next_index(), 0, "oversized Tx must not advance next_index");
+
+    // Sign 4 transactions (#0..#3), snapshot `wpath` at #2 (`cp` backup), then sign #2..#3
+    let mut small_tx = Tx {
+        from: ZERO_HASH,
+        next: ZERO_HASH,
+        fees: 100,
+        work: 1_000,
+        size: TX_BYTES,
+        salt: 0,
+        body: Vec::new(),
+        sign: [0u8; 1024],
+    };
+    assert_eq!(wl.sign_next_tx(&mut small_tx).unwrap(), 0);
+    assert_eq!(wl.sign_next_tx(&mut small_tx).unwrap(), 1);
+    std::fs::copy(&wpath, &wbackup).unwrap();
+    assert_eq!(wl.sign_next_tx(&mut small_tx).unwrap(), 2);
+    assert_eq!(wl.sign_next_tx(&mut small_tx).unwrap(), 3);
+
+    // P1-4: Plant a world-readable `0644` stale `.tmp` before `compact_through(2)` -> must unlink & recreate `0600`!
+    let tmp_path = dir.join("hardened_wallet.wal.tmp");
+    std::fs::write(&tmp_path, b"stale world-readable tmp").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    wl.compact_through(2).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&wpath).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "compacted wallet.wal must strictly have 0600 permissions");
+    }
+    drop(wl);
+
+    // P1-2: Flip a single bit in the last committed record (#3's checksum at EOF - 1) -> `open_existing`
+    // MUST fail closed instead of truncating and rewinding `next_index` from 4 to 3!
+    let orig_wal_bytes = std::fs::read(&wpath).unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wpath)
+            .unwrap();
+        f.seek(SeekFrom::End(-1)).unwrap();
+        let mut b = [0u8; 1];
+        std::fs::File::read_exact(&mut f, &mut b).unwrap();
+        f.seek(SeekFrom::End(-1)).unwrap();
+        f.write_all(&[b[0] ^ 0x01]).unwrap();
+    }
+    assert!(
+        WalletLatch::open_existing(&wpath).is_err(),
+        "corrupted committed WAL record MUST fail closed and NEVER rewind WOTS next_index!"
+    );
+
+    // Restore exact in-place bytes of `wpath` (same inode!) -> reopens cleanly at `next_index == 4`
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&wpath)
+            .unwrap();
+        f.write_all(&orig_wal_bytes).unwrap();
+    }
+    let ok_wl = WalletLatch::open_existing(&wpath).unwrap();
+    assert_eq!(ok_wl.next_index(), 4);
+    drop(ok_wl);
+
+    // P1-1: Overwrite `wpath` via `rename` (or `cp` onto new inode) with stale backup from `next_index = 2`
+    // while leaving `.lock` untouched -> `state_inode` + `reserved_next_index` seal MUST reject!
+    let wbackup_mv = dir.join("backup_mv.wal");
+    std::fs::copy(&wbackup, &wbackup_mv).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wbackup_mv, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::rename(&wbackup_mv, &wpath).unwrap();
+    assert!(
+        WalletLatch::open_existing(&wpath).is_err(),
+        "stale backup overwrite of wallet.wal with new inode / lower index MUST fail closed!"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

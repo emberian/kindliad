@@ -283,6 +283,7 @@ pub struct BookFile {
     pub byte_len: usize,
     pub book_start: u32,
     pub types_start: u32,
+    pub types_end: u32,
     pub parsed: LoadedFile,
 }
 
@@ -379,24 +380,83 @@ impl Book {
         }
     }
 
-    /// Coinductive equi-recursive type equality (`Kindliad/NanoBend/TypeEq.lean` in
-    /// [`SpecMode::Kindliad`]; nominal `vm.c` `type_one` in [`SpecMode::KindeliaC`]).
-    ///
-    /// Uses Hopcroft–Karp sparse union-find (`O(K α(K))` in reachable compound nodes `K`,
-    /// zero `O(|Book|)` allocation and zero `O(P·Q)` product-state blowup on coprime `μ`-cycles).
-    pub fn type_one(&self, a: u32, b: u32, body_types: &[TypeNode]) -> bool {
-        if a == b {
-            return true;
+    /// Unroll an intra-file `μ` wrapper (`node.unroll != 0`) belonging to `file_idx` in
+    /// [`SpecMode::Kindliad`], returning the underlying target type ID.
+    #[inline]
+    pub fn unroll_in_file(&self, mut t: u32, file_idx: u32) -> u32 {
+        if self.spec_mode == SpecMode::Kindliad && (t & BODY_TYPE_BIT) == 0 {
+            if let Some(f) = self.files.get(file_idx as usize) {
+                for _ in 0..16 {
+                    if t >= f.types_start && t < f.types_end {
+                        let u = self.get_type(t, &[]).unroll;
+                        if u != 0 {
+                            t = u;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
         }
-        let na = self.get_type(a, body_types);
-        let nb = self.get_type(b, body_types);
+        t
+    }
+
+    /// Coinductive equi-recursive type equality (`Kindliad/NanoBend/TypeEq.lean` in
+    /// [`SpecMode::Kindliad`]; nominal `vm.c` `type_one` in [`SpecMode::KindeliaC`]) with
+    /// explicit file/body ownership scoping (`SPEC.md` §6 L236–243):
+    /// - Nodes inside `own_range` (`lo..hi` without `BODY_TYPE_BIT`) or `body_types` (when
+    ///   `allow_body == true`) are `is_own`: intra-scope `μ` unrollings are chased and compound
+    ///   `Sum`/`And` nodes unify structurally via Hopcroft–Karp sparse union-find (`O(K α(K))`).
+    /// - Compound nodes outside scope (`@0` `Hash`, `@1` `Data`, `@2` `Actn`, or types from
+    ///   another `BookFile`) remain strictly nominal (`ca == cb` required).
+    pub fn type_one_in_scope(
+        &self,
+        a: u32,
+        b: u32,
+        body_types: &[TypeNode],
+        own_range: Option<(u32, u32)>,
+        allow_body: bool,
+    ) -> bool {
+        let is_own = |t: u32| -> bool {
+            if (t & BODY_TYPE_BIT) != 0 {
+                allow_body
+            } else if let Some((lo, hi)) = own_range {
+                t >= lo && t < hi
+            } else {
+                false
+            }
+        };
+        let canon = |mut t: u32| -> u32 {
+            if self.spec_mode == SpecMode::Kindliad {
+                for _ in 0..16 {
+                    if !is_own(t) {
+                        break;
+                    }
+                    let u = self.get_type(t, body_types).unroll;
+                    if u != 0 {
+                        t = u;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            t
+        };
+
+        let ca = canon(a);
+        let cb = canon(b);
+        if ca == cb {
+            return (a == 0 && b == 0) || self.get_type(ca, body_types).tag != TypeTag::Nil;
+        }
+        let na = self.get_type(ca, body_types);
+        let nb = self.get_type(cb, body_types);
         if na.tag != nb.tag || na.tag == TypeTag::Nil {
             return false;
         }
         if !na.tag.has_cells() {
             return true;
         }
-        if self.spec_mode == SpecMode::KindeliaC {
+        if self.spec_mode == SpecMode::KindeliaC || !(is_own(ca) && is_own(cb)) {
             return false;
         }
 
@@ -422,24 +482,32 @@ impl Book {
 
         let mut parent: HashMap<u32, u32> = HashMap::with_capacity(16);
         let mut stack: Vec<(u32, u32)> = Vec::with_capacity(16);
-        parent.insert(a.max(b), a.min(b));
+        parent.insert(ca.max(cb), ca.min(cb));
         stack.push((na.a, nb.a));
         stack.push((na.b, nb.b));
 
-        while let Some((u, v)) = stack.pop() {
-            if u == v {
+        while let Some((raw_u, raw_v)) = stack.pop() {
+            let cu = canon(raw_u);
+            let cv = canon(raw_v);
+            if cu == cv {
+                if cu != 0 && self.get_type(cu, body_types).tag == TypeTag::Nil {
+                    return false;
+                }
                 continue;
             }
-            let nu = self.get_type(u, body_types);
-            let nv = self.get_type(v, body_types);
+            let nu = self.get_type(cu, body_types);
+            let nv = self.get_type(cv, body_types);
             if nu.tag != nv.tag || nu.tag == TypeTag::Nil {
                 return false;
             }
             if !nu.tag.has_cells() {
                 continue;
             }
-            let ru = uf_find(&mut parent, u);
-            let rv = uf_find(&mut parent, v);
+            if !(is_own(cu) && is_own(cv)) {
+                return false;
+            }
+            let ru = uf_find(&mut parent, cu);
+            let rv = uf_find(&mut parent, cv);
             if ru == rv {
                 continue;
             }
@@ -453,6 +521,13 @@ impl Book {
             stack.push((nru.b, nrv.b));
         }
         true
+    }
+
+    /// Scoped type equality defaulting to Tx-body ownership when `body_types` is non-empty, or
+    /// strict cross-file Book nominality (`own_range = None`) when `body_types` is empty.
+    #[inline]
+    pub fn type_one(&self, a: u32, b: u32, body_types: &[TypeNode]) -> bool {
+        self.type_one_in_scope(a, b, body_types, None, !body_types.is_empty())
     }
 
     /// Find the `BookFile` index containing Book entry `entry_id`.

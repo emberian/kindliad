@@ -303,10 +303,10 @@ def genesisActnTy : NanoBend.Ty :=
 
 /-- A single entry in the append-only global `Book` (`SPEC.md` §5 & §6). -/
 inductive BookEntry where
-  /-- Nominal type alias kept in the Book (`@N`), with its underlying type shape and owning file. -/
-  | ty (body : NanoBend.Ty) (fileIdx : Nat)
-  /-- Function or constant kept in the Book (`@N`), with its checked `Def`, local type table
-  context, and owning file index. -/
+  /-- Nominal type alias kept in the Book (`@N`), storing its resolved type reference (into
+  `Book.tyPool`, sharing the canonical `TypeId` on re-aliases `H = @0` / `T = S`) and owning file. -/
+  | ty (aliasTy : NanoBend.Ty) (fileIdx : Nat)
+  /-- Function or constant kept in the Book (`@N`), with its checked `Def` and owning file index. -/
   | fn (def_ : NanoBend.Def) (fileIdx : Nat)
   deriving Repr, Inhabited
 
@@ -318,22 +318,28 @@ structure BookFile where
   firstEntry : Nat
   /-- Number of `Book` entries added by this file (`> 0` for kept files). -/
   entryCount : Nat
+  /-- First `tyPool` slot index allocated by this file. -/
+  firstTySlot : Nat
+  /-- Number of `tyPool` slots allocated by this file. -/
+  tySlotCount : Nat
   /-- Count of `⊤`, `⊥`, `μ`, `&`, `|` type formers written in the file (`defn_cells`). -/
   typeMarks : Nat
   /-- Book entry indices `@N` named in terms across this file's definitions (for transitive `reach`). -/
   termBookDeps : List Nat
   deriving DecidableEq, Repr, Inhabited
 
-/-- Append-only global `Book` (`SPEC.md` §5 & §6). -/
+/-- Append-only global `Book` (`SPEC.md` §5 & §6, `TYPES[]` + `BOOK[]` in `clang/nanobend.c`). -/
 structure Book where
   entries : Array BookEntry
-  files : Array BookFile
+  tyPool  : NanoBend.TyTable
+  files   : Array BookFile
   deriving Repr, Inhabited
 
 /-- Checkpoint mark for atomic `Book` rollback when a transaction's Step 2 fails (`vm_undo`). -/
 structure BookMark where
-  entryLen : Nat
-  fileLen : Nat
+  entryLen   : Nat
+  tyPoolSize : Nat
+  fileLen    : Nat
   deriving DecidableEq, Repr, Inhabited
 
 namespace Book
@@ -342,14 +348,21 @@ namespace Book
 holds `@0 Hash`, `@1 Data`, `@2 Actn` and no executable code. -/
 def genesis : Book where
   entries := #[
-    .ty genesisHashTy 0,
-    .ty genesisDataTy 0,
-    .ty genesisActnTy 0
+    .ty (.ref 0) 0,
+    .ty (.ref 1) 0,
+    .ty (.ref 2) 0
+  ]
+  tyPool := #[
+    .bookDef 0 genesisHashTy,
+    .bookDef 1 genesisDataTy,
+    .bookDef 2 genesisActnTy
   ]
   files := #[
     { byteLen := 0
       firstEntry := 0
       entryCount := 3
+      firstTySlot := 0
+      tySlotCount := 3
       typeMarks := 13
       termBookDeps := [] }
   ]
@@ -358,77 +371,103 @@ def size (b : Book) : Nat := b.entries.size
 
 /-- Whether `b` holds the three Genesis nominal types `@0 Hash`, `@1 Data`, `@2 Actn` (`SPEC.md` §5). -/
 def HasGenesis (b : Book) : Prop :=
-  b.entries[0]? = some (.ty genesisHashTy 0) ∧
-  b.entries[1]? = some (.ty genesisDataTy 0) ∧
-  b.entries[2]? = some (.ty genesisActnTy 0)
+  b.entries[0]? = some (.ty (.ref 0) 0) ∧
+  b.entries[1]? = some (.ty (.ref 1) 0) ∧
+  b.entries[2]? = some (.ty (.ref 2) 0) ∧
+  b.tyPool[0]? = some (.bookDef 0 genesisHashTy) ∧
+  b.tyPool[1]? = some (.bookDef 1 genesisDataTy) ∧
+  b.tyPool[2]? = some (.bookDef 2 genesisActnTy)
 
 theorem HasGenesis.genesis : HasGenesis Book.genesis :=
-  ⟨rfl, rfl, rfl⟩
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem HasGenesis.size_ge_three {b : Book} (h : HasGenesis b) : 3 ≤ b.entries.size := by
-  obtain ⟨_, _, h2⟩ := h
+  obtain ⟨_, _, h2, _, _, _⟩ := h
   obtain ⟨h2lt, _⟩ := Array.getElem?_eq_some_iff.mp h2
   omega
 
+theorem HasGenesis.tyPool_size_ge_three {b : Book} (h : HasGenesis b) : 3 ≤ b.tyPool.size := by
+  obtain ⟨_, _, _, _, _, ht2⟩ := h
+  obtain ⟨h2lt, _⟩ := Array.getElem?_eq_some_iff.mp ht2
+  omega
+
 def mark (b : Book) : BookMark :=
-  ⟨b.entries.size, b.files.size⟩
+  ⟨b.entries.size, b.tyPool.size, b.files.size⟩
 
 /-- Roll `b` back to a saved `BookMark` (`vm_undo` in `clang/vm.c:66-70`). -/
 def rollback (b : Book) (m : BookMark) : Book where
   entries := b.entries.extract 0 m.entryLen
-  files := b.files.extract 0 m.fileLen
+  tyPool  := b.tyPool.extract 0 m.tyPoolSize
+  files   := b.files.extract 0 m.fileLen
 
-/-- Append a newly loaded file's entries to `b`. Per `SPEC.md` §8 L440 ("A file that adds no
-entry is not kept"), an empty list of entries leaves `b` unchanged. -/
+/-- Append a newly loaded file's entries and sealed `tyPool` slots to `b`. Per `SPEC.md` §8 L440
+("A file that adds no entry is not kept"), an empty list of entries leaves `b` unchanged. -/
 def appendFile (b : Book) (byteLen typeMarks : Nat) (termBookDeps : List Nat)
+    (newPoolEntries : Array NanoBend.TyDef)
     (newEntries : List (Sum NanoBend.Ty NanoBend.Def)) : Book :=
   if newEntries.isEmpty then
     b
   else
     let fIdx := b.files.size
     let first := b.entries.size
+    let firstTy := b.tyPool.size
     let mapped := newEntries.map fun
-      | .inl ty => BookEntry.ty ty fIdx
+      | .inl aliasTy => BookEntry.ty aliasTy fIdx
       | .inr d => BookEntry.fn d fIdx
     let f : BookFile := {
       byteLen := byteLen
       firstEntry := first
       entryCount := newEntries.length
+      firstTySlot := firstTy
+      tySlotCount := newPoolEntries.size
       typeMarks := typeMarks
       termBookDeps := termBookDeps
     }
     { entries := b.entries ++ mapped.toArray
+      tyPool := b.tyPool ++ newPoolEntries
       files := b.files.push f }
 
 theorem HasGenesis.appendFile {b : Book} (h : HasGenesis b)
-    (byteLen typeMarks : Nat) (deps : List Nat) (newEntries : List (Sum NanoBend.Ty NanoBend.Def)) :
-    HasGenesis (b.appendFile byteLen typeMarks deps newEntries) := by
+    (byteLen typeMarks : Nat) (deps : List Nat)
+    (newPoolEntries : Array NanoBend.TyDef)
+    (newEntries : List (Sum NanoBend.Ty NanoBend.Def)) :
+    HasGenesis (b.appendFile byteLen typeMarks deps newPoolEntries newEntries) := by
   unfold Book.appendFile
   split
   · exact h
   · have hsz := h.size_ge_three
-    obtain ⟨h0, h1, h2⟩ := h
+    have htsz := h.tyPool_size_ge_three
+    obtain ⟨h0, h1, h2, ht0, ht1, ht2⟩ := h
     dsimp only [HasGenesis]
     rw [Array.getElem?_append_left (by omega),
         Array.getElem?_append_left (by omega),
+        Array.getElem?_append_left (by omega),
+        Array.getElem?_append_left (by omega),
+        Array.getElem?_append_left (by omega),
         Array.getElem?_append_left (by omega)]
-    exact ⟨h0, h1, h2⟩
+    exact ⟨h0, h1, h2, ht0, ht1, ht2⟩
 
 @[simp] theorem rollback_mark (b : Book) : b.rollback b.mark = b := by
   cases b with
-  | mk entries files =>
+  | mk entries tyPool files =>
     simp [rollback, mark]
 
 theorem rollback_appendFile (b : Book) (byteLen typeMarks : Nat) (deps : List Nat)
+    (newPoolEntries : Array NanoBend.TyDef)
     (newEntries : List (Sum NanoBend.Ty NanoBend.Def)) :
-    (b.appendFile byteLen typeMarks deps newEntries).rollback b.mark = b := by
+    (b.appendFile byteLen typeMarks deps newPoolEntries newEntries).rollback b.mark = b := by
   unfold appendFile
   split
   · exact rollback_mark b
   · cases b with
-    | mk entries files =>
+    | mk entries tyPool files =>
       simp only [rollback, mark, Book.mk.injEq]
-      constructor
+      refine ⟨?_, ?_, ?_⟩
+      · apply Array.ext
+        · simp
+        · intro i hi1 hi2
+          simp only [Array.getElem_extract, Nat.zero_add]
+          exact Array.getElem_append_left hi2
       · apply Array.ext
         · simp
         · intro i hi1 hi2
@@ -493,9 +532,20 @@ def reachEntries (b : Book) (alreadyReached : List Nat) (rootEntries : List Nat)
           let w := fileReachWork fIdx f
           let subFiles := f.termBookDeps.filterMap b.entryCodeFile?
           loop fuel (subFiles ++ rest) (fIdx :: reached) (accWork + w)
-  -- Each distinct `fIdx < b.files.size` enters `reached` at most once; fuel bounds total pops.
-  let maxQueueBound := b.files.size * (b.entries.size + 1) + initQueue.length + 1
+  -- Each distinct `fIdx < b.files.size` enters `reached` at most once; adding the sum of
+  -- `termBookDeps.length` across all files bounds total queue pops unconditionally even if
+  -- a `BookFile` carries un-deduplicated `termBookDeps`.
+  let depsSum := b.files.foldl (fun acc f => acc + f.termBookDeps.length) 0
+  let maxQueueBound := b.files.size * (b.entries.size + 1) + depsSum + initQueue.length + 1
   loop maxQueueBound initQueue alreadyReached 0
+
+@[simp] theorem reachEntries_nil (b : Book) (reached : List Nat) :
+    reachEntries b reached [] = (0, reached) := by
+  unfold reachEntries
+  simp only [List.filterMap_nil, List.length_nil]
+  generalize b.files.size * (b.entries.size + 1) +
+    b.files.foldl (fun acc f => acc + f.termBookDeps.length) 0 + 0 + 1 = K
+  cases K <;> rfl
 
 /-- Reaching an already-reached file charges `0` work (`SPEC.md` §6: "once a Tx"). -/
 theorem reachEntries_already_reached (b : Book) (reached : List Nat) (entryIdx : Nat)
@@ -511,7 +561,8 @@ theorem reachEntries_already_reached (b : Book) (reached : List Nat) (entryIdx :
       simp [he]
     rw [hfm]
     simp only [List.length_singleton]
-    generalize b.files.size * (b.entries.size + 1) + 1 + 1 = K
+    generalize b.files.size * (b.entries.size + 1) +
+      b.files.foldl (fun acc f => acc + f.termBookDeps.length) 0 + 1 + 1 = K
     cases K with
     | zero => rfl
     | succ k =>

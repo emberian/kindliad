@@ -583,7 +583,8 @@ private theorem victimSpine_256_strands_low_work_tx (start level : UInt64) (heig
   have hreach_nil : Book.genesis.reachEntries [] [] = (0, []) := by
     unfold Book.reachEntries
     simp only [List.filterMap_nil, List.length_nil]
-    generalize Book.genesis.files.size * (Book.genesis.entries.size + 1) + 0 + 1 = K
+    generalize Book.genesis.files.size * (Book.genesis.entries.size + 1) +
+      Book.genesis.files.foldl (fun acc f => acc + f.termBookDeps.length) 0 + 0 + 1 = K
     cases K <;> rfl
   have hstep2_none : Ledger.execStep2 (Ledger.standardTransferRuntime recipient sendAmt)
       height paidMap Book.genesis tx = none := by

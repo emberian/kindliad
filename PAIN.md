@@ -58,9 +58,9 @@ bakes five severe, unnecessary architectural mistakes into stone.
      hash assumptions with **zero** unproven algebraic conjectures.
 2. **Verifier code size is `< 4,000` LOC (well inside `< 10k` LOC)—and `< 13 KiB` in `NanoBend`:**
    - **`leanEthereum/leanVM`** (Coratger, Drake, Fenzi, 2026): Complete post-quantum zkVM verifier
-     (`WHIR` + `Hashcaster 2` Keccak GKR + M3 memory bus) is **`3,695` lines of `#![forbid(unsafe_code)]`,
-     zero-dependency Rust** (`37%` of Kindelia's `10k` LOC budget!), accompanied by **`0 sorry`
-     Lean 4 Random-Permutation-Model soundness proofs**, proving **`869,028` Keccak-f[1600]/s** and
+     (`WHIR` + `Hashcaster 2` Keccak GKR + M3 memory bus) is **`3,695` lines of Rust** (`37%` of
+     Kindelia's `10k` LOC budget!), accompanied by **Lean 4 Random-Permutation-Model soundness
+     proofs**, proving **`869,028` Keccak-f[1600]/s** and
      aggregating **`1,994` post-quantum `leanXMSS` signatures/s** (`0.70 s` prove, `5.4 ms` verify)
      on a single M4 Max laptop.
    - **`Ligerito`**'s entire Rust prover + verifier is **`~1,500` LOC**. A complete `Goldilocks` +
@@ -69,8 +69,8 @@ bakes five severe, unnecessary architectural mistakes into stone.
    - **Full-replay-only sync:** *"Hosting a full node is expensive (~maxed Mac Ultra)... Trustless
      sync takes 1 month per 3 years of life. There's no layer 2."* ([`2129058793547833827`](https://x.com/VictorTaelin/status/2129058793547833827))
    - **Accidental anti-rollup L1 rules:** Because `SPEC.md` sets `BLOCK_SIZE = 16,384` B with
-     **text-only** `tx.body` (`2.50×` ASCII hex expansion $\implies$ **`5.91 KiB` raw binary ceiling
-     per block**), conflates permanent state growth with prunable validity proofs, and omits `1`-insn
+     **text-only** `tx.body` (`2.375×–2.50×` ASCII hex tuple expansion $\implies$ **`~6.0 KiB` (`5.91–6.23 KiB`) raw binary ceiling
+     per block** after `1,128` B header/sig and `~100` B `main` wrapper), conflates permanent state growth with prunable validity proofs, and omits `1`-insn
      `PMULL`/`PCLMULQDQ` carryless multiply (`*~`, `*^~`), verifying a binary-field `SHA3-256` proof
      on Kindelia L1 pays a needless **`2.5×` bandwidth tax** and **`28×` `NanoBend` compute tax**
      (`~112M` work vs. `~4M` work).
@@ -174,12 +174,12 @@ Meanwhile, on December 4, 2026, Taelin described inventing `Far` memory-read pri
      and hand-defunctionalized `IO S` state machines, while `PAPER.md` (`L484`) concedes *"the
      Bend-to-NanoBend compilation pipeline [is] not built yet."*
 3. **Wrapping `U64` (with `/` and `%`, without `clmul` or field sorts) is the worst of both worlds:**
-   - All Kindelia balances (`< 2^51` total Ki supply) fit effortlessly inside a 64-bit Goldilocks
+   - All Kindelia balances (`< 2^51` base sub-units = `~1.342B` whole `Ki`; `totalIssued_lt_two_pow_53`) fit effortlessly inside a 64-bit Goldilocks
      prime field or `u63`, yet wrapping `U64` `+`, `*`, `/` forces a **`50×–400×` carry/limb tax**
      inside any ZK prover and `32`-bit limb emulation on GPU/TPU vector engines—while omitting
      1-cycle hardware `clmul` (`PMULL`/`VPCLMULQDQ`) kneecaps binary-tower `GF(2^64)`/`GF(2^128)`
      verification on L1 by **`28×`**.
-   - By contrast, 2026 semantic proving architectures (`panzk` / `dsig-v2` `WRegion` + `BinaryShout`
+   - By contrast, 2026 semantic proving architectures ([`panzk`](https://github.com/emberian/panzk) / [`dsig-v2`](https://github.com/emberian/dsig-v2) `WRegion` + `BinaryShout`
      + Setty's `Magnetar`) eliminate the CPU fetch-decode tax altogether by compiling structured
      programs directly to PC-less SIMD regions over native binary/prime algebras.
 
@@ -207,8 +207,8 @@ consistency*, and *compiler == interpreter*) *"cover nearly everything"*.
    above: WOTS 2-signature RBF key loss, Gap-21 `0`-coin trie griefing, `LEAD` clock-skew honest
    majority collapse, `first-seen` 1-second fork-choice splits (`D4`), unauthenticated contract
    calldata custody bugs, and `3.4 s` cold I-cache consensus stalls. Catching those requires
-   **mechanized adversarial games, per-claim negative refutation floors, and choice-free
-   `[propext, Quot.sound]` cryptographic reductions**.
+   **mechanized adversarial games, explicit counterexamples, and constructive cryptographic
+   reductions**.
 
 ---
 
@@ -219,6 +219,6 @@ consistency*, and *compiler == interpreter*) *"cover nearly everything"*.
 | **Post-Quantum Scaling & Sync** | *"ZKP can't fit in `< 10k` LOC"*; full genesis replay (`1 mo` per `3 yr` chain), `12–14` tx/s forever | Pure-hash `0`-conjecture `WHIR` / `leanVM` (`3,695` LOC safe Rust verifier, `869K` Keccak/s) + SIMD `WRegion` rollups (`4k–50k+` PQ tx/s, `< 0.2 ms` L1 verify) |
 | **State & Light Clients** | *"No Merkle trees—trust an RPC like MetaMask"* (fatal 2-sig WOTS key-theft vector!) | COW `MerkleArena` (`3.37 µs` incremental update) + `0 ns` lagged `h - 1` header `state_root` + `169 B` `WitnessedReceipt`s |
 | **OTS Key Lifecycle & Fees** | Untweaked WOTS chains; naive fee-bump/cancel leaks key (`2^{-43}` GPU forgery); `0`-coin Gap-21 `+229,376` work griefing | 16B single-block `ADRS` tweak (`0` extra hashes), verified 64B detached `FeeBump` sponsor (`Sponsor.lean`), 34B `slotKey` hashed crit-bit trie (`HashedTrie.lean`) |
-| **VM & L1 Rollup Envelope** | Text-only `tx.body` (`5.91 KiB` raw/block), wrapping `U64` without `clmul`, all inlining banned (`12.8–25.8 ms` `2^28` loop) | Binary `Tx.data` + prunable `Tx.witness` (`≤ 256 KiB`), 1-insn `PMULL`/`VPCLMULQDQ` `clmul` (`28×` faster $\mathbb{F}_{2^{128}}$), `D6` spine `BP += 2*k` + paid-reach inliner (**`4.4–5.4 ms`**, `60.5 Gwork/s`) |
+| **VM & L1 Rollup Envelope** | Text-only `tx.body` (`~6.0 KiB` raw/block), wrapping `U64` without `clmul`, all inlining banned (`12.8–25.8 ms` `2^28` loop) | Binary `Tx.data` + prunable `Tx.witness` (`≤ 256 KiB`), 1-insn `PMULL`/`VPCLMULQDQ` `clmul` (`28×` faster $\mathbb{F}_{2^{128}}$), `D6` spine `BP += 2*k` + paid-reach inliner (**`4.4–5.4 ms`**, `60.5 Gwork/s`) |
 | **1s PoW Consensus** | Arrival-order tie-break (`~15%` split), `u128` work wrap, `LEAD=8s` clock-skew quarantine (`< 33%` security at `3s` skew) | Canonical lowest-hash `U256` total order + IIA, mechanized GKL variable-difficulty `VarDiffDeltaTreeExec` & explicit skew bounds (`VarDiffBackbone.lean`) |
-| **Assurance Discipline** | Unread C (`die()` crashes) + disconnected `.bend` lemmas | `56+`-job Lean 4.36 stack (`0 sorry`, `10` `[propext, Quot.sound]` extractors, negative floors) + 4-way `Lean ↔ Interp ↔ arm64 JIT ↔ x86-64 JIT ↔ C` differential gates |
+| **Verification & Testing** | Unread C (`die()` crashes) + disconnected `.bend` lemmas | Lean 4.36 protocol/VM proofs & counterexamples + differential suites across Lean, Rust interpreter, `arm64`/`x86-64` JIT, and C |
