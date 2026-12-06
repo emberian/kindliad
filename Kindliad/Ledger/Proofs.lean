@@ -2,6 +2,7 @@ import Kindliad.Bytes
 import Kindliad.Crypto.Sha3
 import Kindliad.Crypto.Winternitz
 import Kindliad.NanoBend.Syntax
+import Kindliad.NanoBend.Eval
 import Kindliad.State.Value
 import Kindliad.State.Trie
 import Kindliad.State.Book
@@ -257,6 +258,7 @@ theorem failedBodyAtomicity {rt : VmRuntime} {start level : UInt64} {height : Na
     simp only [hp, bind, Option.bind] at hap
     cases he : execStep2 rt height paidMap s.book tx with
     | some res =>
+      rcases res with ⟨s', wL, cC, tr⟩
       simp only [he, Option.some.injEq] at hap
       subst hap
       cases hfail
@@ -301,8 +303,8 @@ theorem payAndRotate_inv_and_coin {start level : UInt64} {s : LedgerState} {tx :
 /-- **Non-Reentrancy (`busy_send_reentrancy_fails`)**: Whenever contract `c` is currently active on
 the call stack (`st.map.get c = some .busy`), *any* `Send` targeting `c` fails immediately (`none`). -/
 theorem busy_send_reentrancy_fails (tx : Tx) (st : Step2State) (c : Hash)
-    (coin : UInt64) (argm : List UInt64) (hbusy : st.map.get c = some .busy) :
-    stepSend tx st c coin argm = none := by
+    (coin : UInt64) (argmP : State.PVal) (hbusy : st.map.get c = some .busy) :
+    stepSend tx st c coin argmP = none := by
   unfold stepSend
   dsimp only
   split
@@ -467,9 +469,9 @@ private theorem setTopStat_preserves_inv {paidMap : State.Trie State.Entry} {fro
 
 private theorem callTopMain_preserves_inv {rt : VmRuntime} {oldBook : State.Book} {tx : Tx}
     {height : UInt64} {paidMap : State.Trie State.Entry} {st st' : Step2State}
-    {stat : State.PVal} {coin : UInt64} {argm : List UInt64} {io : State.PVal}
+    {stat : State.PVal} {coin : UInt64} {argmP : State.PVal} {io : State.PVal}
     (hinv : Step2LoopInv paidMap tx.fromAddr st)
-    (hcall : callTopMain rt oldBook tx height st stat coin argm = some (io, st')) :
+    (hcall : callTopMain rt oldBook tx height st stat coin argmP = some (io, st')) :
     Step2LoopInv paidMap tx.fromAddr st' := by
   unfold callTopMain at hcall
   dsimp only at hcall
@@ -477,12 +479,13 @@ private theorem callTopMain_preserves_inv {rt : VmRuntime} {oldBook : State.Book
   · cases hstk : st.stack with
     | nil =>
       simp only [hstk] at hcall
-      cases hrun : rt.runTxBody oldBook tx.body
-          (mainCallArgPVal stat tx.fromAddr coin height argm)
-          (st.work - (workCall + st.metNodes * workNode)) with
+      rcases hal : allocMainCallArg stat tx.fromAddr coin height argmP st.far with ⟨arg, far1⟩
+      simp only [hal] at hcall
+      cases hrun : rt.runTxBody oldBook tx.body arg
+          (st.work - (workCall + st.metNodes * workNode)) far1 with
       | none => simp [hrun] at hcall
       | some res =>
-        rcases res with ⟨io0, w2⟩
+        rcases res with ⟨io0, w2, far2⟩
         simp only [hrun, Option.some.injEq, Prod.mk.injEq] at hcall
         obtain ⟨_, rfl⟩ := hcall
         exact {
@@ -500,12 +503,14 @@ private theorem callTopMain_preserves_inv {rt : VmRuntime} {oldBook : State.Book
     | cons f rest =>
       simp only [hstk] at hcall
       split at hcall
-      · cases hrun : rt.runContract st.book f.main
-            (mainCallArgPVal stat f.fromAddr coin height argm)
-            (st.work - (workCall + st.metNodes * workNode) - (st.book.reachEntries st.reached [f.main]).1) with
+      · rcases hal : allocMainCallArg stat f.fromAddr coin height argmP st.far with ⟨arg, far1⟩
+        simp only [hal] at hcall
+        cases hrun : rt.runContract st.book f.main arg
+            (st.work - (workCall + st.metNodes * workNode) - (st.book.reachEntries st.reached [f.main]).1)
+            far1 with
         | none => simp [hrun] at hcall
         | some res =>
-          rcases res with ⟨io0, w2⟩
+          rcases res with ⟨io0, w2, far2⟩
           simp only [hrun, Option.some.injEq, Prod.mk.injEq] at hcall
           obtain ⟨_, rfl⟩ := hcall
           exact {
@@ -525,9 +530,9 @@ private theorem callTopMain_preserves_inv {rt : VmRuntime} {oldBook : State.Book
 
 private theorem stepDefn_preserves_inv {rt : VmRuntime} {tx : Tx}
     {paidMap : State.Trie State.Entry} {st st' : Step2State}
-    {code ans : List UInt64}
+    {code : List UInt64} {ansP : State.PVal}
     (hinv : Step2LoopInv paidMap tx.fromAddr st)
-    (hstep : stepDefn rt tx st code = some (ans, st')) :
+    (hstep : stepDefn rt tx st code = some (ansP, st')) :
     Step2LoopInv paidMap tx.fromAddr st' := by
   unfold stepDefn at hstep
   dsimp only at hstep
@@ -571,9 +576,9 @@ private theorem stepDefn_preserves_inv {rt : VmRuntime} {tx : Tx}
   · cases hstep
 
 private theorem stepHash_preserves_inv {tx : Tx} {paidMap : State.Trie State.Entry}
-    {st st' : Step2State} {data ans : List UInt64}
+    {st st' : Step2State} {data : List UInt64} {ansP : State.PVal}
     (hinv : Step2LoopInv paidMap tx.fromAddr st)
-    (hstep : stepHash tx st data = some (ans, st')) :
+    (hstep : stepHash tx st data = some (ansP, st')) :
     Step2LoopInv paidMap tx.fromAddr st' := by
   unfold stepHash at hstep
   dsimp only at hstep
@@ -610,16 +615,17 @@ private theorem stepHash_preserves_inv {tx : Tx} {paidMap : State.Trie State.Ent
 
 private theorem stepInst_preserves_inv {rt : VmRuntime} {tx : Tx}
     {paidMap : State.Trie State.Entry} {st st' : Step2State}
-    {mainU initU salt : UInt64} {argm ans : List UInt64}
+    {mainU initU salt : UInt64} {argmP ansP : State.PVal}
     (hinv : Step2LoopInv paidMap tx.fromAddr st)
-    (hstep : stepInst rt tx st mainU initU salt argm = some (ans, st')) :
+    (hstep : stepInst rt tx st mainU initU salt argmP = some (ansP, st')) :
     Step2LoopInv paidMap tx.fromAddr st' := by
   unfold stepInst at hstep
   dsimp only at hstep
   split at hstep
   · split at hstep
     · have hinst_core :
-          ∀ (maker addr : Hash) (inhCoin : UInt64) (firstP : State.PVal) (w3 : Nat) (reached' : List Nat)
+          ∀ (maker addr : Hash) (inhCoin : UInt64) (firstP : State.PVal) (w3 : Nat)
+            (far3 : NanoBend.FarState) (reached' : List Nat)
             (haddr_def : addr = Crypto.hashWith maker salt)
             (hcoin_match : (match st.map.get addr with | some old => old.coinVal | none => 0) = inhCoin.toNat)
             (hnot_cont : ∀ c0 m0 s0, st.map.get addr ≠ some (.contract c0 m0 s0))
@@ -627,13 +633,14 @@ private theorem stepInst_preserves_inv {rt : VmRuntime} {tx : Tx}
           Step2LoopInv paidMap tx.fromAddr { st with
             map := st.map.insert addr (.contract inhCoin mainU.toNat firstP.toVal)
             work := w3
+            far := far3
             metNodes := st.metNodes + st.map.walkNodes addr + st.map.writeWalkNodes addr
             reached := reached'
             dirtyAddrs := addr :: st.dirtyAddrs
             freshStats := (addr, firstP) :: st.freshStats
             trace := st.trace ++ [.inst maker mainU.toNat initU.toNat salt addr]
           } := by
-        intro maker addr inhCoin firstP w3 reached' haddr_def hcoin_match hnot_cont hnot_busy
+        intro maker addr inhCoin firstP w3 far3 reached' haddr_def hcoin_match hnot_cont hnot_busy
         have haddr_not_stk : addr ∉ st.stack.map (·.self) :=
           fun hm => hnot_busy ((hinv.busyIff addr).mpr hm)
         refine {
@@ -706,32 +713,30 @@ private theorem stepInst_preserves_inv {rt : VmRuntime} {tx : Tx}
       | none =>
         simp only [hget] at hstep
         split at hstep
-        · cases hrun : rt.runContract st.book initU.toNat
-              (State.PVal.ofFresh (State.dataToVal argm))
-              (st.work - workInst - (st.book.reachEntries st.reached [initU.toNat]).1) with
+        · cases hrun : rt.runContract st.book initU.toNat argmP
+              (st.work - workInst - (st.book.reachEntries st.reached [initU.toNat]).1) st.far with
           | none => simp [hrun] at hstep
           | some res =>
-            rcases res with ⟨firstP, w3⟩
+            rcases res with ⟨firstP, w3, far1⟩
             simp only [hrun, Option.some.injEq, Prod.mk.injEq] at hstep
             obtain ⟨_, rfl⟩ := hstep
             exact hinst_core (currentSelf tx st.stack) (Crypto.hashWith (currentSelf tx st.stack) salt)
-              0 firstP w3 _ rfl (by simp [hget]) (by simp [hget]) (by simp [hget])
+              0 firstP w3 _ _ rfl (by simp [hget]) (by simp [hget]) (by simp [hget])
         · cases hstep
       | some entry =>
         cases entry with
         | account k c =>
           simp only [hget] at hstep
           split at hstep
-          · cases hrun : rt.runContract st.book initU.toNat
-                (State.PVal.ofFresh (State.dataToVal argm))
-                (st.work - workInst - (st.book.reachEntries st.reached [initU.toNat]).1) with
+          · cases hrun : rt.runContract st.book initU.toNat argmP
+                (st.work - workInst - (st.book.reachEntries st.reached [initU.toNat]).1) st.far with
             | none => simp [hrun] at hstep
             | some res =>
-              rcases res with ⟨firstP, w3⟩
+              rcases res with ⟨firstP, w3, far1⟩
               simp only [hrun, Option.some.injEq, Prod.mk.injEq] at hstep
               obtain ⟨_, rfl⟩ := hstep
               exact hinst_core (currentSelf tx st.stack) (Crypto.hashWith (currentSelf tx st.stack) salt)
-                c firstP w3 _ rfl (by simp [hget, State.Entry.coinVal])
+                c firstP w3 _ _ rfl (by simp [hget, State.Entry.coinVal])
                 (by simp [hget]) (by simp [hget])
           · cases hstep
         | contract _ _ _ => simp [hget] at hstep
@@ -745,6 +750,7 @@ private theorem donePop_preserves_inv {paidMap : State.Trie State.Entry} {fromAd
     (finalStatP : State.PVal) :
     Step2LoopInv paidMap fromAddr { st with
       map := st.map.insert f.self (.contract f.coin f.main finalStatP.toVal)
+      far := st.far.bump (State.statePutCells st.map f.self (.contract f.coin f.main finalStatP.toVal))
       metNodes := st.metNodes + st.map.writeWalkNodes f.self
       dirtyAddrs := f.self :: st.dirtyAddrs
       freshStats := (f.self, finalStatP) :: st.freshStats
@@ -1046,30 +1052,33 @@ private theorem stepSend_credit_inv {tx : Tx} {paidMap : State.Trie State.Entry}
     {map1 : State.Trie State.Entry} {stack1 : List ContractFrame}
     {w1 metNodes' : Nat} {dirty1 : List Hash}
     (hd : PostDebit paidMap tx.fromAddr st coin sender isRoot map1 stack1) :
-    (map1.get addr = none →
+    (∀ far2 : NanoBend.FarState, map1.get addr = none →
       Step2LoopInv paidMap tx.fromAddr { st with
         map := map1.insert addr (.account addr coin)
         work := w1
+        far := far2
         metNodes := metNodes'
         dirtyAddrs := addr :: dirty1
         stack := stack1
         trace := st.trace ++ [.send sender isRoot addr coin false]
       }) ∧
-    (∀ rKey rCoin, map1.get addr = some (.account rKey rCoin) →
+    (∀ rKey rCoin (far2 : NanoBend.FarState), map1.get addr = some (.account rKey rCoin) →
       rCoin.toNat + coin.toNat < UInt64.size →
       Step2LoopInv paidMap tx.fromAddr { st with
         map := map1.insert addr (.account rKey (UInt64.ofNat (rCoin.toNat + coin.toNat)))
         work := w1
+        far := far2
         metNodes := metNodes'
         dirtyAddrs := addr :: dirty1
         stack := stack1
         trace := st.trace ++ [.send sender isRoot addr coin false]
       }) ∧
-    (∀ rCoin rMain rStat, map1.get addr = some (.contract rCoin rMain rStat) →
+    (∀ rCoin rMain rStat (far2 : NanoBend.FarState), map1.get addr = some (.contract rCoin rMain rStat) →
       rCoin.toNat + coin.toNat < UInt64.size →
       Step2LoopInv paidMap tx.fromAddr { st with
         map := map1.insert addr .busy
         work := w1
+        far := far2
         metNodes := metNodes'
         dirtyAddrs := dirty1
         stack := {
@@ -1083,7 +1092,7 @@ private theorem stepSend_credit_inv {tx : Tx} {paidMap : State.Trie State.Entry}
       }) := by
   refine ⟨?_, ?_, ?_⟩
   · -- Branch 1: `map1.get addr = none`
-    intro hnone
+    intro far2 hnone
     have hnot_stk : addr ∉ stack1.map (·.self) := by
       intro hm; have hb := (hd.busyIff addr).mpr hm; rw [hnone] at hb; cases hb
     refine {
@@ -1160,7 +1169,7 @@ private theorem stepSend_credit_inv {tx : Tx} {paidMap : State.Trie State.Entry}
             exact h3
     }
   · -- Branch 2: `map1.get addr = some (.account rKey rCoin)`
-    intro rKey rCoin hacct hfit
+    intro rKey rCoin far2 hacct hfit
     have hnot_stk : addr ∉ stack1.map (·.self) := by
       intro hm; have hb := (hd.busyIff addr).mpr hm; rw [hacct] at hb; cases hb
     let newCoin : UInt64 := UInt64.ofNat (rCoin.toNat + coin.toNat)
@@ -1253,7 +1262,7 @@ private theorem stepSend_credit_inv {tx : Tx} {paidMap : State.Trie State.Entry}
             exact h3
     }
   · -- Branch 3: `map1.get addr = some (.contract rCoin rMain rStat)`
-    intro rCoin rMain rStat hcont hfit
+    intro rCoin rMain rStat far2 hcont hfit
     have hnot_stk : addr ∉ stack1.map (·.self) := by
       intro hm; have hb := (hd.busyIff addr).mpr hm; rw [hcont] at hb; cases hb
     let newCoin : UInt64 := UInt64.ofNat (rCoin.toNat + coin.toNat)
@@ -1374,9 +1383,9 @@ def SendOutcome.state : SendOutcome → Step2State
   | .enteredContract _ _ st => st
 
 private theorem stepSend_preserves_inv {tx : Tx} {paidMap : State.Trie State.Entry}
-    {st : Step2State} {addr : Hash} {coin : UInt64} {argm : List UInt64} {out : SendOutcome}
+    {st : Step2State} {addr : Hash} {coin : UInt64} {argmP : State.PVal} {out : SendOutcome}
     (hinv : Step2LoopInv paidMap tx.fromAddr st)
-    (hstep : stepSend tx st addr coin argm = some out) :
+    (hstep : stepSend tx st addr coin argmP = some out) :
     Step2LoopInv paidMap tx.fromAddr out.state := by
   have hdeb_gen := stepSend_debit_inv (coin := coin) hinv
   unfold stepSend at hstep
@@ -1384,7 +1393,7 @@ private theorem stepSend_preserves_inv {tx : Tx} {paidMap : State.Trie State.Ent
   · dsimp only at hstep
     split at hstep
     · cases hstep
-    · rename_i map1 stack1 metSelf dirty1 isRoot hdeb_opt
+    · rename_i map1 stack1 metSelf dirty1 isRoot far1 hdeb_opt
       have hpost : PostDebit paidMap tx.fromAddr st coin (currentSelf tx st.stack) isRoot map1 stack1 := by
         clear hstep
         cases hstk : st.stack with
@@ -1400,7 +1409,7 @@ private theorem stepSend_preserves_inv {tx : Tx} {paidMap : State.Trie State.Ent
               dsimp only at hdeb_gen hdeb_opt
               by_cases hle : coin ≤ sc
               · simp only [hle, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hdeb_opt
-                obtain ⟨rfl, rfl, _, _, rfl⟩ := hdeb_opt
+                obtain ⟨rfl, rfl, _, _, rfl, _⟩ := hdeb_opt
                 exact hdeb_gen hle
               · simp [hle] at hdeb_opt
             | contract sc m sv =>
@@ -1408,7 +1417,7 @@ private theorem stepSend_preserves_inv {tx : Tx} {paidMap : State.Trie State.Ent
               dsimp only at hdeb_gen hdeb_opt
               by_cases hle : coin ≤ sc
               · simp only [hle, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hdeb_opt
-                obtain ⟨rfl, rfl, _, _, rfl⟩ := hdeb_opt
+                obtain ⟨rfl, rfl, _, _, rfl, _⟩ := hdeb_opt
                 exact hdeb_gen hle
               · simp [hle] at hdeb_opt
             | busy => simp [hfrom] at hdeb_opt
@@ -1417,7 +1426,7 @@ private theorem stepSend_preserves_inv {tx : Tx} {paidMap : State.Trie State.Ent
           dsimp only [currentSelf] at hdeb_gen hdeb_opt ⊢
           by_cases hle : coin ≤ f.coin
           · simp only [hle, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hdeb_opt
-            obtain ⟨rfl, rfl, _, _, rfl⟩ := hdeb_opt
+            obtain ⟨rfl, rfl, _, _, rfl, _⟩ := hdeb_opt
             exact hdeb_gen hle
           · simp [hle] at hdeb_opt
       obtain ⟨hc_none, hc_acct, hc_cont⟩ := stepSend_credit_inv
@@ -1428,7 +1437,7 @@ private theorem stepSend_preserves_inv {tx : Tx} {paidMap : State.Trie State.Ent
       | none =>
         simp only [hrecv, Option.some.injEq] at hstep
         subst hstep
-        exact hc_none hrecv
+        exact hc_none _ hrecv
       | some e =>
         cases e with
         | account rKey rCoin =>
@@ -1437,7 +1446,7 @@ private theorem stepSend_preserves_inv {tx : Tx} {paidMap : State.Trie State.Ent
           · rename_i hfit
             simp only [Option.some.injEq] at hstep
             subst hstep
-            exact hc_acct rKey rCoin hrecv hfit
+            exact hc_acct rKey rCoin _ hrecv hfit
           · cases hstep
         | contract rCoin rMain rStat =>
           simp only [hrecv] at hstep
@@ -1445,7 +1454,7 @@ private theorem stepSend_preserves_inv {tx : Tx} {paidMap : State.Trie State.Ent
           · rename_i hfit
             simp only [Option.some.injEq] at hstep
             subst hstep
-            exact hc_cont rCoin rMain rStat hrecv hfit
+            exact hc_cont rCoin rMain rStat _ hrecv hfit
           · cases hstep
         | busy =>
           simp [hrecv] at hstep
@@ -1465,12 +1474,12 @@ private theorem execLoop_preserves_aux (rt : VmRuntime) (oldBook : State.Book)
   | zero =>
     intro io st stDone hw0 hinv hloop
     rw [execLoop] at hloop
-    cases hdec : decodeIoActn? io with
+    cases hdec : decodeIoStep? io with
     | none => simp [hdec] at hloop
     | some ioAct =>
       simp only [hdec] at hloop
       cases ioAct with
-      | done finalStatP retr =>
+      | done finalStatP retr retrP =>
         cases hstk : st.stack with
         | nil =>
           simp only [hstk, Option.some.injEq] at hloop
@@ -1500,7 +1509,7 @@ private theorem execLoop_preserves_aux (rt : VmRuntime) (oldBook : State.Book)
               have h1 := stepDefn_work_le hact
               have h2 := callTopMain_work_lt hcall
               omega
-        | inst mainU initU salt argm =>
+        | inst mainU initU salt argm argmP =>
           dsimp only at hloop
           split at hloop
           · cases hloop
@@ -1511,7 +1520,7 @@ private theorem execLoop_preserves_aux (rt : VmRuntime) (oldBook : State.Book)
               have h1 := stepInst_work_le hact
               have h2 := callTopMain_work_lt hcall
               omega
-        | send addr coin argm =>
+        | send addr coin argm argmP =>
           dsimp only at hloop
           split at hloop
           · cases hloop
@@ -1545,12 +1554,12 @@ private theorem execLoop_preserves_aux (rt : VmRuntime) (oldBook : State.Book)
   | succ m ih =>
     intro io st stDone hwm hinv hloop
     rw [execLoop] at hloop
-    cases hdec : decodeIoActn? io with
+    cases hdec : decodeIoStep? io with
     | none => simp [hdec] at hloop
     | some ioAct =>
       simp only [hdec] at hloop
       cases ioAct with
-      | done finalStatP retr =>
+      | done finalStatP retr retrP =>
         cases hstk : st.stack with
         | nil =>
           simp only [hstk, Option.some.injEq] at hloop
@@ -1585,7 +1594,7 @@ private theorem execLoop_preserves_aux (rt : VmRuntime) (oldBook : State.Book)
               have hi1 := stepDefn_preserves_inv hsaved_inv hact
               have hi2 := callTopMain_preserves_inv hi1 hcall
               exact ih ioNext stNext stDone (by omega) hi2 hloop
-        | inst mainU initU salt argm =>
+        | inst mainU initU salt argm argmP =>
           dsimp only at hloop
           split at hloop
           · cases hloop
@@ -1598,7 +1607,7 @@ private theorem execLoop_preserves_aux (rt : VmRuntime) (oldBook : State.Book)
               have hi1 := stepInst_preserves_inv hsaved_inv hact
               have hi2 := callTopMain_preserves_inv hi1 hcall
               exact ih ioNext stNext stDone (by omega) hi2 hloop
-        | send addr coin argm =>
+        | send addr coin argm argmP =>
           dsimp only at hloop
           split at hloop
           · cases hloop
@@ -1640,10 +1649,10 @@ private theorem execLoop_preserves_aux (rt : VmRuntime) (oldBook : State.Book)
 
 private theorem execStep2_inv {rt : VmRuntime} {height : Nat}
     {paidMap : State.Trie State.Entry} {oldBook : State.Book} {tx : Tx}
-    {s' : LedgerState} {workLeft : Nat} {trace : List ExecEvent}
+    {s' : LedgerState} {workLeft codeCells : Nat} {trace : List ExecEvent}
     (hcan : State.Trie.Canonical paidMap)
     (hnb : NoBusyAtRest paidMap)
-    (hstep2 : execStep2 rt height paidMap oldBook tx = some (s', workLeft, trace)) :
+    (hstep2 : execStep2 rt height paidMap oldBook tx = some (s', workLeft, codeCells, trace)) :
     ∃ stDone : Step2State,
       s'.map = stDone.map ∧
       s'.book = stDone.book ∧
@@ -1667,11 +1676,12 @@ private theorem execStep2_inv {rt : VmRuntime} {height : Nat}
             split at hstep2
             · split at hstep2
               · simp only [Option.some.injEq, Prod.mk.injEq] at hstep2
-                obtain ⟨hs', _, rfl⟩ := hstep2
+                obtain ⟨hs', _, _, rfl⟩ := hstep2
                 have hinit : Step2LoopInv paidMap tx.fromAddr {
                     map        := paidMap
                     book       := oldBook
                     work       := tx.work.toNat - (oldBook.reachEntries [] bodyDeps).1
+                    far        := NanoBend.FarState.init tx.work.toNat
                     metNodes   := 0
                     codeCells  := 0
                     reached    := (oldBook.reachEntries [] bodyDeps).2
@@ -1721,7 +1731,7 @@ theorem applyTxDetailed_preserves_inv {rt : VmRuntime} {start level : UInt64} {h
       subst hap
       exact ⟨hcan_p, hnb_p⟩
     | some res =>
-      rcases res with ⟨s', wL, tr⟩
+      rcases res with ⟨s', wL, cC, tr⟩
       simp only [he, Option.some.injEq] at hap
       subst hap
       obtain ⟨stDone, hmap, _, _, hstk, hd_inv⟩ := execStep2_inv hcan_p hnb_p he
@@ -1888,7 +1898,7 @@ theorem accountCustody {rt : VmRuntime} {start level : UInt64} {height : Nat}
       subst hap
       exact .inl ⟨coin, ha_paid, Nat.le_refl _⟩
     | some res =>
-      rcases res with ⟨s', wL, tr⟩
+      rcases res with ⟨s', wL, cC, tr⟩
       simp only [he, Option.some.injEq] at hap
       subst hap
       obtain ⟨stDone, hmap, _, htr, _, hd_inv⟩ := execStep2_inv hcan_p hnb_p he
@@ -1962,7 +1972,7 @@ theorem contractCustody {rt : VmRuntime} {start level : UInt64} {height : Nat}
       refine ⟨coin, stat, hc_paid, fun _ => ⟨rfl, rfl⟩, fun _ => ⟨rfl, Nat.le_refl _⟩, ?_⟩
       simp [outgoingContractSends, incomingContractSends]
     | some res =>
-      rcases res with ⟨s', wL, tr⟩
+      rcases res with ⟨s', wL, cC, tr⟩
       simp only [he, Option.some.injEq] at hap
       subst hap
       obtain ⟨stDone, hmap, _, htr, hstk, hd_inv⟩ := execStep2_inv hcan_p hnb_p he
@@ -2003,7 +2013,7 @@ theorem txFeeConservationDetailed {rt : VmRuntime} {start level : UInt64} {heigh
       subst hap
       exact hcoin_p
     | some res =>
-      rcases res with ⟨s', wL, tr⟩
+      rcases res with ⟨s', wL, cC, tr⟩
       simp only [he, Option.some.injEq] at hap
       subst hap
       obtain ⟨stDone, hmap, _, _, hstk, hd_inv⟩ := execStep2_inv hcan_p hnb_p he
@@ -2239,7 +2249,7 @@ theorem applyTx_key_evolution {rt : VmRuntime} {start level : UInt64} {height : 
           subst hd
           exact .inl ⟨c, ha_paid⟩
         | some res =>
-          rcases res with ⟨s2, wL, tr⟩
+          rcases res with ⟨s2, wL, cC, tr⟩
           simp only [he, Option.some.injEq] at hd
           subst hd
           obtain ⟨stDone, hmap, _, _, hstk, hd_inv⟩ := execStep2_inv hcan_p hnb_p he
@@ -2258,7 +2268,7 @@ theorem applyTx_key_evolution {rt : VmRuntime} {start level : UInt64} {height : 
           subst hd
           exact .inl ⟨c1 - tx.fees, hp_from⟩
         | some res =>
-          rcases res with ⟨s2, wL, tr⟩
+          rcases res with ⟨s2, wL, cC, tr⟩
           simp only [he, Option.some.injEq] at hd
           subst hd
           obtain ⟨stDone, hmap, _, _, hstk, hd_inv⟩ := execStep2_inv hcan_p hnb_p he
@@ -2660,34 +2670,34 @@ structure SupportsTransferBody (rt : VmRuntime) (transferBody : ByteArray)
     (recipient : Hash) (sendAmt : UInt64) : Prop where
   body_short : transferBody.size ≤ 256
   body_loads : ∀ b, rt.checkTxBody b (State.bytesUpToZero transferBody) = some []
-  step_send  : ∀ b fromA h w, 32 ≤ w →
-    ∃ pvOut w', w - 32 ≤ w' ∧ w' ≤ w ∧
+  step_send  : ∀ b fromA h w far, 32 ≤ w →
+    let (arg, farIn) := allocMainCallArg bodyInitStatePVal fromA 0 h emptyDataPVal far
+    ∃ pvOut w' far', w - 32 ≤ w' ∧ w' ≤ w ∧ far'.coldLeft = far.coldLeft ∧
       decodeIoActn? pvOut = some (.exec (.send recipient sendAmt []) afterSendStatPVal) ∧
-      rt.runTxBody b transferBody (mainCallArgPVal bodyInitStatePVal fromA 0 h []) w =
-        some (pvOut, w')
-  step_done  : ∀ b fromA h w, 32 ≤ w →
-    ∃ pvOut w', w - 32 ≤ w' ∧ w' ≤ w ∧
+      rt.runTxBody b transferBody arg w farIn = some (pvOut, w', far')
+  step_done  : ∀ b fromA h w far, 32 ≤ w →
+    let (arg, farIn) := allocMainCallArg afterSendStatPVal fromA 0 h emptyDataPVal far
+    ∃ pvOut w' far', w - 32 ≤ w' ∧ w' ≤ w ∧ far'.coldLeft = far.coldLeft ∧
       decodeIoActn? pvOut = some (.done afterSendStatPVal []) ∧
-      rt.runTxBody b transferBody (mainCallArgPVal afterSendStatPVal fromA 0 h []) w =
-        some (pvOut, w')
+      rt.runTxBody b transferBody arg w farIn = some (pvOut, w', far')
 
 /-- Concrete witness `VmRuntime` supporting `SupportsTransferBody` for any `(recipient, sendAmt)`,
 confirming the interface hypothesis is constructively inhabited (`0` vacuity). -/
 def standardTransferRuntime (recipient : Hash) (sendAmt : UInt64) : VmRuntime where
   checkTxBody := fun _ _ => some []
   loadDefn := fun _ _ => none
-  runTxBody := fun _ _ arg w =>
+  runTxBody := fun _ _ arg w far =>
     if 16 ≤ w then
       match arg with
       | .tup _ (.inj _ false .one) _ =>
-        some (encodeIoPVal (.exec (.send recipient sendAmt []) afterSendStatPVal), w - 16)
+        some (encodeIoPVal (.exec (.send recipient sendAmt []) afterSendStatPVal), w - 16, far)
       | .tup _ (.inj _ true .one) _ =>
-        some (encodeIoPVal (.done afterSendStatPVal []), w - 16)
+        some (encodeIoPVal (.done afterSendStatPVal []), w - 16, far)
       | _ => none
     else none
-  runContract := fun _ _ _ _ => none
+  runContract := fun _ _ _ _ _ => none
   runTxBody_work_le := by
-    intro b body arg w pv w' h
+    intro b body arg w far pv w' far' h
     split at h
     · cases arg with
       | tup _ st _ =>
@@ -2697,29 +2707,31 @@ def standardTransferRuntime (recipient : Hash) (sendAmt : UInt64) : VmRuntime wh
           | one =>
             cases side <;>
               simp only [Option.some.injEq, Prod.mk.injEq] at h <;>
-              (obtain ⟨_, rfl⟩ := h; omega)
+              (obtain ⟨_, rfl, rfl⟩ := h; exact ⟨Nat.sub_le _ _, Nat.le_refl _⟩)
           | _ =>
             cases side <;> cases h
         | _ => cases h
       | _ => cases h
     · cases h
-  runContract_work_le := by intro _ _ _ _ _ _ h; cases h
+  runContract_work_le := by intro _ _ _ _ _ _ _ _ h; cases h
 
 theorem standardTransferRuntime_supports (recipient : Hash) (sendAmt : UInt64) :
     SupportsTransferBody (standardTransferRuntime recipient sendAmt) ByteArray.empty
       recipient sendAmt where
   body_short := by decide
   body_loads := fun _ => rfl
-  step_send := fun _ _ _ w hw =>
+  step_send := fun _ fromA h w far hw =>
     ⟨encodeIoPVal (.exec (.send recipient sendAmt []) afterSendStatPVal), w - 16,
-      by omega, Nat.sub_le _ _, decodeIoActn?_encodeIoPVal _,
+      (allocMainCallArg bodyInitStatePVal fromA 0 h emptyDataPVal far).2,
+      by omega, Nat.sub_le _ _, rfl, decodeIoActn?_encodeIoPVal _,
       by have hw16 : 16 ≤ w := by omega
-         simp [standardTransferRuntime, hw16, mainCallArgPVal, bodyInitStatePVal]⟩
-  step_done := fun _ _ _ w hw =>
+         simp [standardTransferRuntime, hw16, allocMainCallArg, bodyInitStatePVal]⟩
+  step_done := fun _ fromA h w far hw =>
     ⟨encodeIoPVal (.done afterSendStatPVal []), w - 16,
-      by omega, Nat.sub_le _ _, decodeIoActn?_encodeIoPVal _,
+      (allocMainCallArg afterSendStatPVal fromA 0 h emptyDataPVal far).2,
+      by omega, Nat.sub_le _ _, rfl, decodeIoActn?_encodeIoPVal _,
       by have hw16 : 16 ≤ w := by omega
-         simp [standardTransferRuntime, hw16, mainCallArgPVal, afterSendStatPVal]⟩
+         simp [standardTransferRuntime, hw16, allocMainCallArg, afterSendStatPVal]⟩
 
 /-- Unsigned transfer template used for salt grinding (`txDigest` does not read `sign`). -/
 def mkUnsignedTransferTx (fromAddr nextKey : Hash) (fees : UInt64)
@@ -2826,15 +2838,11 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     hbody.body_loads s.book
   have hreach0 : s.book.reachEntries [] [] = (0, []) := reachEntries_nil s.book
   let hU64 := UInt64.ofNat height
-  -- Call 1
-  have hw1_ge : 32 ≤ tx.work.toNat - 0 - (workCall + 0 * workNode) := by
-    rw [htx_work_nat]; decide
-  obtain ⟨pvSend, wAfter1, hwA1_lo, hwA1_hi, hdec1, hrun1⟩ :=
-    hbody.step_send s.book fromAddr hU64 (tx.work.toNat - 0 - (workCall + 0 * workNode)) hw1_ge
   let initSt : Step2State := {
     map        := paidMap
     book       := s.book
     work       := tx.work.toNat - 0
+    far        := NanoBend.FarState.init tx.work.toNat
     metNodes   := 0
     codeCells  := 0
     reached    := []
@@ -2844,8 +2852,30 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     stack      := []
     trace      := []
   }
-  have hcall1 : callTopMain rt s.book tx hU64 initSt bodyInitStatePVal 0 [] =
-      some (pvSend, { initSt with work := wAfter1, metNodes := 0 }) := by
+  -- Call 1
+  have hw1_ge : 32 ≤ tx.work.toNat - 0 - (workCall + 0 * workNode) := by
+    rw [htx_work_nat]; decide
+  obtain ⟨pvSend, wAfter1, farAfter1, hwA1_lo, hwA1_hi, hcl1, hdec1_actn, hrun1⟩ :=
+    hbody.step_send s.book fromAddr hU64 (tx.work.toNat - 0 - (workCall + 0 * workNode)) initSt.far hw1_ge
+  have hex_argmP1 : ∃ argmP : State.PVal,
+      decodeIoStep? pvSend =
+        some (.exec (.send recipient sendAmt [] argmP) afterSendStatPVal) := by
+    have hmap := (decodeIoStep?_map_toIoActn pvSend).trans hdec1_actn
+    obtain ⟨step1, hdec1_step, hstep1_to⟩ := Option.map_eq_some_iff.mp hmap
+    cases step1 with
+    | done _ _ _ => cases hstep1_to
+    | exec actnP statP =>
+      simp only [IoStepPVal.toIoActn, IoActn.exec.injEq] at hstep1_to
+      obtain ⟨hactn_eq, rfl⟩ := hstep1_to
+      cases actnP with
+      | defn _ | inst _ _ _ _ _ | hash _ => cases hactn_eq
+      | send a c xs argmP =>
+        simp only [ActnPVal.toActn, Actn.send.injEq] at hactn_eq
+        obtain ⟨rfl, rfl, rfl⟩ := hactn_eq
+        exact ⟨argmP, hdec1_step⟩
+  obtain ⟨argmP1, hdec1⟩ := hex_argmP1
+  have hcall1 : callTopMain rt s.book tx hU64 initSt bodyInitStatePVal 0 emptyDataPVal =
+      some (pvSend, { initSt with work := wAfter1, far := farAfter1, metNodes := 0 }) := by
     unfold callTopMain
     have hpay1 : workCall + initSt.metNodes * workNode ≤ initSt.work := by
       dsimp [initSt]; rw [htx_work_nat]; decide
@@ -2853,13 +2883,15 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     dsimp only [initSt]
     have htf : tx.fromAddr = fromAddr := rfl
     have htb : tx.body = transferBody := rfl
-    rw [htf, htb, hrun1]
+    rw [htf, htb]
+    dsimp only [initSt, allocMainCallArg, allocHashFresh] at hrun1 ⊢
+    rw [hrun1]
   have hwA1_val_lo : 1047520 ≤ wAfter1 := by
     rw [htx_work_nat] at hwA1_lo
     have : workCall = 1024 := rfl
     omega
   -- `stepSend` on `st0Saved`
-  let st0 : Step2State := { initSt with work := wAfter1, metNodes := 0 }
+  let st0 : Step2State := { initSt with work := wAfter1, far := farAfter1, metNodes := 0 }
   let st0Saved := setTopStat st0 afterSendStatPVal
   let map1 := paidMap.insert fromAddr (.account nextKey (coin - fees - sendAmt))
   have hcan_1 : State.Trie.Canonical map1 := hcan_p.insert _ _
@@ -2884,17 +2916,19 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     omega
   -- Unify the two non-contract cases (`none` vs `some (.account rk rc)`) into `(map2, hsend, ...)`
   have hex_map2 :
-      ∃ (map2 : State.Trie State.Entry) (metTotal : Nat),
+      ∃ (map2 : State.Trie State.Entry) (metTotal : Nat) (farSend : NanoBend.FarState),
         metTotal ≤ 1536 ∧
+        farSend.coldLeft = farAfter1.coldLeft ∧
         State.Trie.Canonical map2 ∧
         State.stateCells map2 ≤ State.stateCells paidMap + 10 ∧
         map2.get fromAddr = some (.account nextKey (coin - fees - sendAmt)) ∧
         (match map2.get recipient with | some e => e.coinVal | none => 0) =
           coinOf s recipient + sendAmt.toNat ∧
-        stepSend tx st0Saved recipient sendAmt [] = some (.answer {
+        stepSend tx st0Saved recipient sendAmt argmP1 = some (.answer {
           map        := map2
           book       := s.book
           work       := wAfter1 - workSend
+          far        := farSend
           metNodes   := metTotal
           codeCells  := 0
           reached    := []
@@ -2909,11 +2943,14 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
       rw [hw0]
       simp only [workSend]
       omega
+    let farDeb := farAfter1.bump
+      (State.statePutCells paidMap fromAddr (.account nextKey (coin - fees - sendAmt)))
     rcases hrec_kind with hrec_none | ⟨rk, rc, hrec_acct⟩
     · refine ⟨map1.insert recipient (.account recipient sendAmt),
         0 + (paidMap.walkNodes fromAddr + paidMap.writeWalkNodes fromAddr) +
           map1.walkNodes recipient + map1.writeWalkNodes recipient,
-        by omega, hcan_1.insert _ _, ?_, ?_, ?_, ?_⟩
+        farDeb.bump (State.statePutCells map1 recipient (.account recipient sendAmt)),
+        by omega, rfl, hcan_1.insert _ _, ?_, ?_, ?_, ?_⟩
       · rw [stateCells_insert_account_none hcan_1 hm1_ent_pos (hm1_rec.trans hrec_none), hm1_cells]
         exact Nat.le_refl _
       · rw [State.Trie.get_insert_ne map1 _ hne.symm]
@@ -2941,7 +2978,8 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
       refine ⟨map1.insert recipient (.account rk newRecCoin),
         0 + (paidMap.walkNodes fromAddr + paidMap.writeWalkNodes fromAddr) +
           map1.walkNodes recipient + map1.writeWalkNodes recipient,
-        by omega, hcan_1.insert _ _, ?_, ?_, ?_, ?_⟩
+        farDeb.bump (State.statePutCells map1 recipient (.account rk newRecCoin)),
+        by omega, rfl, hcan_1.insert _ _, ?_, ?_, ?_, ?_⟩
       · rw [stateCells_insert_account_same hcan_1 (hm1_rec.trans hrec_acct), hm1_cells]
         omega
       · rw [State.Trie.get_insert_ne map1 _ hne.symm]
@@ -2959,12 +2997,13 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
         rw [hm1_rec, hrec_acct]
         simp only [hfit, ↓reduceIte]
         rfl
-  obtain ⟨map2, metTotal, hmet_le, hcan_2, hcells_2, hm2_from, hm2_rec, hsend_eq⟩ := hex_map2
+  obtain ⟨map2, metTotal, farSend, hmet_le, hclS, hcan_2, hcells_2, hm2_from, hm2_rec, hsend_eq⟩ := hex_map2
   -- Call 2 & Done
   let st1 : Step2State := {
     map        := map2
     book       := s.book
     work       := wAfter1 - workSend
+    far        := farSend
     metNodes   := metTotal
     codeCells  := 0
     reached    := []
@@ -2982,21 +3021,34 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     dsimp only [st1]
     simp only [workCall, workNode, workSend]
     omega
-  obtain ⟨pvDone, wAfter2, hwA2_lo, _, hdec2, hrun2⟩ :=
-    hbody.step_done s.book fromAddr hU64 (st1.work - (workCall + st1.metNodes * workNode)) hw2_ge
-  have hcall2 : callTopMain rt s.book tx hU64 st1 (getTopStat st1) 0 [] =
-      some (pvDone, { st1 with work := wAfter2, metNodes := 0 }) := by
+  obtain ⟨pvDone, wAfter2, farAfter2, hwA2_lo, hwA2_hi, hcl2, hdec2_actn, hrun2⟩ :=
+    hbody.step_done s.book fromAddr hU64 (st1.work - (workCall + st1.metNodes * workNode)) st1.far hw2_ge
+  have hex_retrP2 : ∃ retrP : State.PVal,
+      decodeIoStep? pvDone = some (.done afterSendStatPVal [] retrP) := by
+    have hmap := (decodeIoStep?_map_toIoActn pvDone).trans hdec2_actn
+    obtain ⟨step2, hdec2_step, hstep2_to⟩ := Option.map_eq_some_iff.mp hmap
+    cases step2 with
+    | exec _ _ => cases hstep2_to
+    | done sP r xsP =>
+      simp only [IoStepPVal.toIoActn, IoActn.done.injEq] at hstep2_to
+      obtain ⟨rfl, rfl⟩ := hstep2_to
+      exact ⟨xsP, hdec2_step⟩
+  obtain ⟨retrP2, hdec2⟩ := hex_retrP2
+  have hcall2 : callTopMain rt s.book tx hU64 st1 (getTopStat st1) 0 emptyDataPVal =
+      some (pvDone, { st1 with work := wAfter2, far := farAfter2, metNodes := 0 }) := by
     unfold callTopMain
     simp only [hpay2, ↓reduceIte]
     dsimp only [st1, getTopStat]
     have htf : tx.fromAddr = fromAddr := rfl
     have htb : tx.body = transferBody := rfl
-    rw [htf, htb, hrun2]
+    rw [htf, htb]
+    dsimp only [st1, allocMainCallArg, allocHashFresh] at hrun2 ⊢
+    rw [hrun2]
   have hwA2_big : 800000 ≤ wAfter2 := by
     dsimp only [st1] at hwA2_lo
     simp only [workCall, workNode, workSend] at hwA2_lo
     omega
-  let st2 : Step2State := { st1 with work := wAfter2, metNodes := 0 }
+  let st2 : Step2State := { st1 with work := wAfter2, far := farAfter2, metNodes := 0 }
   have hloop2 : execLoop rt s.book tx hU64 pvDone st2 = some (setTopStat st2 afterSendStatPVal) := by
     rw [execLoop]
     simp [hdec2, st2, st1]
@@ -3037,10 +3089,18 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     have hd_c : stDone.codeCells = 0 := rfl
     rw [hd_m, hd_c]
     omega
+  have hcold_eq : stDone.far.coldLeft = tx.work.toNat := by
+    have hd_f : stDone.far = farAfter2 := rfl
+    have hinit_c : initSt.far.coldLeft = tx.work.toNat := rfl
+    rw [hd_f, hcl2, hclS, hcl1, hinit_c]
+  have hwA2_le_tx : wAfter2 ≤ tx.work.toNat := by
+    dsimp only [st1] at hwA2_hi
+    omega
   have hstep2_ok :
       execStep2 rt height paidMap s.book tx =
         some ({ map := map2, book := s.book },
           wAfter2 - State.Trie.dirtyBatchCells (entryBodyNewCells []) map2 [recipient, fromAddr] * keepWorkPerCell,
+          0,
           [.send fromAddr true recipient sendAmt false]) := by
     unfold execStep2
     simp only [hsrc_le, ↓reduceIte, hchk, hreach0]
@@ -3048,23 +3108,36 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     simp only [hw0_ok, ↓reduceIte]
     have hinit_eq :
         ({
-          map := paidMap, book := s.book, work := tx.work.toNat - 0, metNodes := 0,
+          map := paidMap, book := s.book, work := tx.work.toNat - 0,
+          far := NanoBend.FarState.init tx.work.toNat, metNodes := 0,
           codeCells := 0, reached := [], dirtyAddrs := [], freshStats := [],
           rootStat := bodyInitStatePVal, stack := [], trace := []
         } : Step2State) = initSt := rfl
     rw [hinit_eq, hcall1]
     dsimp only
-    rw [show ({ initSt with work := wAfter1, metNodes := 0 } : Step2State) = st0 from rfl, hloop1]
+    rw [show ({ initSt with work := wAfter1, far := farAfter1, metNodes := 0 } : Step2State) = st0 from rfl, hloop1]
     dsimp only
     rw [show setTopStat st2 afterSendStatPVal = stDone from rfl]
-    simp only [hkeep_ok, hsize_ok, ↓reduceIte]
-    rfl
+    simp only [hkeep_ok, hsize_ok, ↓reduceIte, hcold_eq]
+    have hd_m : stDone.map = map2 := rfl
+    have hd_b : stDone.book = s.book := rfl
+    have hd_w : stDone.work = wAfter2 := rfl
+    have hd_c : stDone.codeCells = 0 := rfl
+    have hd_fs : stDone.freshStats = [] := rfl
+    have hd_da : stDone.dirtyAddrs = [recipient, fromAddr] := rfl
+    have hd_tr : stDone.trace = [.send fromAddr true recipient sendAmt false] := rfl
+    rw [hd_m, hd_b, hd_w, hd_c, hd_fs, hd_da, hd_tr]
+    simp only [Nat.min_def]
+    split
+    · rfl
+    · omega
   let out : TxOutcome := {
-    state    := { map := map2, book := s.book }
-    paidMap  := paidMap
-    bodyOk   := true
-    workLeft := wAfter2 - State.Trie.dirtyBatchCells (entryBodyNewCells []) map2 [recipient, fromAddr] * keepWorkPerCell
-    trace    := [.send fromAddr true recipient sendAmt false]
+    state     := { map := map2, book := s.book }
+    paidMap   := paidMap
+    bodyOk    := true
+    workLeft  := wAfter2 - State.Trie.dirtyBatchCells (entryBodyNewCells []) map2 [recipient, fromAddr] * keepWorkPerCell
+    codeCells := 0
+    trace     := [.send fromAddr true recipient sendAmt false]
   }
   refine ⟨tx, out, rfl, rfl, rfl, htx_work_le, htx_size_le, hvalid, ?_, rfl, ?_, ?_, ?_⟩
   · unfold applyTxDetailed

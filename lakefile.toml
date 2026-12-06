@@ -3,3 +3,8 @@ defaultTargets = ["Kindliad"]
 
 [[lean_lib]]
 name = "Kindliad"
+
+[[lean_exe]]
+name = "kindliad-eval"
+root = "Kindliad.Cli"
+

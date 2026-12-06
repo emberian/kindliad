@@ -307,7 +307,8 @@ structure WellFormedFrontend (fe : SourceFrontend) : Prop where
       b.entries.size ≤ b'.entries.size
 
 /-- Concrete `Ledger.VmRuntime` executing transaction bodies and contract `main` functions directly
-through the verified `Kindliad.NanoBend.evalPVal` evaluator and checking `SPEC.md` §8 `checkBookInst`. -/
+through the verified `Kindliad.NanoBend.evalPValFromFar` evaluator, threading per-Tx `FarState`,
+and checking `SPEC.md` §8 `checkBookInst`. -/
 def nanoBendVmRuntime (fe : SourceFrontend) : Ledger.VmRuntime where
   checkTxBody := fun book src =>
     match fe.parseTxBody book src with
@@ -315,42 +316,38 @@ def nanoBendVmRuntime (fe : SourceFrontend) : Ledger.VmRuntime where
     | none => none
   loadDefn := fe.loadDefnFile
   checkInst := checkBookInst
-  runTxBody := fun book body arg w =>
+  runTxBody := fun book body arg w far =>
     match fe.parseTxBody book (State.bytesUpToZero body) with
     | none => none
     | some (defs, mainDef, _) =>
-      let rep := NanoBend.evalPVal defs mainDef arg w
-      match rep.outcome, rep.pval with
-      | .done _ left, some pv => some (pv, left)
-      | _, _ => none
-  runContract := fun book fnIdx arg w =>
+      let rep := NanoBend.evalPValFromFar defs mainDef arg w far
+      match rep.rawOutcome with
+      | .val pv => some (pv, rep.rawWorkLeft, rep.far)
+      | _ => none
+  runContract := fun book fnIdx arg w far =>
     match book.entries[fnIdx]? with
     | some (.fn d _) =>
-      let rep := NanoBend.evalPVal (bookDefs book) d arg w
-      match rep.outcome, rep.pval with
-      | .done _ left, some pv => some (pv, left)
-      | _, _ => none
+      let rep := NanoBend.evalPValFromFar (bookDefs book) d arg w far
+      match rep.rawOutcome with
+      | .val pv => some (pv, rep.rawWorkLeft, rep.far)
+      | _ => none
     | _ => none
   runTxBody_work_le := by
-    intro b body arg w pv w' h
+    intro b body arg w far pv w' far' h
     cases hp : fe.parseTxBody b (State.bytesUpToZero body) with
     | none => simp [hp] at h
     | some parsed =>
       rcases parsed with ⟨defs, mainDef, deps⟩
       simp only [hp] at h
-      cases hout : (NanoBend.evalPVal defs mainDef arg w).outcome with
-      | done v' left =>
-        cases hpv : (NanoBend.evalPVal defs mainDef arg w).pval with
-        | none => simp [hout, hpv] at h
-        | some pvOut =>
-          simp only [hout, hpv, Option.some.injEq, Prod.mk.injEq] at h
-          obtain ⟨_, rfl⟩ := h
-          exact (NanoBend.evalDefWith_stack_and_cells_bounded
-            NanoBend.FarConfig.default .leftToRight defs mainDef (some arg) w hout).1
-      | noArm | outOfWork | typeErr =>
-        simp [hout] at h
+      cases hraw : (NanoBend.evalPValFromFar defs mainDef arg w far).rawOutcome with
+      | val pvOut =>
+        simp only [hraw, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨_, rfl, rfl⟩ := h
+        exact NanoBend.evalPValFromFar_work_le hraw
+      | noArm | outOfWork | typeErr | fuelExhausted =>
+        simp [hraw] at h
   runContract_work_le := by
-    intro b fnIdx arg w pv w' h
+    intro b fnIdx arg w far pv w' far' h
     cases hent : b.entries[fnIdx]? with
     | none => simp [hent] at h
     | some entry =>
@@ -358,17 +355,13 @@ def nanoBendVmRuntime (fe : SourceFrontend) : Ledger.VmRuntime where
       | ty _ _ => simp [hent] at h
       | fn d _ =>
         simp only [hent] at h
-        cases hout : (NanoBend.evalPVal (bookDefs b) d arg w).outcome with
-        | done v' left =>
-          cases hpv : (NanoBend.evalPVal (bookDefs b) d arg w).pval with
-          | none => simp [hout, hpv] at h
-          | some pvOut =>
-            simp only [hout, hpv, Option.some.injEq, Prod.mk.injEq] at h
-            obtain ⟨_, rfl⟩ := h
-            exact (NanoBend.evalDefWith_stack_and_cells_bounded
-              NanoBend.FarConfig.default .leftToRight (bookDefs b) d (some arg) w hout).1
-        | noArm | outOfWork | typeErr =>
-          simp [hout] at h
+        cases hraw : (NanoBend.evalPValFromFar (bookDefs b) d arg w far).rawOutcome with
+        | val pvOut =>
+          simp only [hraw, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨_, rfl, rfl⟩ := h
+          exact NanoBend.evalPValFromFar_work_le hraw
+        | noArm | outOfWork | typeErr | fuelExhausted =>
+          simp [hraw] at h
 
 /-! ### Concrete Typechecked NanoBend `transferMainDef` Witness for `neverStranded` -/
 
@@ -488,19 +481,27 @@ private theorem evalExpAux_tup_lr_step (cfg : NanoBend.FarConfig) (defs : Array 
          | other => (other, env2, st2)
        | other => (other, env1, st1)) := rfl
 
+private def mainCallTailPVal (fromA : Hash) (h : UInt64) (far : NanoBend.FarState) : State.PVal :=
+  let b := far.cellsBorn
+  let p_h_a := State.PVal.tup (.fresh b) (.num h) Ledger.emptyDataPVal
+  let p_c_ha := State.PVal.tup (.fresh (b + 1)) (.num 0) p_h_a
+  let (fromP, _) := Ledger.allocHashFresh fromA { far with cellsBorn := b + 2 }
+  State.PVal.tup (.fresh (b + 5)) fromP p_c_ha
+
 private theorem evalFn_fourSteps (fnA fnB : NanoBend.Exp) (side : Bool) (fromA : Hash) (h : UInt64)
-    (f0 w : Nat) (hw : 4 ≤ w) :
-    let restP := State.PVal.tup (.fresh 0) (State.PVal.ofFresh (State.hashToVal fromA))
-      (.tup (.fresh 0) (.num 0) (.tup (.fresh 0) (.num h) (State.PVal.ofFresh (State.dataToVal []))))
+    (f0 w : Nat) (far : NanoBend.FarState) (hw : 4 ≤ w) :
+    let callRes := Ledger.allocMainCallArg (.inj (.fresh 0) side .one) fromA 0 h Ledger.emptyDataPVal far
+    let restP := mainCallTailPVal fromA h far
     let env2 : List NanoBend.EnvEntry :=
       [{ val := restP, use := .never, used := false },
        { val := .one, use := .never, used := false }]
-    let st4 : NanoBend.EvalState := { NanoBend.EvalState.init 0 w with workLeft := w - 4, constFuel := 0 }
+    let st4 : NanoBend.EvalState :=
+      { NanoBend.EvalState.initFromFar 0 w callRes.2 with workLeft := w - 4, constFuel := 0 }
     NanoBend.evalFnAux NanoBend.FarConfig.default .leftToRight #[] (((((f0 + 1) + 1) + 1) + 1) + 1) []
-      [Ledger.mainCallArgPVal (.inj (.fresh 0) side .one) fromA 0 h []]
+      [callRes.1]
       (.get (.mat (some (.lam .never (.lam .never (.body fnA))))
                   (some (.lam .never (.lam .never (.body fnB))))))
-      (NanoBend.EvalState.init 0 w) =
+      (NanoBend.EvalState.initFromFar 0 w callRes.2) =
     (let (re, _, stOut) := NanoBend.evalExpAux NanoBend.FarConfig.default .leftToRight #[] f0 env2 true
        (if side = true then fnB else fnA) st4
      (re, stOut)) := by
@@ -510,13 +511,17 @@ private theorem evalFn_fourSteps (fnA fnB : NanoBend.Exp) (side : Bool) (fromA :
   have hw4 : 1 ≤ w - 1 - 1 - 1 := by omega
   have hsub4 : w - 1 - 1 - 1 - 1 = w - 4 := by omega
   have hsz0 : (#[] : Array NanoBend.Def).size = 0 := rfl
-  have hrd : ∀ st : NanoBend.EvalState, st.cellsBorn = 0 →
-      NanoBend.readFreshCell NanoBend.FarConfig.default 0 st = some st := by
-    intro st hcb; simp [NanoBend.readFreshCell, hcb, NanoBend.FarConfig.default]
+  have hrd : ∀ st : NanoBend.EvalState, st.cellsBorn = far.cellsBorn + 7 →
+      NanoBend.readFreshCell NanoBend.FarConfig.default (far.cellsBorn + 6) st = some st := by
+    intro st hcb
+    have hwin : (far.cellsBorn + 6) + (NanoBend.FarConfig.default).window > far.cellsBorn + 7 := by
+      simp only [NanoBend.FarConfig.default]; omega
+    simp [NanoBend.readFreshCell, hcb, hwin]
   cases side <;> (
-    unfold Ledger.mainCallArgPVal
+    dsimp only [Ledger.allocMainCallArg, mainCallTailPVal]
     rw [NanoBend.evalFnAux.eq_def]
-    simp only [NanoBend.chargeWork, hsz0, NanoBend.EvalState.init, hw1, ↓reduceIte, NanoBend.chargeCellRead]
+    simp only [NanoBend.chargeWork, hsz0, NanoBend.EvalState.initFromFar, hw1, ↓reduceIte,
+      NanoBend.chargeCellRead]
     rw [hrd _ rfl]
     dsimp only
     rw [NanoBend.evalFnAux.eq_def]
@@ -574,108 +579,114 @@ theorem transferFrontend_wellFormed (recipient : Hash) (sendAmt : UInt64) :
     exact ⟨#[], by decide +kernel, transferMainDef_checks recipient sendAmt⟩
   load_appends := by intro _ _ _ _ _ _ h; cases h
 
-private theorem evalPVal_transferMain_step1 (recipient fromA : Hash) (sendAmt h : UInt64)
-    (w : Nat) (hw : 32 ≤ w) :
+private theorem evalPValFromFar_transferMain_step1 (recipient fromA : Hash) (sendAmt h : UInt64)
+    (w : Nat) (far : NanoBend.FarState) (hw : 32 ≤ w) :
+    let callRes := Ledger.allocMainCallArg Ledger.bodyInitStatePVal fromA 0 h Ledger.emptyDataPVal far
+    let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
     ∃ (pv : State.PVal),
-      (NanoBend.evalPVal #[] (transferMainDef recipient sendAmt)
-        (Ledger.mainCallArgPVal Ledger.bodyInitStatePVal fromA 0 h []) w).outcome =
-          .done (Ledger.encodeIoVal (.exec (.send recipient sendAmt []) (.inj true .one))) (w - 21) ∧
-      (NanoBend.evalPVal #[] (transferMainDef recipient sendAmt)
-        (Ledger.mainCallArgPVal Ledger.bodyInitStatePVal fromA 0 h []) w).pval = some pv ∧
+      rep.rawOutcome = .val pv ∧
+      rep.rawWorkLeft = w - 21 ∧
+      rep.far.coldLeft = far.coldLeft ∧
       Ledger.decodeIoActn? pv = some (.exec (.send recipient sendAmt []) Ledger.afterSendStatPVal) := by
+  dsimp only
+  let callRes := Ledger.allocMainCallArg Ledger.bodyInitStatePVal fromA 0 h Ledger.emptyDataPVal far
   have hrk : NanoBend.rankStepBound #[] (transferMainFn recipient sendAmt) = 17 := rfl
   have hF : 17 ≤ NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w := by
     simp [NanoBend.initialFuel, hrk]
   obtain ⟨f2, hf2⟩ : ∃ f2, NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w =
       (((((((f2 + 1) + 1) + 1) + 1) + 1) + 1) + 1) :=
     ⟨NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w - 7, by omega⟩
-  let restP := State.PVal.tup (.fresh 0) (State.PVal.ofFresh (State.hashToVal fromA))
-    (.tup (.fresh 0) (.num 0) (.tup (.fresh 0) (.num h) (State.PVal.ofFresh (State.dataToVal []))))
+  let restP := mainCallTailPVal fromA h far
   let env2 : List NanoBend.EnvEntry :=
     [{ val := restP, use := .never, used := false },
      { val := .one, use := .never, used := false }]
-  let st4 : NanoBend.EvalState := { NanoBend.EvalState.init 0 w with workLeft := w - 4, constFuel := 0 }
+  let st4 : NanoBend.EvalState :=
+    { NanoBend.EvalState.initFromFar 0 w callRes.2 with workLeft := w - 4, constFuel := 0 }
   let actnVal := Ledger.encodeActn (.send recipient sendAmt [])
   have hcA : valExpCost actnVal = 14 := rfl
   have hcS : valExpCost (.inj true .one) = 1 := rfl
   have hactn_d : valExpDepth actnVal ≤ f2 := by
     have : valExpDepth actnVal = 8 := rfl; omega
   have hactn_c : valExpCost actnVal ≤ st4.workLeft := by
-    dsimp [st4, NanoBend.EvalState.init]; omega
+    dsimp [st4, NanoBend.EvalState.initFromFar]; omega
   obtain ⟨pvActn, st5, hevA, htoA, _, hw5, hc5⟩ :=
     evalExpAux_valToExp NanoBend.FarConfig.default #[] actnVal f2 env2 false st4 hactn_d hactn_c
   have hd_stat : valExpDepth (.inj true .one) ≤ f2 := by
     have : valExpDepth (.inj true .one) = 2 := rfl; omega
   have hc_stat : valExpCost (.inj true .one) ≤ st5.workLeft := by
-    dsimp [st4, NanoBend.EvalState.init] at hw5; omega
+    dsimp [st4, NanoBend.EvalState.initFromFar] at hw5; omega
   obtain ⟨pvStat, st6, hevS, htoS, hfreshS, hw6, hc6⟩ :=
     evalExpAux_valToExp NanoBend.FarConfig.default #[] (.inj true .one) f2 env2 false st5 hd_stat hc_stat
   have hpvStat : pvStat = Ledger.afterSendStatPVal := hfreshS true rfl
   subst hpvStat
   have hsz0 : (#[] : Array NanoBend.Def).size = 0 := rfl
-  unfold NanoBend.evalPVal NanoBend.evalWith NanoBend.evalDefWith transferMainDef
+  unfold NanoBend.evalPValFromFar NanoBend.evalDefFromFar transferMainDef
   dsimp only
   rw [hsz0, hf2]
-  unfold Ledger.bodyInitStatePVal transferMainFn
-  rw [evalFn_fourSteps _ _ false fromA h ((f2 + 1) + 1) w (by omega)]
+  have hstep4 := evalFn_fourSteps
+    (.inj true (.tup (valToExp actnVal) (valToExp (.inj true .one))))
+    (.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one))))
+    false fromA h ((f2 + 1) + 1) w far (by omega)
+  dsimp only [Ledger.bodyInitStatePVal, transferMainFn, callRes] at hstep4 ⊢
+  rw [hstep4]
   have hcondF : (if false = true then
       NanoBend.Exp.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one)))
     else
       NanoBend.Exp.inj true (.tup (valToExp actnVal) (valToExp (.inj true .one)))) =
       NanoBend.Exp.inj true (.tup (valToExp actnVal) (valToExp (.inj true .one))) := rfl
   rw [hcondF]
-  have hw7 : 1 ≤ st6.workLeft := by dsimp [st4, NanoBend.EvalState.init] at hw5; omega
-  have hw9 : 1 ≤ st6.workLeft - 1 := by dsimp [st4, NanoBend.EvalState.init] at hw5; omega
+  have hw7 : 1 ≤ st6.workLeft := by dsimp [st4, NanoBend.EvalState.initFromFar] at hw5; omega
+  have hw9 : 1 ≤ st6.workLeft - 1 := by dsimp [st4, NanoBend.EvalState.initFromFar] at hw5; omega
   rw [evalExpAux_inj_step]
   dsimp only
   rw [evalExpAux_tup_lr_step]
   dsimp only
+  dsimp only [env2, st4, callRes, Ledger.bodyInitStatePVal] at hevA
   rw [hevA]
   dsimp only
   rw [hevS]
   dsimp only
   simp only [NanoBend.chargeWork, hsz0, hw7, ↓reduceIte, NanoBend.allocTup, hw9]
   unfold NanoBend.allocInj
-  cases NanoBend.injHasCell (.tup (.fresh st6.cellsBorn) pvActn Ledger.afterSendStatPVal) <;> (
-    simp only [Bool.false_eq_true, ↓reduceIte, NanoBend.RawOutcome.toStepOutcome]
-    refine ⟨_, ?_, rfl, ?_⟩
-    · congr 1
-      · simp [State.PVal.toVal, htoA, Ledger.afterSendStatPVal, Ledger.encodeIoVal, actnVal]
-      · simp only [NanoBend.EvalState.remWork, Nat.min_def]
-        dsimp [st4, NanoBend.EvalState.init] at hw5 hc5
-        have hcl : st6.coldLeft = w := hc6.trans hc5
-        have hwl : st6.workLeft - 1 - 1 = w - 21 := by omega
-        rw [hcl, hwl]
-        split <;> omega
-    · simp [Ledger.decodeIoActn?, htoA, actnVal, Ledger.decodeActn?_encodeActn, Ledger.afterSendStatPVal])
+  have hnc : NanoBend.injHasCell (.tup (.fresh st6.cellsBorn) pvActn Ledger.afterSendStatPVal) = false := rfl
+  rw [hnc]
+  simp only [Bool.false_eq_true, ↓reduceIte, NanoBend.EvalState.toFarState]
+  refine ⟨_, rfl, ?_, ?_, ?_⟩
+  · dsimp [st4, NanoBend.EvalState.initFromFar] at hw5
+    omega
+  · have hcl0 : st4.coldLeft = far.coldLeft := rfl
+    exact hc6.trans (hc5.trans hcl0)
+  · simp [Ledger.decodeIoActn?, htoA, actnVal, Ledger.decodeActn?_encodeActn, Ledger.afterSendStatPVal]
 
-private theorem evalPVal_transferMain_step2 (recipient fromA : Hash) (sendAmt h : UInt64)
-    (w : Nat) (hw : 32 ≤ w) :
+private theorem evalPValFromFar_transferMain_step2 (recipient fromA : Hash) (sendAmt h : UInt64)
+    (w : Nat) (far : NanoBend.FarState) (hw : 32 ≤ w) :
+    let callRes := Ledger.allocMainCallArg Ledger.afterSendStatPVal fromA 0 h Ledger.emptyDataPVal far
+    let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
     ∃ (pv : State.PVal),
-      (NanoBend.evalPVal #[] (transferMainDef recipient sendAmt)
-        (Ledger.mainCallArgPVal Ledger.afterSendStatPVal fromA 0 h []) w).outcome =
-          .done (Ledger.encodeIoVal (.done (.inj true .one) [])) (w - 8) ∧
-      (NanoBend.evalPVal #[] (transferMainDef recipient sendAmt)
-        (Ledger.mainCallArgPVal Ledger.afterSendStatPVal fromA 0 h []) w).pval = some pv ∧
+      rep.rawOutcome = .val pv ∧
+      rep.rawWorkLeft = w - 8 ∧
+      rep.far.coldLeft = far.coldLeft ∧
       Ledger.decodeIoActn? pv = some (.done Ledger.afterSendStatPVal []) := by
+  dsimp only
+  let callRes := Ledger.allocMainCallArg Ledger.afterSendStatPVal fromA 0 h Ledger.emptyDataPVal far
   have hrk : NanoBend.rankStepBound #[] (transferMainFn recipient sendAmt) = 17 := rfl
   have hF : 17 ≤ NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w := by
     simp [NanoBend.initialFuel, hrk]
   obtain ⟨f2, hf2⟩ : ∃ f2, NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w =
       (((((((f2 + 1) + 1) + 1) + 1) + 1) + 1) + 1) :=
     ⟨NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w - 7, by omega⟩
-  let restP := State.PVal.tup (.fresh 0) (State.PVal.ofFresh (State.hashToVal fromA))
-    (.tup (.fresh 0) (.num 0) (.tup (.fresh 0) (.num h) (State.PVal.ofFresh (State.dataToVal []))))
+  let restP := mainCallTailPVal fromA h far
   let env2 : List NanoBend.EnvEntry :=
     [{ val := restP, use := .never, used := false },
      { val := .one, use := .never, used := false }]
-  let st4 : NanoBend.EvalState := { NanoBend.EvalState.init 0 w with workLeft := w - 4, constFuel := 0 }
+  let st4 : NanoBend.EvalState :=
+    { NanoBend.EvalState.initFromFar 0 w callRes.2 with workLeft := w - 4, constFuel := 0 }
   have hcS : valExpCost (.inj true .one) = 1 := rfl
   have hcN : valExpCost (.inj false .one) = 1 := rfl
   have hd_stat : valExpDepth (.inj true .one) ≤ f2 := by
     have : valExpDepth (.inj true .one) = 2 := rfl; omega
   have hc_stat : valExpCost (.inj true .one) ≤ st4.workLeft := by
-    dsimp [st4, NanoBend.EvalState.init]; omega
+    dsimp [st4, NanoBend.EvalState.initFromFar]; omega
   obtain ⟨pvStat, st5, hevS, htoS, hfreshS, hw5, hc5⟩ :=
     evalExpAux_valToExp NanoBend.FarConfig.default #[] (.inj true .one) f2 env2 false st4 hd_stat hc_stat
   have hpvStat : pvStat = Ledger.afterSendStatPVal := hfreshS true rfl
@@ -683,15 +694,19 @@ private theorem evalPVal_transferMain_step2 (recipient fromA : Hash) (sendAmt h 
   have hd_nil : valExpDepth (.inj false .one) ≤ f2 := by
     have : valExpDepth (.inj false .one) = 2 := rfl; omega
   have hc_nil : valExpCost (.inj false .one) ≤ st5.workLeft := by
-    dsimp [st4, NanoBend.EvalState.init] at hw5; omega
+    dsimp [st4, NanoBend.EvalState.initFromFar] at hw5; omega
   obtain ⟨pvNil, st6, hevN, htoN, _, hw6, hc6⟩ :=
     evalExpAux_valToExp NanoBend.FarConfig.default #[] (.inj false .one) f2 env2 false st5 hd_nil hc_nil
   have hsz0 : (#[] : Array NanoBend.Def).size = 0 := rfl
-  unfold NanoBend.evalPVal NanoBend.evalWith NanoBend.evalDefWith transferMainDef
+  unfold NanoBend.evalPValFromFar NanoBend.evalDefFromFar transferMainDef
   dsimp only
   rw [hsz0, hf2]
-  unfold Ledger.afterSendStatPVal transferMainFn
-  rw [evalFn_fourSteps _ _ true fromA h ((f2 + 1) + 1) w (by omega)]
+  have hstep4 := evalFn_fourSteps
+    (.inj true (.tup (valToExp (Ledger.encodeActn (.send recipient sendAmt []))) (valToExp (.inj true .one))))
+    (.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one))))
+    true fromA h ((f2 + 1) + 1) w far (by omega)
+  dsimp only [Ledger.afterSendStatPVal, transferMainFn, callRes] at hstep4 ⊢
+  rw [hstep4]
   have hcondT : (if true = true then
       NanoBend.Exp.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one)))
     else
@@ -699,51 +714,63 @@ private theorem evalPVal_transferMain_step2 (recipient fromA : Hash) (sendAmt h 
         (valToExp (.inj true .one)))) =
       NanoBend.Exp.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one))) := rfl
   rw [hcondT]
-  have hw7 : 1 ≤ st6.workLeft := by dsimp [st4, NanoBend.EvalState.init] at hw5; omega
-  have hw9 : 1 ≤ st6.workLeft - 1 := by dsimp [st4, NanoBend.EvalState.init] at hw5; omega
+  have hw7 : 1 ≤ st6.workLeft := by dsimp [st4, NanoBend.EvalState.initFromFar] at hw5; omega
+  have hw9 : 1 ≤ st6.workLeft - 1 := by dsimp [st4, NanoBend.EvalState.initFromFar] at hw5; omega
   rw [evalExpAux_inj_step]
   dsimp only
   rw [evalExpAux_tup_lr_step]
   dsimp only
+  dsimp only [env2, st4, callRes, Ledger.afterSendStatPVal] at hevS
   rw [hevS]
   dsimp only
   rw [hevN]
   dsimp only
   simp only [NanoBend.chargeWork, hsz0, hw7, ↓reduceIte, NanoBend.allocTup, hw9]
   unfold NanoBend.allocInj
-  cases NanoBend.injHasCell (.tup (.fresh st6.cellsBorn) Ledger.afterSendStatPVal pvNil) <;> (
-    simp only [Bool.false_eq_true, ↓reduceIte, NanoBend.RawOutcome.toStepOutcome]
-    refine ⟨_, ?_, rfl, ?_⟩
-    · congr 1
-      · simp [State.PVal.toVal, htoN, Ledger.afterSendStatPVal, Ledger.encodeIoVal, State.dataToVal]
-      · simp only [NanoBend.EvalState.remWork, Nat.min_def]
-        dsimp [st4, NanoBend.EvalState.init] at hw5 hc5
-        have hcl : st6.coldLeft = w := hc6.trans hc5
-        have hwl : st6.workLeft - 1 - 1 = w - 8 := by omega
-        rw [hcl, hwl]
-        split <;> omega
-    · simp [Ledger.decodeIoActn?, htoN, State.valToData?, Ledger.afterSendStatPVal])
+  have hnc : NanoBend.injHasCell
+      (.tup (.fresh st6.cellsBorn) (.inj (.fresh 0) true .one) pvNil) = false := rfl
+  rw [hnc]
+  simp only [Bool.false_eq_true, ↓reduceIte, NanoBend.EvalState.toFarState]
+  refine ⟨_, rfl, ?_, ?_, ?_⟩
+  · dsimp [st4, NanoBend.EvalState.initFromFar] at hw5
+    omega
+  · have hcl0 : st4.coldLeft = far.coldLeft := rfl
+    exact hc6.trans (hc5.trans hcl0)
+  · simp [Ledger.decodeIoActn?, htoN, State.valToData?]
 
 /-- `nanoBendVmRuntime (transferFrontend recipient sendAmt)` satisfies `Ledger.SupportsTransferBody`
 via the concrete `checkDef = true` NanoBend AST `transferMainDef`, discharging `neverStranded`
-end-to-end through `Kindliad.NanoBend.evalPVal` (`21` work on Step 1, `8` work on Step 2). -/
+end-to-end through `Kindliad.NanoBend.evalPValFromFar` (`21` work on Step 1, `8` work on Step 2,
+`0` cold reads regardless of prior `FarState` history). -/
 theorem nanoBendVmRuntime_supportsTransferBody (recipient : Hash) (sendAmt : UInt64) :
     Ledger.SupportsTransferBody (nanoBendVmRuntime (transferFrontend recipient sendAmt))
       ByteArray.empty recipient sendAmt where
   body_short := by decide
   body_loads := fun _ => rfl
   step_send := by
-    intro b fromA h w hw
-    obtain ⟨pv, hout, hpv, hdec⟩ := evalPVal_transferMain_step1 recipient fromA sendAmt h w hw
-    refine ⟨pv, w - 21, by omega, Nat.sub_le _ _, hdec, ?_⟩
-    dsimp [nanoBendVmRuntime, transferFrontend]
-    rw [hout, hpv]
+    intro b fromA h w far hw
+    obtain ⟨pv, hraw, hwl, hcl, hdec⟩ :=
+      evalPValFromFar_transferMain_step1 recipient fromA sendAmt h w far hw
+    let callRes := Ledger.allocMainCallArg Ledger.bodyInitStatePVal fromA 0 h Ledger.emptyDataPVal far
+    let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
+    refine ⟨pv, w - 21, rep.far, by omega, Nat.sub_le _ _, hcl, hdec, ?_⟩
+    dsimp only [nanoBendVmRuntime, transferFrontend]
+    change (match rep.rawOutcome with
+      | .val pv => some (pv, rep.rawWorkLeft, rep.far)
+      | _ => none) = some (pv, w - 21, rep.far)
+    rw [hraw, hwl]
   step_done := by
-    intro b fromA h w hw
-    obtain ⟨pv, hout, hpv, hdec⟩ := evalPVal_transferMain_step2 recipient fromA sendAmt h w hw
-    refine ⟨pv, w - 8, by omega, Nat.sub_le _ _, hdec, ?_⟩
-    dsimp [nanoBendVmRuntime, transferFrontend]
-    rw [hout, hpv]
+    intro b fromA h w far hw
+    obtain ⟨pv, hraw, hwl, hcl, hdec⟩ :=
+      evalPValFromFar_transferMain_step2 recipient fromA sendAmt h w far hw
+    let callRes := Ledger.allocMainCallArg Ledger.afterSendStatPVal fromA 0 h Ledger.emptyDataPVal far
+    let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
+    refine ⟨pv, w - 8, rep.far, by omega, Nat.sub_le _ _, hcl, hdec, ?_⟩
+    dsimp only [nanoBendVmRuntime, transferFrontend]
+    change (match rep.rawOutcome with
+      | .val pv => some (pv, rep.rawWorkLeft, rep.far)
+      | _ => none) = some (pv, w - 8, rep.far)
+    rw [hraw, hwl]
 
 /-- Translate `NanoBend.StepOutcome` 1-for-1 into `Machine.RunOutcome`. -/
 def toMachineOutcome : NanoBend.StepOutcome → Machine.RunOutcome

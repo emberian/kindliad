@@ -46,6 +46,17 @@ def stateCells (m : Trie Entry) : Nat :=
   if m.entries = 0 then 0
   else m.sumBy (fun e => 4 + e.bodyCells) + 2 * (m.entries - 1)
 
+/-- Run-arena pair cells allocated by `entry_val` (`clang/state.c:69-85`, `state.rs:181-200`):
+`4` for `.account` (`3` in `hash_val` + `1` outer pair), `2` for `.contract`, `0` for `.busy`. -/
+def entryAllocCells : Entry → Nat
+  | .account _ _ => 4
+  | .contract _ _ _ => 2
+  | .busy => 0
+
+/-- Total run-arena pair cells allocated by `state_set` / `state_put` (`state.rs:317-351`). -/
+def statePutCells (m : Trie Entry) (addr : Hash) (e : Entry) : Nat :=
+  entryAllocCells e + m.mapSetCells addr
+
 /-- Compact self-delimiting base-128 `ByteArray` encoding of `Nat` (`O(log n)` bytes). -/
 def encodeNat : Nat → ByteArray
   | 0 => ⟨#[0]⟩

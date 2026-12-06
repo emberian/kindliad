@@ -2,6 +2,7 @@ import Kindliad.Bytes
 import Kindliad.Crypto.Sha3
 import Kindliad.Crypto.Winternitz
 import Kindliad.NanoBend.Syntax
+import Kindliad.NanoBend.Eval
 import Kindliad.State.Value
 import Kindliad.State.Trie
 import Kindliad.State.Book
@@ -46,14 +47,18 @@ structure VmRuntime where
   `(main : S & .. → IO S, init : Data → S)` pair (`def_main` & `def_init` in `clang/vm.c:124-153`). -/
   checkInst : State.Book → (mainIdx : Nat) → (initIdx : Nat) → Bool :=
     fun b m i => decide (m < b.size ∧ i < b.size)
-  /-- Run the transaction `body`'s `main` on 5-tuple `arg : State.PVal` with work budget `w`,
-  returning `(ioPVal, workLeft)`. -/
-  runTxBody : State.Book → ByteArray → State.PVal → (work : Nat) → Option (State.PVal × Nat)
-  /-- Run Book function `fnIdx` (`main` or `init`) on `arg : State.PVal` with work budget `w`,
-  returning `(resultPVal, workLeft)`. -/
-  runContract : State.Book → (fnIdx : Nat) → State.PVal → (work : Nat) → Option (State.PVal × Nat)
-  runTxBody_work_le : ∀ b body arg w pv w', runTxBody b body arg w = some (pv, w') → w' ≤ w
-  runContract_work_le : ∀ b fn arg w pv w', runContract b fn arg w = some (pv, w') → w' ≤ w
+  /-- Run the transaction `body`'s `main` on 5-tuple `arg : State.PVal` with step-work budget `w`
+  and per-Tx `FarState`, returning `(ioPVal, rawWorkLeft, far')`. -/
+  runTxBody : State.Book → ByteArray → State.PVal → (work : Nat) → NanoBend.FarState →
+    Option (State.PVal × Nat × NanoBend.FarState)
+  /-- Run Book function `fnIdx` (`main` or `init`) on `arg : State.PVal` with step-work budget `w`
+  and per-Tx `FarState`, returning `(resultPVal, rawWorkLeft, far')`. -/
+  runContract : State.Book → (fnIdx : Nat) → State.PVal → (work : Nat) → NanoBend.FarState →
+    Option (State.PVal × Nat × NanoBend.FarState)
+  runTxBody_work_le : ∀ b body arg w far pv w' far',
+    runTxBody b body arg w far = some (pv, w', far') → w' ≤ w ∧ far'.coldLeft ≤ far.coldLeft
+  runContract_work_le : ∀ b fn arg w far pv w' far',
+    runContract b fn arg w far = some (pv, w', far') → w' ≤ w ∧ far'.coldLeft ≤ far.coldLeft
 
 /-! ## §2. `LedgerState`, Rest Invariants, and Balance Projections -/
 
@@ -149,6 +154,7 @@ structure Step2State where
   map        : State.Trie State.Entry
   book       : State.Book
   work       : Nat
+  far        : NanoBend.FarState
   metNodes   : Nat
   codeCells  : Nat
   reached    : List Nat
@@ -194,29 +200,30 @@ def setTopStat (st : Step2State) (nextStat : State.PVal) : Step2State :=
   | [] => { st with rootStat := nextStat }
   | f :: rest => { st with stack := { f with stat := nextStat } :: rest }
 
-/-- Invoke the `main` of the active frame on `(stat, from, coin, height, argm)`, paying
-`workCall + metNodes * workNode` upfront and resetting `metNodes := 0` (`exec_call` in `clang/exec.c:143-155`). -/
+/-- Invoke the `main` of the active frame on `(stat, from, coin, height, argmP)`, paying
+`workCall + metNodes * workNode` upfront, allocating the 7-cell 5-tuple on `st.far`, and
+resetting `metNodes := 0` (`exec_call` in `clang/exec.c:143-155`, `exec.rs:178-195`). -/
 def callTopMain (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt64)
-    (st : Step2State) (stat : State.PVal) (coin : UInt64) (argm : List UInt64) :
+    (st : Step2State) (stat : State.PVal) (coin : UInt64) (argmP : State.PVal) :
     Option (State.PVal × Step2State) :=
   let callCost := workCall + st.metNodes * workNode
   if callCost ≤ st.work then
     let w1 := st.work - callCost
     match st.stack with
     | [] =>
-      let arg := mainCallArgPVal stat tx.fromAddr coin height argm
-      match rt.runTxBody oldBook tx.body arg w1 with
-      | some (io, w2) =>
-        some (io, { st with work := w2, metNodes := 0 })
+      let (arg, far1) := allocMainCallArg stat tx.fromAddr coin height argmP st.far
+      match rt.runTxBody oldBook tx.body arg w1 far1 with
+      | some (io, w2, far2) =>
+        some (io, { st with work := w2, far := far2, metNodes := 0 })
       | none => none
     | f :: _ =>
       let (reachCost, reached') := st.book.reachEntries st.reached [f.main]
       if reachCost ≤ w1 then
         let w1' := w1 - reachCost
-        let arg := mainCallArgPVal stat f.fromAddr coin height argm
-        match rt.runContract st.book f.main arg w1' with
-        | some (io, w2) =>
-          some (io, { st with work := w2, metNodes := 0, reached := reached' })
+        let (arg, far1) := allocMainCallArg stat f.fromAddr coin height argmP st.far
+        match rt.runContract st.book f.main arg w1' far1 with
+        | some (io, w2, far2) =>
+          some (io, { st with work := w2, far := far2, metNodes := 0, reached := reached' })
         | none => none
       else
         none
@@ -224,9 +231,9 @@ def callTopMain (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt
     none
 
 theorem callTopMain_work_lt {rt : VmRuntime} {oldBook : State.Book} {tx : Tx} {height : UInt64}
-    {st : Step2State} {stat : State.PVal} {coin : UInt64} {argm : List UInt64}
+    {st : Step2State} {stat : State.PVal} {coin : UInt64} {argmP : State.PVal}
     {io : State.PVal} {st' : Step2State}
-    (h : callTopMain rt oldBook tx height st stat coin argm = some (io, st')) :
+    (h : callTopMain rt oldBook tx height st stat coin argmP = some (io, st')) :
     st'.work < st.work := by
   unfold callTopMain at h
   dsimp only at h
@@ -236,37 +243,40 @@ theorem callTopMain_work_lt {rt : VmRuntime} {oldBook : State.Book} {tx : Tx} {h
     cases hstk : st.stack with
     | nil =>
       simp only [hstk] at h
-      cases hrun : rt.runTxBody oldBook tx.body
-          (mainCallArgPVal stat tx.fromAddr coin height argm)
-          (st.work - (workCall + st.metNodes * workNode)) with
+      rcases hal : allocMainCallArg stat tx.fromAddr coin height argmP st.far with ⟨arg, far1⟩
+      simp only [hal] at h
+      cases hrun : rt.runTxBody oldBook tx.body arg
+          (st.work - (workCall + st.metNodes * workNode)) far1 with
       | none => simp [hrun] at h
       | some res =>
-        rcases res with ⟨io0, w2⟩
+        rcases res with ⟨io0, w2, far2⟩
         simp only [hrun, Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨_, rfl⟩ := h
-        have hle := rt.runTxBody_work_le _ _ _ _ _ _ hrun
+        have hle := (rt.runTxBody_work_le _ _ _ _ _ _ _ _ hrun).1
         dsimp only
         omega
     | cons f rest =>
       simp only [hstk] at h
       split at h
-      · cases hrun : rt.runContract st.book f.main
-            (mainCallArgPVal stat f.fromAddr coin height argm)
-            (st.work - (workCall + st.metNodes * workNode) - (st.book.reachEntries st.reached [f.main]).1) with
+      · rcases hal : allocMainCallArg stat f.fromAddr coin height argmP st.far with ⟨arg, far1⟩
+        simp only [hal] at h
+        cases hrun : rt.runContract st.book f.main arg
+            (st.work - (workCall + st.metNodes * workNode) - (st.book.reachEntries st.reached [f.main]).1)
+            far1 with
         | none => simp [hrun] at h
         | some res =>
-          rcases res with ⟨io0, w2⟩
+          rcases res with ⟨io0, w2, far2⟩
           simp only [hrun, Option.some.injEq, Prod.mk.injEq] at h
           obtain ⟨_, rfl⟩ := h
-          have hle := rt.runContract_work_le _ _ _ _ _ _ hrun
+          have hle := (rt.runContract_work_le _ _ _ _ _ _ _ _ hrun).1
           dsimp only
           omega
       · cases h
   · cases h
 
-/-- Execute one `Defn(code)` action (`exec_defn` in `clang/exec.c:171-188`). -/
+/-- Execute one `Defn(code)` action (`exec_defn` in `clang/exec.c:171-188`, `exec.rs:208-230`). -/
 def stepDefn (rt : VmRuntime) (tx : Tx) (st : Step2State) (code : List UInt64) :
-    Option (List UInt64 × Step2State) :=
+    Option (State.PVal × Step2State) :=
   let cost := defnBaseWork + code.length * defnWordWork
   if cost ≤ st.work then
     let w1 := st.work - cost
@@ -278,10 +288,11 @@ def stepDefn (rt : VmRuntime) (tx : Tx) (st : Step2State) (code : List UInt64) :
         | some (book', _, entriesAdded, typeMarks) =>
           let addedCells := State.Book.defnCells code.length entriesAdded typeMarks
           let caller := currentSelf tx st.stack
-          let ans := [UInt64.ofNat fromIdx]
-          some (ans, { st with
+          let (ansP, far1) := allocDataFresh [UInt64.ofNat fromIdx] st.far
+          some (ansP, { st with
             book := book'
             work := w1
+            far := far1
             codeCells := st.codeCells + addedCells
             trace := st.trace ++ [.defn caller code.length]
           })
@@ -291,8 +302,8 @@ def stepDefn (rt : VmRuntime) (tx : Tx) (st : Step2State) (code : List UInt64) :
   else none
 
 theorem stepDefn_work_le {rt : VmRuntime} {tx : Tx} {st : Step2State} {code : List UInt64}
-    {ans : List UInt64} {st' : Step2State}
-    (h : stepDefn rt tx st code = some (ans, st')) : st'.work ≤ st.work := by
+    {ansP : State.PVal} {st' : Step2State}
+    (h : stepDefn rt tx st code = some (ansP, st')) : st'.work ≤ st.work := by
   unfold stepDefn at h
   dsimp only at h
   split at h
@@ -309,10 +320,11 @@ theorem stepDefn_work_le {rt : VmRuntime} {tx : Tx} {st : Step2State} {code : Li
     · cases h
   · cases h
 
-/-- Execute one `Inst(mainU, initU, salt, argm)` action (`exec_inst` in `clang/exec.c:193-226`). -/
+/-- Execute one `Inst(mainU, initU, salt, argmP)` action (`exec_inst` in `clang/exec.c:193-226`,
+`exec.rs:232-293`), passing `argmP` directly to `init` and accounting exact run-arena births. -/
 def stepInst (rt : VmRuntime) (tx : Tx) (st : Step2State)
-    (mainU initU salt : UInt64) (argm : List UInt64) :
-    Option (List UInt64 × Step2State) :=
+    (mainU initU salt : UInt64) (argmP : State.PVal) :
+    Option (State.PVal × Step2State) :=
   if workInst ≤ st.work then
     let w1 := st.work - workInst
     let mainIdx := mainU.toNat
@@ -331,15 +343,17 @@ def stepInst (rt : VmRuntime) (tx : Tx) (st : Step2State)
         let (reachCost, reached') := st.book.reachEntries st.reached [initIdx]
         if reachCost ≤ w1 then
           let w2 := w1 - reachCost
-          let initArg := State.PVal.ofFresh (State.dataToVal argm)
-          match rt.runContract st.book initIdx initArg w2 with
-          | some (firstP, w3) =>
+          match rt.runContract st.book initIdx argmP w2 st.far with
+          | some (firstP, w3, far1) =>
+            let newEntry := State.Entry.contract inheritedCoin mainIdx firstP.toVal
             let metWrite := st.map.writeWalkNodes addr
-            let map' := st.map.insert addr (.contract inheritedCoin mainIdx firstP.toVal)
-            let ans := State.hashToLimbs addr
-            some (ans, { st with
+            let map' := st.map.insert addr newEntry
+            let far2 := far1.bump (State.statePutCells st.map addr newEntry)
+            let (ansP, far3) := allocDataFresh (State.hashToLimbs addr) far2
+            some (ansP, { st with
               map := map'
               work := w3
+              far := far3
               metNodes := st.metNodes + metRead + metWrite
               reached := reached'
               dirtyAddrs := addr :: st.dirtyAddrs
@@ -352,8 +366,8 @@ def stepInst (rt : VmRuntime) (tx : Tx) (st : Step2State)
   else none
 
 theorem stepInst_work_le {rt : VmRuntime} {tx : Tx} {st : Step2State}
-    {mainU initU salt : UInt64} {argm : List UInt64} {ans : List UInt64} {st' : Step2State}
-    (h : stepInst rt tx st mainU initU salt argm = some (ans, st')) : st'.work ≤ st.work := by
+    {mainU initU salt : UInt64} {argmP ansP : State.PVal} {st' : Step2State}
+    (h : stepInst rt tx st mainU initU salt argmP = some (ansP, st')) : st'.work ≤ st.work := by
   unfold stepInst at h
   dsimp only at h
   split at h
@@ -362,14 +376,14 @@ theorem stepInst_work_le {rt : VmRuntime} {tx : Tx} {st : Step2State}
       | none =>
         simp only [hget] at h
         split at h
-        · cases hrun : rt.runContract st.book initU.toNat (State.PVal.ofFresh (State.dataToVal argm))
-              (st.work - workInst - (st.book.reachEntries st.reached [initU.toNat]).1) with
+        · cases hrun : rt.runContract st.book initU.toNat argmP
+              (st.work - workInst - (st.book.reachEntries st.reached [initU.toNat]).1) st.far with
           | none => simp [hrun] at h
           | some res =>
-            rcases res with ⟨firstP, w3⟩
+            rcases res with ⟨firstP, w3, far1⟩
             simp only [hrun, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨_, rfl⟩ := h
-            have hle := rt.runContract_work_le _ _ _ _ _ _ hrun
+            have hle := (rt.runContract_work_le _ _ _ _ _ _ _ _ hrun).1
             dsimp only; omega
         · cases h
       | some entry =>
@@ -377,14 +391,14 @@ theorem stepInst_work_le {rt : VmRuntime} {tx : Tx} {st : Step2State}
         | account k c =>
           simp only [hget] at h
           split at h
-          · cases hrun : rt.runContract st.book initU.toNat (State.PVal.ofFresh (State.dataToVal argm))
-                (st.work - workInst - (st.book.reachEntries st.reached [initU.toNat]).1) with
+          · cases hrun : rt.runContract st.book initU.toNat argmP
+                (st.work - workInst - (st.book.reachEntries st.reached [initU.toNat]).1) st.far with
             | none => simp [hrun] at h
             | some res =>
-              rcases res with ⟨firstP, w3⟩
+              rcases res with ⟨firstP, w3, far1⟩
               simp only [hrun, Option.some.injEq, Prod.mk.injEq] at h
               obtain ⟨_, rfl⟩ := h
-              have hle := rt.runContract_work_le _ _ _ _ _ _ hrun
+              have hle := (rt.runContract_work_le _ _ _ _ _ _ _ _ hrun).1
               dsimp only; omega
           · cases h
         | contract _ _ _ => simp [hget] at h
@@ -392,53 +406,61 @@ theorem stepInst_work_le {rt : VmRuntime} {tx : Tx} {st : Step2State}
     · cases h
   · cases h
 
-/-- Outcome of `stepSend`: either immediate `answer` `[]` (sent to account / unallocated) or
+/-- Outcome of `stepSend`: either immediate `answer` `-$` (sent to account / unallocated) or
 `enteredContract` (pushed a `ContractFrame` onto `stack` whose `main` must now be called). -/
 inductive SendOutcome where
   | answer (st : Step2State)
-  | enteredContract (coin : UInt64) (argm : List UInt64) (st : Step2State)
+  | enteredContract (coin : UInt64) (argmP : State.PVal) (st : Step2State)
 
-/-- Execute one `Send(addr, coin, argm)` action (`exec_send` in `clang/exec.c:230-276`).
-Enforces sender balance, exact `UInt64` non-overflow on receiver credit, and `.busy`
-non-reentrancy. -/
-def stepSend (tx : Tx) (st : Step2State) (addr : Hash) (coin : UInt64) (argm : List UInt64) :
+/-- Execute one `Send(addr, coin, argmP)` action (`exec_send` in `clang/exec.c:230-276`,
+`exec.rs:295-405`). Enforces sender balance, exact `UInt64` non-overflow on receiver credit,
+`.busy` non-reentrancy, and exact run-arena `state_put` / `state_take` cell births. -/
+def stepSend (tx : Tx) (st : Step2State) (addr : Hash) (coin : UInt64) (argmP : State.PVal) :
     Option SendOutcome :=
   if workSend ≤ st.work then
     let w1 := st.work - workSend
     let sender := currentSelf tx st.stack
-    let debitOpt : Option (State.Trie State.Entry × List ContractFrame × Nat × List Hash × Bool) :=
+    let debitOpt :
+        Option (State.Trie State.Entry × List ContractFrame × Nat × List Hash × Bool × NanoBend.FarState) :=
       match st.stack with
       | [] =>
         let metR := st.map.walkNodes tx.fromAddr
         match st.map.get tx.fromAddr with
         | some (.account key selfCoin) =>
           if coin ≤ selfCoin then
+            let newSelf := State.Entry.account key (selfCoin - coin)
             let metW := st.map.writeWalkNodes tx.fromAddr
-            let m1 := st.map.insert tx.fromAddr (.account key (selfCoin - coin))
-            some (m1, [], metR + metW, tx.fromAddr :: st.dirtyAddrs, true)
+            let m1 := st.map.insert tx.fromAddr newSelf
+            let far1 := st.far.bump (State.statePutCells st.map tx.fromAddr newSelf)
+            some (m1, [], metR + metW, tx.fromAddr :: st.dirtyAddrs, true, far1)
           else none
         | some (.contract selfCoin m sVal) =>
           if coin ≤ selfCoin then
+            let newSelf := State.Entry.contract (selfCoin - coin) m sVal
             let metW := st.map.writeWalkNodes tx.fromAddr
-            let m1 := st.map.insert tx.fromAddr (.contract (selfCoin - coin) m sVal)
-            some (m1, [], metR + metW, tx.fromAddr :: st.dirtyAddrs, true)
+            let m1 := st.map.insert tx.fromAddr newSelf
+            let far1 := st.far.bump (State.statePutCells st.map tx.fromAddr newSelf)
+            some (m1, [], metR + metW, tx.fromAddr :: st.dirtyAddrs, true, far1)
           else none
         | _ => none
       | f :: rest =>
         if coin ≤ f.coin then
-          some (st.map, { f with coin := f.coin - coin } :: rest, 0, st.dirtyAddrs, false)
+          some (st.map, { f with coin := f.coin - coin } :: rest, 0, st.dirtyAddrs, false, st.far)
         else none
     match debitOpt with
     | none => none
-    | some (map1, stack1, metSelf, dirty1, isRoot) =>
+    | some (map1, stack1, metSelf, dirty1, isRoot, far1) =>
       let metRecvR := map1.walkNodes addr
       match map1.get addr with
       | none =>
+        let newRecv := State.Entry.account addr coin
         let metRecvW := map1.writeWalkNodes addr
-        let map2 := map1.insert addr (.account addr coin)
+        let map2 := map1.insert addr newRecv
+        let far2 := far1.bump (State.statePutCells map1 addr newRecv)
         some (.answer { st with
           map := map2
           work := w1
+          far := far2
           metNodes := st.metNodes + metSelf + metRecvR + metRecvW
           dirtyAddrs := addr :: dirty1
           stack := stack1
@@ -447,11 +469,14 @@ def stepSend (tx : Tx) (st : Step2State) (addr : Hash) (coin : UInt64) (argm : L
       | some (.account rKey rCoin) =>
         if rCoin.toNat + coin.toNat < UInt64.size then
           let newCoin : UInt64 := UInt64.ofNat (rCoin.toNat + coin.toNat)
+          let newRecv := State.Entry.account rKey newCoin
           let metRecvW := map1.writeWalkNodes addr
-          let map2 := map1.insert addr (.account rKey newCoin)
+          let map2 := map1.insert addr newRecv
+          let far2 := far1.bump (State.statePutCells map1 addr newRecv)
           some (.answer { st with
             map := map2
             work := w1
+            far := far2
             metNodes := st.metNodes + metSelf + metRecvR + metRecvW
             dirtyAddrs := addr :: dirty1
             stack := stack1
@@ -463,6 +488,7 @@ def stepSend (tx : Tx) (st : Step2State) (addr : Hash) (coin : UInt64) (argm : L
           let newCoin : UInt64 := UInt64.ofNat (rCoin.toNat + coin.toNat)
           let metRecvW := map1.writeWalkNodes addr
           let map2 := map1.insert addr .busy
+          let far2 := far1.bump (State.statePutCells map1 addr .busy)
           let initStatP := (lookupFreshStat? st.freshStats addr).getD (State.PVal.ofKept rStat)
           let into : ContractFrame := {
             self := addr
@@ -471,9 +497,10 @@ def stepSend (tx : Tx) (st : Step2State) (addr : Hash) (coin : UInt64) (argm : L
             coin := newCoin
             stat := initStatP
           }
-          some (.enteredContract coin argm { st with
+          some (.enteredContract coin argmP { st with
             map := map2
             work := w1
+            far := far2
             metNodes := st.metNodes + metSelf + metRecvR + metRecvW
             dirtyAddrs := dirty1
             stack := into :: stack1
@@ -486,15 +513,15 @@ def stepSend (tx : Tx) (st : Step2State) (addr : Hash) (coin : UInt64) (argm : L
   else none
 
 theorem stepSend_work_le {tx : Tx} {st : Step2State} {addr : Hash} {coin : UInt64}
-    {argm : List UInt64} {out : SendOutcome}
-    (h : stepSend tx st addr coin argm = some out) :
+    {argmP : State.PVal} {out : SendOutcome}
+    (h : stepSend tx st addr coin argmP = some out) :
     (match out with | .answer st' => st'.work | .enteredContract _ _ st' => st'.work) ≤ st.work := by
   unfold stepSend at h
   split at h
   · dsimp only at h
     split at h
     · cases h
-    · rename_i map1 stack1 metSelf dirty1 isRoot _
+    · rename_i map1 stack1 metSelf dirty1 isRoot far1 _
       cases hget : map1.get addr with
       | none =>
         simp only [hget, Option.some.injEq] at h
@@ -517,24 +544,25 @@ theorem stepSend_work_le {tx : Tx} {st : Step2State} {addr : Hash} {coin : UInt6
           simp [hget] at h
   · cases h
 
-/-- Execute one `Hash(data)` action (`exec_hash` in `clang/exec.c:279-293`). -/
+/-- Execute one `Hash(data)` action (`exec_hash` in `clang/exec.c:279-293`, `exec.rs:407-420`). -/
 def stepHash (tx : Tx) (st : Step2State) (data : List UInt64) :
-    Option (List UInt64 × Step2State) :=
+    Option (State.PVal × Step2State) :=
   let cost := data.length * workHash
   if cost ≤ st.work then
     let w1 := st.work - cost
     let digest := Crypto.sha3_256 (State.dataToBytesLE data)
-    let ans := State.hashToLimbs digest
+    let (ansP, far1) := allocDataFresh (State.hashToLimbs digest) st.far
     let caller := currentSelf tx st.stack
-    some (ans, { st with
+    some (ansP, { st with
       work := w1
+      far := far1
       trace := st.trace ++ [.hash caller data.length]
     })
   else none
 
 theorem stepHash_work_le {tx : Tx} {st : Step2State} {data : List UInt64}
-    {ans : List UInt64} {st' : Step2State}
-    (h : stepHash tx st data = some (ans, st')) : st'.work ≤ st.work := by
+    {ansP : State.PVal} {st' : Step2State}
+    (h : stepHash tx st data = some (ansP, st')) : st'.work ≤ st.work := by
   unfold stepHash at h
   dsimp only at h
   split at h
@@ -544,27 +572,30 @@ theorem stepHash_work_le {tx : Tx} {st : Step2State} {data : List UInt64}
   · cases h
 
 /-- Follow the `IO` stream of the transaction body and any nested contract calls until the root
-body returns `Done` (`exec_loop` in `clang/exec.c:315-345`).
+body returns `Done` (`exec_loop` in `clang/exec.c:315-345`, `exec.rs:438-486`).
 Terminates by strict decrease of `st.work` (`0` artificial fuel). -/
 def execLoop (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt64)
     (io : State.PVal) (st : Step2State) : Option Step2State :=
-  match decodeIoActn? io with
+  match decodeIoStep? io with
   | none => none
-  | some (.done finalStatP retr) =>
+  | some (.done finalStatP _ retrP) =>
     match st.stack with
     | [] =>
       some (setTopStat st finalStatP)
     | f :: rest =>
+      let newCont := State.Entry.contract f.coin f.main finalStatP.toVal
       let metWrite := st.map.writeWalkNodes f.self
-      let map' := st.map.insert f.self (.contract f.coin f.main finalStatP.toVal)
+      let map' := st.map.insert f.self newCont
+      let far1 := st.far.bump (State.statePutCells st.map f.self newCont)
       let stPopped : Step2State := { st with
         map := map'
+        far := far1
         metNodes := st.metNodes + metWrite
         dirtyAddrs := f.self :: st.dirtyAddrs
         freshStats := (f.self, finalStatP) :: st.freshStats
         stack := rest
       }
-      match hcall : callTopMain rt oldBook tx height stPopped (getTopStat stPopped) 0 retr with
+      match hcall : callTopMain rt oldBook tx height stPopped (getTopStat stPopped) 0 retrP with
       | none => none
       | some (ioNext, stNext) =>
         have hlt : stNext.work < st.work := by
@@ -578,8 +609,8 @@ def execLoop (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt64)
     | .defn code =>
       match hact : stepDefn rt tx stSaved code with
       | none => none
-      | some (ans, st1) =>
-        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) 0 ans with
+      | some (ansP, st1) =>
+        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) 0 ansP with
         | none => none
         | some (ioNext, stNext) =>
           have hlt : stNext.work < st.work := by
@@ -587,11 +618,11 @@ def execLoop (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt64)
             have h2 := callTopMain_work_lt hcall
             omega
           execLoop rt oldBook tx height ioNext stNext
-    | .inst mainU initU salt argm =>
-      match hact : stepInst rt tx stSaved mainU initU salt argm with
+    | .inst mainU initU salt _ argmP =>
+      match hact : stepInst rt tx stSaved mainU initU salt argmP with
       | none => none
-      | some (ans, st1) =>
-        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) 0 ans with
+      | some (ansP, st1) =>
+        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) 0 ansP with
         | none => none
         | some (ioNext, stNext) =>
           have hlt : stNext.work < st.work := by
@@ -599,11 +630,11 @@ def execLoop (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt64)
             have h2 := callTopMain_work_lt hcall
             omega
           execLoop rt oldBook tx height ioNext stNext
-    | .send addr coin argm =>
-      match hact : stepSend tx stSaved addr coin argm with
+    | .send addr coin _ argmP =>
+      match hact : stepSend tx stSaved addr coin argmP with
       | none => none
       | some (.answer st1) =>
-        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) 0 [] with
+        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) 0 emptyDataPVal with
         | none => none
         | some (ioNext, stNext) =>
           have hlt : stNext.work < st.work := by
@@ -612,8 +643,8 @@ def execLoop (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt64)
             have h2 := callTopMain_work_lt hcall
             omega
           execLoop rt oldBook tx height ioNext stNext
-      | some (.enteredContract cAmt cArgm st1) =>
-        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) cAmt cArgm with
+      | some (.enteredContract cAmt cArgmP st1) =>
+        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) cAmt cArgmP with
         | none => none
         | some (ioNext, stNext) =>
           have hlt : stNext.work < st.work := by
@@ -625,8 +656,8 @@ def execLoop (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt64)
     | .hash data =>
       match hact : stepHash tx stSaved data with
       | none => none
-      | some (ans, st1) =>
-        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) 0 ans with
+      | some (ansP, st1) =>
+        match hcall : callTopMain rt oldBook tx height st1 (getTopStat st1) 0 ansP with
         | none => none
         | some (ioNext, stNext) =>
           have hlt : stNext.work < st.work := by
@@ -636,15 +667,17 @@ def execLoop (rt : VmRuntime) (oldBook : State.Book) (tx : Tx) (height : UInt64)
           execLoop rt oldBook tx height ioNext stNext
 termination_by st.work
 
-/-- Full Step 2 execution of `tx` starting from `(paidMap, oldBook)` (`clang/exec.c:398-441`):
+/-- Full Step 2 execution of `tx` starting from `(paidMap, oldBook)` (`clang/exec.c:398-441`,
+`exec.rs:560-692`):
 1. Validates `tx.body` (truncated at first zero byte, `< 2^16` bytes) and charges initial `reach`
-   on any `@N` Book functions referenced by `tx.body`.
-2. Calls `tx.body`'s `main` on `(-$, tx.fromAddr, 0, height, [])` and runs `execLoop` to `Done`.
+   on any `@N` Book functions referenced by `tx.body`, while initializing `far` with
+   `coldLeft = tx.work.toNat`.
+2. Calls `tx.body`'s `main` on `(-$, tx.fromAddr, 0, height, -$)` and runs `execLoop` to `Done`.
 3. Charges `keepWorkPerCell` (`2^8`) per dirty cell in `dirtyBatchCells` ("out of work" before
-   "out of size", `SPEC.md` §8 L504).
+   "out of size", `SPEC.md` §8 L504), then clamps remaining work by `stDone.far.coldLeft`.
 4. Checks net state + Book cell growth against `(tx.size - tx.byteSize) / 16` (`SPEC.md` §8 L499). -/
 def execStep2 (rt : VmRuntime) (height : Nat) (paidMap : State.Trie State.Entry)
-    (oldBook : State.Book) (tx : Tx) : Option (LedgerState × Nat × List ExecEvent) :=
+    (oldBook : State.Book) (tx : Tx) : Option (LedgerState × Nat × Nat × List ExecEvent) :=
   let bodySrc := State.bytesUpToZero tx.body
   if bodySrc.size ≤ txBodyMax then
     match rt.checkTxBody oldBook bodySrc with
@@ -656,6 +689,7 @@ def execStep2 (rt : VmRuntime) (height : Nat) (paidMap : State.Trie State.Entry)
           map        := paidMap
           book       := oldBook
           work       := tx.work.toNat - bodyReachWork
+          far        := NanoBend.FarState.init tx.work.toNat
           metNodes   := 0
           codeCells  := 0
           reached    := reached0
@@ -666,7 +700,7 @@ def execStep2 (rt : VmRuntime) (height : Nat) (paidMap : State.Trie State.Entry)
           trace      := []
         }
         let hU64 := UInt64.ofNat height
-        match callTopMain rt oldBook tx hU64 initSt bodyInitStatePVal 0 [] with
+        match callTopMain rt oldBook tx hU64 initSt bodyInitStatePVal 0 emptyDataPVal with
         | none => none
         | some (io0, st0) =>
           match execLoop rt oldBook tx hU64 io0 st0 with
@@ -677,11 +711,13 @@ def execStep2 (rt : VmRuntime) (height : Nat) (paidMap : State.Trie State.Entry)
                 stDone.map stDone.dirtyAddrs
             let keepWork := newCellsKept * keepWorkPerCell
             if keepWork ≤ stDone.work then
-              let finalWork := stDone.work - keepWork
+              let wAfterKeep := stDone.work - keepWork
+              let finalWork := Nat.min wAfterKeep stDone.far.coldLeft
               let cellBudget := (tx.size.toNat - tx.byteSize) / cellBytes
               if State.stateCells stDone.map + stDone.codeCells ≤
                   State.stateCells paidMap + cellBudget then
-                some ({ map := stDone.map, book := stDone.book }, finalWork, stDone.trace)
+                some ({ map := stDone.map, book := stDone.book },
+                  finalWork, stDone.codeCells, stDone.trace)
               else
                 none
             else
@@ -693,39 +729,43 @@ def execStep2 (rt : VmRuntime) (height : Nat) (paidMap : State.Trie State.Entry)
 
 /-! ## §5. `applyTxDetailed`, `applyTx`, `creditMiner`, and `applyBlock` -/
 
-/-- Detailed outcome of `tx_apply` (`clang/exec.c:370-446`), exposing `paidMap`, `bodyOk`,
-`workLeft`, and the Step 2 action `trace` alongside the resulting `LedgerState`. -/
+/-- Detailed outcome of `tx_apply` (`clang/exec.c:370-446`, `exec.rs:694-710`), exposing `paidMap`,
+`bodyOk`, `workLeft`, `codeCells`, and the Step 2 action `trace` alongside `LedgerState`. -/
 structure TxOutcome where
-  state    : LedgerState
-  paidMap  : State.Trie State.Entry
-  bodyOk   : Bool
-  workLeft : Nat
-  trace    : List ExecEvent
+  state     : LedgerState
+  paidMap   : State.Trie State.Entry
+  bodyOk    : Bool
+  workLeft  : Nat
+  codeCells : Nat
+  trace     : List ExecEvent
   deriving Repr
 
 /-- Apply `tx` at `height` with full Step 1 / Step 2 telemetry (`tx_apply` in `clang/exec.c`).
 If Step 1 fails (`¬ TxValid`), returns `none`.
 If Step 1 succeeds and Step 2 fails for any reason, rolls back atomically to
-`{ map := paidMap, book := s.book }` with `bodyOk = false`, `workLeft = 0`, `trace = []`. -/
+`{ map := paidMap, book := s.book }` with `bodyOk = false`, `workLeft = 0`, `codeCells = 0`,
+`trace = []`. -/
 def applyTxDetailed (rt : VmRuntime) (start level : UInt64) (height : Nat)
     (s : LedgerState) (tx : Tx) : Option TxOutcome := do
   let paidMap ← payAndRotate start level s.map tx
   match execStep2 rt height paidMap s.book tx with
-  | some (s', workLeft, trace) =>
+  | some (s', workLeft, codeCells, trace) =>
     some {
-      state    := s'
-      paidMap  := paidMap
-      bodyOk   := true
-      workLeft := workLeft
-      trace    := trace
+      state     := s'
+      paidMap   := paidMap
+      bodyOk    := true
+      workLeft  := workLeft
+      codeCells := codeCells
+      trace     := trace
     }
   | none =>
     some {
-      state    := { map := paidMap, book := s.book }
-      paidMap  := paidMap
-      bodyOk   := false
-      workLeft := 0
-      trace    := []
+      state     := { map := paidMap, book := s.book }
+      paidMap   := paidMap
+      bodyOk    := false
+      workLeft  := 0
+      codeCells := 0
+      trace     := []
     }
 
 /-- Consensus transaction state transition (`SPEC.md` §7 & §8). -/

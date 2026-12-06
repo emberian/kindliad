@@ -1380,4 +1380,581 @@ theorem evalFast_eq_eval (defs : Array Def) (d : Def) (v : Val) (w : Nat) :
   funext defs d v w
   exact (evalFast_eq_eval defs d v w).symm
 
+/-! ## Per-Transaction `FarState` Threading (`evalDefFromFar`, `evalPValFromFar`) -/
+
+/-- Per-transaction `Far` working-set state threaded across all VM runs and node allocations in a `Tx`
+(`SPEC.md` §6 L311-318, `BUMP`/`LEFT`/`FLAGS`/`RING` in `clang/nanobend.c` & `clang/exec.c`). -/
+structure FarState where
+  coldLeft    : Nat
+  cellsBorn   : Nat
+  hotFifo     : List Nat
+  coldCharges : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+def FarState.init (w : Nat) : FarState :=
+  { coldLeft := w, cellsBorn := 0, hotFifo := [], coldCharges := 0 }
+
+def FarState.bump (far : FarState) (k : Nat) : FarState :=
+  { far with cellsBorn := far.cellsBorn + k }
+
+structure FarRunReport where
+  rawOutcome  : RawOutcome
+  outcome     : StepOutcome
+  pval        : Option State.PVal
+  rawWorkLeft : Nat
+  far         : FarState
+  peakStack   : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+def EvalState.toFarState (st : EvalState) : FarState where
+  coldLeft    := st.coldLeft
+  cellsBorn   := st.cellsBorn
+  hotFifo     := st.hotFifo
+  coldCharges := st.coldCharges
+
+def EvalState.initFromFar (defsSize w : Nat) (far : FarState) : EvalState where
+  workLeft    := w
+  coldLeft    := far.coldLeft
+  constFuel   := defsSize
+  stackDepth  := 1
+  peakStack   := 1
+  cellsBorn   := far.cellsBorn
+  hotFifo     := far.hotFifo
+  coldCharges := far.coldCharges
+
+def FastState.initFromFar (defsSize w : Nat) (far : FarState) : FastState where
+  workLeft    := w
+  coldLeft    := far.coldLeft
+  constFuel   := defsSize
+  stackDepth  := 1
+  peakStack   := 1
+  cellsBorn   := far.cellsBorn
+  hotArr      := far.hotFifo.toArray
+  coldCharges := far.coldCharges
+
+@[simp] theorem FastState.toEvalState_initFromFar (defsSize w : Nat) (far : FarState) :
+    (FastState.initFromFar defsSize w far).toEvalState = EvalState.initFromFar defsSize w far := by
+  simp [FastState.initFromFar, FastState.toEvalState, EvalState.initFromFar]
+
+/-- Run a `Def` starting from per-Tx `far : FarState` and step-work budget `w`. -/
+def evalDefFromFar (cfg : FarConfig) (order : EvalOrder) (defs : Array Def) (d : Def)
+    (arg? : Option State.PVal) (w : Nat) (far : FarState) : FarRunReport :=
+  let st0 := EvalState.initFromFar defs.size w far
+  let fuel := initialFuel defs d.tree w
+  let (raw, stF) : RawOutcome × EvalState :=
+    match d.arg, arg? with
+    | some _, some pv => evalFnAux cfg order defs fuel [] [pv] d.tree st0
+    | none, none =>
+      match d.tree with
+      | .body e =>
+        let (re, _, st1) := evalExpAux cfg order defs fuel [] true e st0
+        (re, st1)
+      | _ => (.typeErr, st0)
+    | _, _ => (.typeErr, st0)
+  let (out, pv?) := raw.toStepOutcome stF
+  { rawOutcome  := raw
+    outcome     := out
+    pval        := pv?
+    rawWorkLeft := stF.workLeft
+    far         := stF.toFarState
+    peakStack   := stF.peakStack }
+
+/-- `Array`-backed fast runner for `evalDefFromFar`. -/
+def evalDefFromFarFast (cfg : FarConfig) (order : EvalOrder) (defs : Array Def) (d : Def)
+    (arg? : Option State.PVal) (w : Nat) (far : FarState) : FarRunReport :=
+  let st0 := FastState.initFromFar defs.size w far
+  let fuel := initialFuel defs d.tree w
+  let (raw, stF) : RawOutcome × FastState :=
+    match d.arg, arg? with
+    | some _, some pv => evalFnFastAux cfg order defs fuel #[] [pv] d.tree st0
+    | none, none =>
+      match d.tree with
+      | .body e =>
+        let (re, _, st1) := evalExpFastAux cfg order defs fuel #[] true e st0
+        (re, st1)
+      | _ => (.typeErr, st0)
+    | _, _ => (.typeErr, st0)
+  let stE := stF.toEvalState
+  let (out, pv?) := raw.toStepOutcome stE
+  { rawOutcome  := raw
+    outcome     := out
+    pval        := pv?
+    rawWorkLeft := stE.workLeft
+    far         := stE.toFarState
+    peakStack   := stE.peakStack }
+
+theorem evalDefFromFarFast_eq (cfg : FarConfig) (order : EvalOrder) (defs : Array Def) (d : Def)
+    (arg? : Option State.PVal) (w : Nat) (far : FarState) :
+    evalDefFromFarFast cfg order defs d arg? w far = evalDefFromFar cfg order defs d arg? w far := by
+  unfold evalDefFromFarFast evalDefFromFar
+  have hinit : (FastState.initFromFar defs.size w far).toEvalState =
+      EvalState.initFromFar defs.size w far := FastState.toEvalState_initFromFar defs.size w far
+  have hempty : (#[] : Array EnvEntry).toList.reverse = [] := rfl
+  cases d.arg <;> cases arg?
+  · cases d.tree with
+    | body e =>
+      dsimp only
+      have ihe := evalExpFastAux_sim cfg order defs (initialFuel defs (.body e) w) #[] true e
+        (FastState.initFromFar defs.size w far)
+      rcases he : evalExpFastAux cfg order defs (initialFuel defs (.body e) w) #[] true e
+        (FastState.initFromFar defs.size w far) with ⟨re, env1, st1⟩
+      simp only [he, hempty, hinit] at ihe
+      rw [← ihe]
+    | _ => simp [hinit]
+  · simp [hinit]
+  · simp [hinit]
+  · rename_i pv
+    dsimp only
+    have ihf := evalFnFastAux_sim cfg order defs (initialFuel defs d.tree w) #[] [pv] d.tree
+      (FastState.initFromFar defs.size w far)
+    rcases hf : evalFnFastAux cfg order defs (initialFuel defs d.tree w) #[] [pv] d.tree
+      (FastState.initFromFar defs.size w far) with ⟨rf, st1⟩
+    simp only [hf, hempty, hinit] at ihf
+    rw [← ihf]
+
+@[csimp] theorem evalDefFromFar_eq_evalDefFromFarFast : @evalDefFromFar = @evalDefFromFarFast := by
+  funext cfg order defs d arg? w far
+  exact (evalDefFromFarFast_eq cfg order defs d arg? w far).symm
+
+/-- Normative NanoBend evaluator (`FarConfig.default`, `EvalOrder.leftToRight`) threading `FarState`. -/
+def evalPValFromFar (defs : Array Def) (d : Def) (pv : State.PVal)
+    (w : Nat) (far : FarState) : FarRunReport :=
+  evalDefFromFar FarConfig.default .leftToRight defs d (some pv) w far
+
+def evalPValFromFarFast (defs : Array Def) (d : Def) (pv : State.PVal)
+    (w : Nat) (far : FarState) : FarRunReport :=
+  evalDefFromFarFast FarConfig.default .leftToRight defs d (some pv) w far
+
+theorem evalPValFromFarFast_eq (defs : Array Def) (d : Def) (pv : State.PVal)
+    (w : Nat) (far : FarState) :
+    evalPValFromFarFast defs d pv w far = evalPValFromFar defs d pv w far :=
+  evalDefFromFarFast_eq FarConfig.default .leftToRight defs d (some pv) w far
+
+@[csimp] theorem evalPValFromFar_eq_evalPValFromFarFast : @evalPValFromFar = @evalPValFromFarFast := by
+  funext defs d pv w far
+  exact (evalPValFromFarFast_eq defs d pv w far).symm
+
+private theorem chargeWork_budgets_le {defsSize k : Nat} {st st' : EvalState}
+    (h : chargeWork defsSize k st = some st') :
+    st'.workLeft ≤ st.workLeft ∧ st'.coldLeft ≤ st.coldLeft := by
+  unfold chargeWork at h
+  split at h
+  · cases h; exact ⟨Nat.sub_le _ _, Nat.le_refl _⟩
+  · cases h
+
+private theorem readFreshCell_budgets_le {cfg : FarConfig} {cid : Nat} {st st' : EvalState}
+    (h : readFreshCell cfg cid st = some st') :
+    st'.workLeft ≤ st.workLeft ∧ st'.coldLeft ≤ st.coldLeft := by
+  unfold readFreshCell at h
+  by_cases hw : cid + cfg.window > st.cellsBorn
+  · simp [hw] at h; subst h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  · simp only [hw, ↓reduceIte] at h
+    cases hcont : st.hotFifo.contains (if cfg.pageCells == 0 then cid else cid / cfg.pageCells)
+    · rw [hcont] at h
+      by_cases hcl : cfg.coldWork ≤ st.coldLeft
+      · simp [hcl] at h; subst h; exact ⟨Nat.le_refl _, Nat.sub_le _ _⟩
+      · simp [hcl] at h
+    · rw [hcont] at h
+      simp at h; subst h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+
+private theorem chargeCellRead_budgets_le {cfg : FarConfig} {defsSize : Nat}
+    {orig : State.Origin} {st st' : EvalState}
+    (h : chargeCellRead cfg defsSize orig st = some st') :
+    st'.workLeft ≤ st.workLeft ∧ st'.coldLeft ≤ st.coldLeft := by
+  cases orig with
+  | kept => exact chargeWork_budgets_le h
+  | fresh cid => exact readFreshCell_budgets_le h
+
+private theorem allocInj_budgets_eq {side : Bool} {a pv' : State.PVal} {st st' : EvalState}
+    (h : allocInj side a st = (pv', st')) :
+    st'.workLeft = st.workLeft ∧ st'.coldLeft = st.coldLeft := by
+  unfold allocInj at h
+  split at h <;> cases h <;> exact ⟨rfl, rfl⟩
+
+mutual
+
+theorem evalExpAux_budgets_le (cfg : FarConfig) (order : EvalOrder) (defs : Array Def) :
+    ∀ (fuel : Nat) (env env' : List EnvEntry) (isTail : Bool) (e : Exp)
+      (st st' : EvalState) (res : RawOutcome),
+      evalExpAux cfg order defs fuel env isTail e st = (res, env', st') →
+      st'.workLeft ≤ st.workLeft ∧ st'.coldLeft ≤ st.coldLeft
+  | 0, _, _, _, _, _, _, _, h => by
+    simp [evalExpAux] at h; obtain ⟨_, _, rfl⟩ := h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  | fuel + 1, env, env', isTail, e, st, st', res, h => by
+    cases e with
+    | one =>
+      simp [evalExpAux] at h; obtain ⟨_, _, rfl⟩ := h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    | num n =>
+      simp only [evalExpAux] at h
+      cases hcw : chargeWork defs.size 1 st with
+      | none => rw [hcw] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+      | some st1 => rw [hcw] at h; cases h; exact chargeWork_budgets_le hcw
+    | var i =>
+      simp only [evalExpAux] at h
+      cases henv : env[i]? with
+      | none => rw [henv] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+      | some entry =>
+        rw [henv] at h; dsimp only at h
+        cases huse : entry.use with
+        | never => rw [huse] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+        | once =>
+          rw [huse] at h
+          cases hused : entry.used <;> rw [hused] at h <;> simp at h <;> obtain ⟨_, _, rfl⟩ := h <;>
+            exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+        | many =>
+          rw [huse] at h
+          cases hused : entry.used
+          · rw [hused] at h; simp at h; obtain ⟨_, _, rfl⟩ := h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+          · rw [hused] at h; simp only [↓reduceIte] at h
+            cases hcw : chargeWork defs.size 1 st with
+            | none => rw [hcw] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+            | some st1 => rw [hcw] at h; cases h; exact chargeWork_budgets_le hcw
+    | inj side sub =>
+      simp only [evalExpAux] at h
+      rcases h1 : evalExpAux cfg order defs fuel env false sub st with ⟨r1, env1, st1⟩
+      have ih := evalExpAux_budgets_le cfg order defs fuel env env1 false sub st st1 r1 h1
+      rw [h1] at h; dsimp only at h
+      cases r1 with
+      | val pv =>
+        dsimp only at h
+        cases hcw : chargeWork defs.size 1 st1 with
+        | none => rw [hcw] at h; cases h; exact ih
+        | some st2 =>
+          have h2 := chargeWork_budgets_le hcw
+          rw [hcw] at h; dsimp only at h
+          rcases hai : allocInj side pv st2 with ⟨pv', st3⟩
+          have h3 := allocInj_budgets_eq hai
+          rw [hai] at h; dsimp only at h; cases h
+          exact ⟨by omega, by omega⟩
+      | _ => cases h; exact ih
+    | tup a b =>
+      simp only [evalExpAux] at h
+      cases order with
+      | leftToRight =>
+        rcases ha : evalExpAux cfg .leftToRight defs fuel env false a st with ⟨ra, env1, st1⟩
+        have iha := evalExpAux_budgets_le cfg .leftToRight defs fuel env env1 false a st st1 ra ha
+        rw [ha] at h; dsimp only at h
+        cases ra with
+        | val pva =>
+          dsimp only at h
+          rcases hb : evalExpAux cfg .leftToRight defs fuel env1 false b st1 with ⟨rb, env2, st2⟩
+          have ihb := evalExpAux_budgets_le cfg .leftToRight defs fuel env1 env2 false b st1 st2 rb hb
+          rw [hb] at h; dsimp only at h
+          cases rb with
+          | val pvb =>
+            dsimp only at h
+            cases hcw : chargeWork defs.size 1 st2 with
+            | none => rw [hcw] at h; cases h; exact ⟨by omega, by omega⟩
+            | some st3 =>
+              have h3 := chargeWork_budgets_le hcw
+              rw [hcw] at h; dsimp only [allocTup] at h; cases h; dsimp only
+              exact ⟨by omega, by omega⟩
+          | _ => cases h; exact ⟨by omega, by omega⟩
+        | _ => cases h; exact iha
+      | rightToLeft =>
+        rcases hb : evalExpAux cfg .rightToLeft defs fuel env false b st with ⟨rb, env1, st1⟩
+        have ihb := evalExpAux_budgets_le cfg .rightToLeft defs fuel env env1 false b st st1 rb hb
+        rw [hb] at h; dsimp only at h
+        cases rb with
+        | val pvb =>
+          dsimp only at h
+          rcases ha : evalExpAux cfg .rightToLeft defs fuel env1 false a st1 with ⟨ra, env2, st2⟩
+          have iha := evalExpAux_budgets_le cfg .rightToLeft defs fuel env1 env2 false a st1 st2 ra ha
+          rw [ha] at h; dsimp only at h
+          cases ra with
+          | val pva =>
+            dsimp only at h
+            cases hcw : chargeWork defs.size 1 st2 with
+            | none => rw [hcw] at h; cases h; exact ⟨by omega, by omega⟩
+            | some st3 =>
+              have h3 := chargeWork_budgets_le hcw
+              rw [hcw] at h; dsimp only [allocTup] at h; cases h; dsimp only
+              exact ⟨by omega, by omega⟩
+          | _ => cases h; exact ⟨by omega, by omega⟩
+        | _ => cases h; exact ihb
+    | opr op a b =>
+      simp only [evalExpAux] at h
+      cases order with
+      | leftToRight =>
+        rcases ha : evalExpAux cfg .leftToRight defs fuel env false a st with ⟨ra, env1, st1⟩
+        have iha := evalExpAux_budgets_le cfg .leftToRight defs fuel env env1 false a st st1 ra ha
+        rw [ha] at h; dsimp only at h
+        cases ra with
+        | val pva =>
+          dsimp only at h
+          rcases hb : evalExpAux cfg .leftToRight defs fuel env1 false b st1 with ⟨rb, env2, st2⟩
+          have ihb := evalExpAux_budgets_le cfg .leftToRight defs fuel env1 env2 false b st1 st2 rb hb
+          rw [hb] at h; dsimp only at h
+          cases rb with
+          | val pvb =>
+            dsimp only at h
+            cases hcw : chargeWork defs.size 1 st2 with
+            | none => rw [hcw] at h; cases h; exact ⟨by omega, by omega⟩
+            | some st3 =>
+              have h3 := chargeWork_budgets_le hcw
+              rw [hcw] at h; dsimp only at h
+              cases pva <;> cases pvb <;> cases h <;> exact ⟨by omega, by omega⟩
+          | _ => cases h; exact ⟨by omega, by omega⟩
+        | _ => cases h; exact iha
+      | rightToLeft =>
+        rcases hb : evalExpAux cfg .rightToLeft defs fuel env false b st with ⟨rb, env1, st1⟩
+        have ihb := evalExpAux_budgets_le cfg .rightToLeft defs fuel env env1 false b st st1 rb hb
+        rw [hb] at h; dsimp only at h
+        cases rb with
+        | val pvb =>
+          dsimp only at h
+          rcases ha : evalExpAux cfg .rightToLeft defs fuel env1 false a st1 with ⟨ra, env2, st2⟩
+          have iha := evalExpAux_budgets_le cfg .rightToLeft defs fuel env1 env2 false a st1 st2 ra ha
+          rw [ha] at h; dsimp only at h
+          cases ra with
+          | val pva =>
+            dsimp only at h
+            cases hcw : chargeWork defs.size 1 st2 with
+            | none => rw [hcw] at h; cases h; exact ⟨by omega, by omega⟩
+            | some st3 =>
+              have h3 := chargeWork_budgets_le hcw
+              rw [hcw] at h; dsimp only at h
+              cases pva <;> cases pvb <;> cases h <;> exact ⟨by omega, by omega⟩
+          | _ => cases h; exact ⟨by omega, by omega⟩
+        | _ => cases h; exact ihb
+    | call f arg =>
+      simp only [evalExpAux] at h
+      rcases ha : evalExpAux cfg order defs fuel env false arg st with ⟨rarg, env1, st1⟩
+      have iha := evalExpAux_budgets_le cfg order defs fuel env env1 false arg st st1 rarg ha
+      rw [ha] at h; dsimp only at h
+      cases rarg with
+      | val pv =>
+        dsimp only at h
+        cases isTail
+        · simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hcw : chargeWork defs.size 1 st1 with
+          | none => rw [hcw] at h; cases h; exact iha
+          | some st2 =>
+            have h2 := chargeWork_budgets_le hcw
+            rw [hcw] at h; dsimp only at h
+            cases hdf : defs[f]? with
+            | none => rw [hdf] at h; cases h; exact ⟨by omega, by omega⟩
+            | some df =>
+              rw [hdf] at h; dsimp only at h
+              cases hdarg : df.arg.isSome
+              · rw [hdarg] at h; simp at h; obtain ⟨_, _, rfl⟩ := h; exact ⟨by omega, by omega⟩
+              · rw [hdarg] at h; simp only [↓reduceIte] at h
+                let stCall : EvalState := { st2 with
+                  stackDepth := st2.stackDepth + 1
+                  peakStack := Nat.max st2.peakStack (st2.stackDepth + 1) }
+                rcases hf : evalFnAux cfg order defs fuel [] [pv] df.tree stCall with ⟨rf, st3⟩
+                have ihf := evalFnAux_budgets_le cfg order defs fuel [] [pv] df.tree stCall st3 rf hf
+                rw [hf] at h; dsimp only at h; cases h
+                have hcall_b : stCall.workLeft = st2.workLeft ∧ stCall.coldLeft = st2.coldLeft :=
+                  ⟨rfl, rfl⟩
+                dsimp only
+                exact ⟨by omega, by omega⟩
+        · simp only [↓reduceIte] at h
+          cases hdf : defs[f]? with
+          | none => rw [hdf] at h; cases h; exact iha
+          | some df =>
+            rw [hdf] at h; dsimp only at h
+            cases hdarg : df.arg.isSome
+            · rw [hdarg] at h; simp at h; obtain ⟨_, _, rfl⟩ := h; exact iha
+            · rw [hdarg] at h; simp only [↓reduceIte] at h
+              rcases hf : evalFnAux cfg order defs fuel [] [pv] df.tree st1 with ⟨rf, st2⟩
+              have ihf := evalFnAux_budgets_le cfg order defs fuel [] [pv] df.tree st1 st2 rf hf
+              rw [hf] at h; dsimp only at h; cases h
+              exact ⟨by omega, by omega⟩
+      | _ => cases h; exact iha
+    | const c =>
+      simp only [evalExpAux] at h
+      cases isTail
+      · simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases hcw : chargeWork defs.size 1 st with
+        | none => rw [hcw] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+        | some st1 =>
+          have h1 := chargeWork_budgets_le hcw
+          rw [hcw] at h; dsimp only at h
+          cases hdc : defs[c]? with
+          | none => rw [hdc] at h; cases h; exact h1
+          | some dc =>
+            rw [hdc] at h; dsimp only at h
+            rcases dc with ⟨arg, ret, tree⟩
+            cases arg with
+            | some _ => cases h; exact h1
+            | none =>
+              cases tree with
+              | body ec =>
+                dsimp only at h
+                let stCall : EvalState := { st1 with
+                  stackDepth := st1.stackDepth + 1
+                  peakStack := Nat.max st1.peakStack (st1.stackDepth + 1) }
+                rcases he : evalExpAux cfg order defs fuel [] true ec stCall with ⟨rc, envc, st2⟩
+                have ihe := evalExpAux_budgets_le cfg order defs fuel [] envc true ec stCall st2 rc he
+                rw [he] at h; dsimp only at h; cases h
+                have hcall_b : stCall.workLeft = st1.workLeft ∧ stCall.coldLeft = st1.coldLeft :=
+                  ⟨rfl, rfl⟩
+                dsimp only
+                exact ⟨by omega, by omega⟩
+              | _ => cases h; exact h1
+      · simp only [↓reduceIte] at h
+        cases hcf : st.constFuel == 0
+        · rw [hcf] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hdc : defs[c]? with
+          | none => rw [hdc] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+          | some dc =>
+            rw [hdc] at h; dsimp only at h
+            rcases dc with ⟨arg, ret, tree⟩
+            cases arg with
+            | some _ => cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+            | none =>
+              cases tree with
+              | body ec =>
+                dsimp only at h
+                let st1 : EvalState := { st with constFuel := st.constFuel - 1 }
+                rcases he : evalExpAux cfg order defs fuel [] true ec st1 with ⟨rc, envc, st2⟩
+                have ihe := evalExpAux_budgets_le cfg order defs fuel [] envc true ec st1 st2 rc he
+                rw [he] at h; dsimp only at h; cases h
+                exact ihe
+              | _ => cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+        · rw [hcf] at h; simp at h; obtain ⟨_, _, rfl⟩ := h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+
+theorem evalFnAux_budgets_le (cfg : FarConfig) (order : EvalOrder) (defs : Array Def) :
+    ∀ (fuel : Nat) (env : List EnvEntry) (todo : List State.PVal) (fn : Fn)
+      (st st' : EvalState) (res : RawOutcome),
+      evalFnAux cfg order defs fuel env todo fn st = (res, st') →
+      st'.workLeft ≤ st.workLeft ∧ st'.coldLeft ≤ st.coldLeft
+  | 0, _, _, _, _, _, _, h => by
+    simp [evalFnAux] at h; obtain ⟨_, rfl⟩ := h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  | fuel + 1, env, todo, fn, st, st', res, h => by
+    cases fn with
+    | body e =>
+      simp only [evalFnAux] at h
+      cases todo with
+      | nil =>
+        dsimp only at h
+        rcases he : evalExpAux cfg order defs fuel env true e st with ⟨re, env1, st1⟩
+        have ihe := evalExpAux_budgets_le cfg order defs fuel env env1 true e st st1 re he
+        rw [he] at h; dsimp only at h; cases h
+        exact ihe
+      | cons _ _ => cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    | lam use body =>
+      simp only [evalFnAux] at h
+      cases todo with
+      | nil => cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+      | cons pv rest =>
+        dsimp only at h
+        cases hcw : chargeWork defs.size 1 st with
+        | none => rw [hcw] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+        | some st1 =>
+          have h1 := chargeWork_budgets_le hcw
+          rw [hcw] at h; dsimp only at h
+          have ih := evalFnAux_budgets_le cfg order defs fuel
+            ({ val := pv, use := use, used := false } :: env) rest body st1 st' res h
+          exact ⟨by omega, by omega⟩
+    | uni body =>
+      simp only [evalFnAux] at h
+      cases todo with
+      | nil => cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+      | cons pv rest =>
+        dsimp only at h
+        cases hcw : chargeWork defs.size 1 st with
+        | none => rw [hcw] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+        | some st1 =>
+          have h1 := chargeWork_budgets_le hcw
+          rw [hcw] at h; dsimp only at h
+          cases pv with
+          | one =>
+            have ih := evalFnAux_budgets_le cfg order defs fuel env rest body st1 st' res h
+            exact ⟨by omega, by omega⟩
+          | _ => cases h; exact h1
+    | get body =>
+      simp only [evalFnAux] at h
+      cases todo with
+      | nil => cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+      | cons pv rest =>
+        dsimp only at h
+        cases hcw : chargeWork defs.size 1 st with
+        | none => rw [hcw] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+        | some st1 =>
+          have h1 := chargeWork_budgets_le hcw
+          rw [hcw] at h; dsimp only at h
+          cases pv with
+          | tup orig a b =>
+            dsimp only at h
+            cases hcc : chargeCellRead cfg defs.size orig st1 with
+            | none => rw [hcc] at h; cases h; exact h1
+            | some st2 =>
+              have h2 := chargeCellRead_budgets_le hcc
+              rw [hcc] at h; dsimp only at h
+              have ih := evalFnAux_budgets_le cfg order defs fuel env (a :: b :: rest) body st2 st' res h
+              exact ⟨by omega, by omega⟩
+          | _ => cases h; exact h1
+    | mat l r =>
+      simp only [evalFnAux] at h
+      cases todo with
+      | nil => cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+      | cons pv rest =>
+        dsimp only at h
+        cases hcw : chargeWork defs.size 1 st with
+        | none => rw [hcw] at h; cases h; exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+        | some st1 =>
+          have h1 := chargeWork_budgets_le hcw
+          rw [hcw] at h; dsimp only at h
+          cases pv with
+          | inj orig side inner =>
+            dsimp only at h
+            cases harm : (if side then r else l) with
+            | none => rw [harm] at h; cases h; exact h1
+            | some armFn =>
+              rw [harm] at h; dsimp only at h
+              cases her : (startsWithErase armFn || !(injHasCell inner))
+              · rw [her] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                cases hcc : chargeCellRead cfg defs.size orig st1 with
+                | none => rw [hcc] at h; cases h; exact h1
+                | some st2 =>
+                  have h2 := chargeCellRead_budgets_le hcc
+                  rw [hcc] at h; dsimp only at h
+                  have ih := evalFnAux_budgets_le cfg order defs fuel env (inner :: rest) armFn st2 st' res h
+                  exact ⟨by omega, by omega⟩
+              · rw [her] at h; simp only [↓reduceIte] at h
+                have ih := evalFnAux_budgets_le cfg order defs fuel env (inner :: rest) armFn st1 st' res h
+                exact ⟨by omega, by omega⟩
+          | _ => cases h; exact h1
+
+end
+
+theorem evalDefFromFar_budgets_le (cfg : FarConfig) (order : EvalOrder) (defs : Array Def) (d : Def)
+    (arg? : Option State.PVal) (w : Nat) (far : FarState) :
+    (evalDefFromFar cfg order defs d arg? w far).rawWorkLeft ≤ w ∧
+    (evalDefFromFar cfg order defs d arg? w far).far.coldLeft ≤ far.coldLeft := by
+  unfold evalDefFromFar
+  cases d.arg <;> cases arg?
+  · cases d.tree with
+    | body e =>
+      dsimp only
+      rcases he : evalExpAux cfg order defs (initialFuel defs (.body e) w) [] true e
+        (EvalState.initFromFar defs.size w far) with ⟨re, env1, st1⟩
+      exact evalExpAux_budgets_le cfg order defs (initialFuel defs (.body e) w) [] env1 true e
+        (EvalState.initFromFar defs.size w far) st1 re he
+    | _ => exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  · exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  · exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  · rename_i pv
+    dsimp only
+    rcases hf : evalFnAux cfg order defs (initialFuel defs d.tree w) [] [pv] d.tree
+      (EvalState.initFromFar defs.size w far) with ⟨rf, st1⟩
+    exact evalFnAux_budgets_le cfg order defs (initialFuel defs d.tree w) [] [pv] d.tree
+      (EvalState.initFromFar defs.size w far) st1 rf hf
+
+theorem evalDefFromFar_work_le {cfg : FarConfig} {order : EvalOrder} {defs : Array Def} {d : Def}
+    {arg? : Option State.PVal} {w : Nat} {far : FarState} {pv : State.PVal}
+    (_h : (evalDefFromFar cfg order defs d arg? w far).rawOutcome = .val pv) :
+    (evalDefFromFar cfg order defs d arg? w far).rawWorkLeft ≤ w ∧
+    (evalDefFromFar cfg order defs d arg? w far).far.coldLeft ≤ far.coldLeft :=
+  evalDefFromFar_budgets_le cfg order defs d arg? w far
+
+theorem evalPValFromFar_work_le {defs : Array Def} {d : Def} {pv pvOut : State.PVal}
+    {w : Nat} {far : FarState}
+    (h : (evalPValFromFar defs d pv w far).rawOutcome = .val pvOut) :
+    (evalPValFromFar defs d pv w far).rawWorkLeft ≤ w ∧
+    (evalPValFromFar defs d pv w far).far.coldLeft ≤ far.coldLeft :=
+  evalDefFromFar_work_le h
+
 end Kindliad.NanoBend

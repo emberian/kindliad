@@ -2,6 +2,7 @@ import Kindliad.Bytes
 import Kindliad.Crypto.Sha3
 import Kindliad.Crypto.Winternitz
 import Kindliad.NanoBend.Syntax
+import Kindliad.NanoBend.Eval
 import Kindliad.State.Value
 import Kindliad.State.Trie
 import Kindliad.State.Book
@@ -272,6 +273,199 @@ def mainCallArgPVal (stat : State.PVal) (fromAddr : Hash) (coin height : UInt64)
     (.tup (.fresh 0) fromP
       (.tup (.fresh 0) (.num coin)
         (.tup (.fresh 0) (.num height) argmP)))
+
+/-- Empty `Data` value `-$` (`data_val(&[])`, `0` cells). -/
+def emptyDataPVal : State.PVal :=
+  .inj (.fresh 0) false .one
+
+/-- Allocate a fresh 3-cell `Hash` value from right to left, matching `hash_val` (`state.rs:143-149`). -/
+def allocHashFresh (h : Hash) (far : NanoBend.FarState) : State.PVal × NanoBend.FarState :=
+  let b := far.cellsBorn
+  let p2 := State.PVal.tup (.fresh b) (.num (h.limb ⟨2, by omega⟩)) (.num (h.limb ⟨3, by omega⟩))
+  let p1 := State.PVal.tup (.fresh (b + 1)) (.num (h.limb ⟨1, by omega⟩)) p2
+  let p0 := State.PVal.tup (.fresh (b + 2)) (.num (h.limb ⟨0, by omega⟩)) p1
+  (p0, { far with cellsBorn := b + 3 })
+
+@[simp] theorem allocHashFresh_toVal (h : Hash) (far : NanoBend.FarState) :
+    (allocHashFresh h far).1.toVal = State.hashToVal h := rfl
+
+@[simp] theorem allocHashFresh_coldLeft (h : Hash) (far : NanoBend.FarState) :
+    (allocHashFresh h far).2.coldLeft = far.coldLeft := rfl
+
+/-- Allocate a fresh `Data` list from right to left, matching `data_val` (`state.rs:161-169`). -/
+def allocDataFresh : List UInt64 → NanoBend.FarState → State.PVal × NanoBend.FarState
+  | [], far => (.inj (.fresh 0) false .one, far)
+  | x :: rest, far =>
+    let (tailP, far1) := allocDataFresh rest far
+    let b := far1.cellsBorn
+    (.inj (.fresh 0) true (.tup (.fresh b) (.num x) tailP), { far1 with cellsBorn := b + 1 })
+
+@[simp] theorem allocDataFresh_nil (far : NanoBend.FarState) :
+    allocDataFresh [] far = (.inj (.fresh 0) false .one, far) := rfl
+
+@[simp] theorem allocDataFresh_toVal :
+    ∀ (xs : List UInt64) (far : NanoBend.FarState),
+      (allocDataFresh xs far).1.toVal = State.dataToVal xs
+  | [], _ => rfl
+  | x :: rest, far => by
+    have ih := allocDataFresh_toVal rest far
+    rcases hd : allocDataFresh rest far with ⟨tailP, far1⟩
+    simp [allocDataFresh, hd, State.dataToVal, State.PVal.toVal] at ih ⊢
+    exact ih
+
+@[simp] theorem allocDataFresh_coldLeft :
+    ∀ (xs : List UInt64) (far : NanoBend.FarState),
+      (allocDataFresh xs far).2.coldLeft = far.coldLeft
+  | [], _ => rfl
+  | _ :: rest, far => by
+    have ih := allocDataFresh_coldLeft rest far
+    rcases hd : allocDataFresh rest far with ⟨tailP, far1⟩
+    simp [allocDataFresh, hd] at ih ⊢
+    exact ih
+
+/-- Allocate the 7-cell 5-tuple `(stat, (from, (coin, (height, argmP))))` in exact `exec_call`
+birth order (`clang/exec.c:149-150`, `exec.rs:184-189`). -/
+def allocMainCallArg (stat : State.PVal) (fromAddr : Hash) (coin height : UInt64)
+    (argmP : State.PVal) (far : NanoBend.FarState) : State.PVal × NanoBend.FarState :=
+  let b := far.cellsBorn
+  let p_h_a := State.PVal.tup (.fresh b) (.num height) argmP
+  let p_c_ha := State.PVal.tup (.fresh (b + 1)) (.num coin) p_h_a
+  let (fromP, _) := allocHashFresh fromAddr { far with cellsBorn := b + 2 }
+  let p_f_cha := State.PVal.tup (.fresh (b + 5)) fromP p_c_ha
+  let full_arg := State.PVal.tup (.fresh (b + 6)) stat p_f_cha
+  (full_arg, { far with cellsBorn := b + 7 })
+
+@[simp] theorem allocMainCallArg_coldLeft (stat : State.PVal) (fromAddr : Hash)
+    (coin height : UInt64) (argmP : State.PVal) (far : NanoBend.FarState) :
+    (allocMainCallArg stat fromAddr coin height argmP far).2.coldLeft = far.coldLeft := rfl
+
+@[simp] theorem allocMainCallArg_cellsBorn (stat : State.PVal) (fromAddr : Hash)
+    (coin height : UInt64) (argmP : State.PVal) (far : NanoBend.FarState) :
+    (allocMainCallArg stat fromAddr coin height argmP far).2.cellsBorn = far.cellsBorn + 7 := rfl
+
+/-- Provenance-preserving decoded action (`exec_actn` in `clang/exec.c:297-311`, `exec.rs:208-436`),
+retaining `argmP : State.PVal` on `Inst` and `Send` while validating `State.valToData?` so
+consensus action validity matches `decodeActn?` identically. -/
+inductive ActnPVal where
+  | defn (code : List UInt64)
+  | inst (main : UInt64) (init : UInt64) (salt : UInt64) (argm : List UInt64) (argmP : State.PVal)
+  | send (addr : Hash) (coin : UInt64) (argm : List UInt64) (argmP : State.PVal)
+  | hash (data : List UInt64)
+  deriving DecidableEq, Repr, Inhabited
+
+def ActnPVal.toActn : ActnPVal → Actn
+  | .defn code => .defn code
+  | .inst main init salt argm _ => .inst main init salt argm
+  | .send addr coin argm _ => .send addr coin argm
+  | .hash data => .hash data
+
+def decodeActnPVal? : State.PVal → Option ActnPVal
+  | .inj _ false codeP => do
+    let code ← State.valToData? codeP.toVal
+    some (.defn code)
+  | .inj _ true (.inj _ false (.tup _ (.num main) (.tup _ (.num init) (.tup _ (.num salt) argmP)))) => do
+    let argm ← State.valToData? argmP.toVal
+    some (.inst main init salt argm argmP)
+  | .inj _ true (.inj _ true (.inj _ false (.tup _ addrP (.tup _ (.num coin) argmP)))) => do
+    let addr ← State.valToHash? addrP.toVal
+    let argm ← State.valToData? argmP.toVal
+    some (.send addr coin argm argmP)
+  | .inj _ true (.inj _ true (.inj _ true dataP)) => do
+    let data ← State.valToData? dataP.toVal
+    some (.hash data)
+  | _ => none
+
+/-- Provenance-preserving decoded `IO S` return value (`exec_loop` in `exec.rs:438-486`),
+retaining `stat : State.PVal` and `retrP : State.PVal` while validating `State.valToData?`. -/
+inductive IoStepPVal where
+  | done (stat : State.PVal) (retr : List UInt64) (retrP : State.PVal)
+  | exec (actn : ActnPVal) (stat : State.PVal)
+  deriving DecidableEq, Repr, Inhabited
+
+def IoStepPVal.toIoActn : IoStepPVal → IoActn State.PVal
+  | .done stat retr _ => .done stat retr
+  | .exec actn stat => .exec actn.toActn stat
+
+def decodeIoStep? : State.PVal → Option IoStepPVal
+  | .inj _ false (.tup _ stat retrP) => do
+    let retr ← State.valToData? retrP.toVal
+    some (.done stat retr retrP)
+  | .inj _ true (.tup _ actnP stat) => do
+    let actn ← decodeActnPVal? actnP
+    some (.exec actn stat)
+  | _ => none
+
+theorem decodeActnPVal?_map_toActn (p : State.PVal) :
+    (decodeActnPVal? p).map ActnPVal.toActn = decodeActn? p.toVal := by
+  cases p with
+  | one | num _ | tup _ _ _ => rfl
+  | inj _ s0 p1 =>
+    cases s0
+    · simp [decodeActnPVal?, decodeActn?, State.PVal.toVal]
+      cases State.valToData? p1.toVal <;> rfl
+    · cases p1 with
+      | one | num _ | tup _ _ _ => rfl
+      | inj _ s1 p2 =>
+        cases s1
+        · cases p2 with
+          | one | num _ | inj _ _ _ => rfl
+          | tup _ a b =>
+            cases a with
+            | one | tup _ _ _ | inj _ _ _ => rfl
+            | num main =>
+              cases b with
+              | one | num _ | inj _ _ _ => rfl
+              | tup _ c d =>
+                cases c with
+                | one | tup _ _ _ | inj _ _ _ => rfl
+                | num init =>
+                  cases d with
+                  | one | num _ | inj _ _ _ => rfl
+                  | tup _ e argmP =>
+                    cases e with
+                    | one | tup _ _ _ | inj _ _ _ => rfl
+                    | num salt =>
+                      simp [decodeActnPVal?, decodeActn?, State.PVal.toVal]
+                      cases State.valToData? argmP.toVal <;> rfl
+        · cases p2 with
+          | one | num _ | tup _ _ _ => rfl
+          | inj _ s2 p3 =>
+            cases s2
+            · cases p3 with
+              | one | num _ | inj _ _ _ => rfl
+              | tup _ addrP rest =>
+                cases rest with
+                | one | num _ | inj _ _ _ => rfl
+                | tup _ c argmP =>
+                  cases c with
+                  | one | tup _ _ _ | inj _ _ _ => rfl
+                  | num coin =>
+                    simp [decodeActnPVal?, decodeActn?, State.PVal.toVal]
+                    cases State.valToHash? addrP.toVal with
+                    | none => rfl
+                    | some _ =>
+                      dsimp only [bind, Option.bind]
+                      cases State.valToData? argmP.toVal <;> rfl
+            · simp [decodeActnPVal?, decodeActn?, State.PVal.toVal]
+              cases State.valToData? p3.toVal <;> rfl
+
+theorem decodeIoStep?_map_toIoActn (io : State.PVal) :
+    (decodeIoStep? io).map IoStepPVal.toIoActn = decodeIoActn? io := by
+  cases io with
+  | one | num _ | tup _ _ _ => rfl
+  | inj _ side body =>
+    cases side
+    · cases body with
+      | one | num _ | inj _ _ _ => rfl
+      | tup _ stat retrP =>
+        simp [decodeIoStep?, decodeIoActn?]
+        cases State.valToData? retrP.toVal <;> rfl
+    · cases body with
+      | one | num _ | inj _ _ _ => rfl
+      | tup _ actnP stat =>
+        simp only [decodeIoStep?, decodeIoActn?]
+        rw [← decodeActnPVal?_map_toActn actnP]
+        cases decodeActnPVal? actnP <;> rfl
 
 /-! ## §4. Network Parameters, `Tx`, Wire Encoding, Digest, and Validity (`SPEC.md` §7, `clang/tx.c`) -/
 

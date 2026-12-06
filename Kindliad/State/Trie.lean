@@ -350,6 +350,17 @@ def writeWalkNodes {V : Type} (t : Trie V) (addr : Hash) : Nat :=
     let split := (diverge addr atAddr 0 256).getD 256
     met1 + walkSetNodes t split addr
 
+/-- Exact run-arena pair cells allocated by `map_set` (`clang/state.c:132-164`, `state.rs:256-306`):
+- Empty map: `3` (`hash_val`) + `1` (`map_leaf`) = `4`
+- Existing key (`split = 256`): `4 + 2 * walkSetNodes t 256 addr`
+- New key (`split < 256`): `6 + 2 * walkSetNodes t split addr` (`hash_val` 3 + `map_leaf` 1 + split `map_node` 2 + 2 per ancestor). -/
+def mapSetCells {V : Type} (t : Trie V) (addr : Hash) : Nat :=
+  match (nearWalk t addr).1 with
+  | none => 4
+  | some atAddr =>
+    let split := (diverge addr atAddr 0 256).getD 256
+    (if split = 256 then 4 else 6) + 2 * walkSetNodes t split addr
+
 /-- Cells written anew across a transaction's modified addresses `dirtyAddrs` in post-state `tAfter`
 (`SPEC.md` §5 "The map" & §6 `keep` charge):
 - Each dirty leaf writes `4 + bodyNewCells val` cells (`4` for the leaf pair + 3-cell `Hash` address).
