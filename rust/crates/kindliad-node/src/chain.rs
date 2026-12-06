@@ -112,6 +112,11 @@ impl Chain {
     }
 
     #[inline]
+    pub fn retained_snapshot_count(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    #[inline]
     pub fn best_work(&self) -> U256 {
         self.best
             .map(|i| self.links[i].work)
@@ -338,8 +343,31 @@ impl Chain {
                 return false;
             }
             self.line.push(p);
+            let h = self.links[p].height;
+            self.thin_snapshots(h);
         }
         true
+    }
+
+    /// Exponentially thin retained canonical snapshots across 15 octaves (`128 * 2^j`, matching
+    /// `clang/chain.c` `KEEP = 128` + `2^15` checkpoints): keeps all newest 128 blocks for `O(1)`
+    /// shallow reorgs, 64 exponentially spaced checkpoints per octave, and every `32,768`-height
+    /// anchor for bounded replay on arbitrarily deep reorgs without leaking kept-heap roots.
+    fn thin_snapshots(&mut self, height: u64) {
+        const SNAP_KEEP: u64 = 128;
+        for j in 0..15u32 {
+            let span = SNAP_KEEP << j;
+            if height >= span {
+                let back = height - span;
+                if back % (2u64 << j) != 0 {
+                    if let Some(&old_place) = self.line.get(back as usize) {
+                        if let Some(snap) = self.snapshots.remove(&old_place) {
+                            self.heap.val_lose(snap.root);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn is_on_line(&self, place: usize) -> bool {
@@ -439,7 +467,7 @@ impl Chain {
         if place >= self.links.len() || self.links[place].bad {
             return false;
         }
-        if self.snapshots.contains_key(&place) {
+        if self.is_on_line(place) || self.snapshots.contains_key(&place) {
             return true;
         }
         let saved_best = self.best;

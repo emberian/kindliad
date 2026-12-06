@@ -1557,3 +1557,77 @@ fn http_rpc_slowloris_deadline_json_escape_and_udp_overflow_hardening() {
     assert!(rej_resp.starts_with("HTTP/1.1 400 Bad Request"));
     assert!(rej_resp.contains(r#"{"ok":false,"error":"the account cannot pay the fee"}"#));
 }
+
+#[test]
+fn chain_exponential_snapshot_thinning_and_deep_reorg() {
+    let start = 1_700_000_000u64;
+    let level = 1u32;
+    let miner_a = [0x11u8; 32];
+    let miner_b = [0x22u8; 32];
+
+    let mut chain = Chain::new(start, level, ExecBackend::Jit);
+    let mut fork_parent_hash = [0u8; 32];
+    let mut fork_parent_time = start;
+
+    // 1. Mine 320 canonical blocks (> 2 * 128) so exponential thinning drops odd/quarter heights.
+    for h in 0..320u64 {
+        let (prev, height, prev_time, diff) = chain.next_diff();
+        assert_eq!(height, h);
+        let blk_time = prev_time + 1;
+        let (blk, _, hash) =
+            mine_block(prev, blk_time, miner_a, Vec::new(), diff, 0, 1_000_000).unwrap();
+        assert_eq!(
+            chain.add_block(&blk.encode(), Some(start + 10_000)),
+            AddResult::Took
+        );
+        if h == 5 {
+            // Height 5 is an odd height that will be thinned once height >= 133!
+            fork_parent_hash = hash;
+            fork_parent_time = blk_time;
+        }
+    }
+
+    assert_eq!(chain.height(), 320);
+    // Without thinning, retained_snapshot_count() would be 320.
+    // With SNAP_KEEP = 128: [192..319] = 128, [64..191] even = 64, [0..63] mult-of-4 = 16 -> 208!
+    let retained = chain.retained_snapshot_count();
+    assert_eq!(retained, 208, "expected exact octave-thinned snapshot count 208, got {retained}");
+
+    // 2. Build a heavier competing fork starting from height 5 (whose own snapshot was thinned,
+    // forcing `stand_at` to rewind to retained checkpoint height 4 and replay height 5 + fork!).
+    let mut fresh_ref = Chain::new(start, level, ExecBackend::Jit);
+    for p in 0..=5usize {
+        let raw = chain.links[p].raw.clone();
+        assert_eq!(fresh_ref.add_block(&raw, Some(start + 10_000)), AddResult::Took);
+    }
+
+    let mut prev_hash = fork_parent_hash;
+    let mut prev_time = fork_parent_time;
+    for h in 6..325u64 {
+        let diff = kindliad_sha3::diff_at_with_mode(
+            start,
+            level,
+            h,
+            prev_time,
+            kindliad_sha3::SpecMode::Kindliad,
+        );
+        let blk_time = prev_time + 1;
+        let (blk, _, hash) =
+            mine_block(prev_hash, blk_time, miner_b, Vec::new(), diff, 10_000, 1_000_000).unwrap();
+        let raw = blk.encode();
+        assert_eq!(chain.add_block(&raw, Some(start + 10_000)), AddResult::Took);
+        assert_eq!(fresh_ref.add_block(&raw, Some(start + 10_000)), AddResult::Took);
+        prev_hash = hash;
+        prev_time = blk_time;
+    }
+
+    // 3. Reorged chain must agree bit-for-bit with a clean from-genesis replay on height, state_root, and receipt_chain!
+    assert_eq!(chain.height(), 325);
+    assert_eq!(chain.best_hash(), prev_hash);
+    assert_eq!(
+        state_root(&chain.heap, &chain.book, &chain.vt, chain.root),
+        state_root(&fresh_ref.heap, &fresh_ref.book, &fresh_ref.vt, fresh_ref.root),
+    );
+    assert_eq!(chain.receipt_chain, fresh_ref.receipt_chain);
+    assert!(chain.retained_snapshot_count() <= 212);
+}
