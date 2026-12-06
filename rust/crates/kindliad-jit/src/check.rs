@@ -64,21 +64,28 @@ impl<'a> TypeEq<'a> {
     }
 
     fn type_root(&mut self, t: u32) -> u32 {
-        if !self.type_own(t) {
-            return t;
-        }
-        let idx = self.own_idx(t);
-        let p = self.same[idx];
-        if p != 0 {
-            let r = self.type_root(p);
-            if r != p {
-                self.trail.push((idx, p));
-                self.same[idx] = r;
+        let mut root = t;
+        while self.type_own(root) {
+            let p = self.same[self.own_idx(root)];
+            if p == 0 {
+                break;
             }
-            r
-        } else {
-            t
+            root = p;
         }
+        let mut cur = t;
+        while cur != root && self.type_own(cur) {
+            let idx = self.own_idx(cur);
+            let p = self.same[idx];
+            if p == 0 {
+                break;
+            }
+            if p != root {
+                self.trail.push((idx, p));
+                self.same[idx] = root;
+            }
+            cur = p;
+        }
+        root
     }
 
     #[inline]
@@ -93,26 +100,32 @@ impl<'a> TypeEq<'a> {
     }
 
     fn equal_inner(&mut self, a: u32, b: u32) -> bool {
-        let a = self.canonical(a);
-        let b = self.canonical(b);
-        if a == b {
-            return true;
+        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(16);
+        stack.push((a, b));
+        while let Some((raw_a, raw_b)) = stack.pop() {
+            let ca = self.canonical(raw_a);
+            let cb = self.canonical(raw_b);
+            if ca == cb {
+                continue;
+            }
+            let ta = self.book.get_type(ca, self.body_types);
+            let tb = self.book.get_type(cb, self.body_types);
+            if ta.tag != tb.tag {
+                return false;
+            }
+            if !ta.tag.has_cells() {
+                continue;
+            }
+            if !(self.type_own(ca) && self.type_own(cb)) {
+                return false;
+            }
+            let idx = self.own_idx(ca);
+            self.trail.push((idx, self.same[idx]));
+            self.same[idx] = cb;
+            stack.push((ta.b, tb.b));
+            stack.push((ta.a, tb.a));
         }
-        let ta = self.book.get_type(a, self.body_types);
-        let tb = self.book.get_type(b, self.body_types);
-        if ta.tag != tb.tag {
-            return false;
-        }
-        if !ta.tag.has_cells() {
-            return true;
-        }
-        if !(self.type_own(a) && self.type_own(b)) {
-            return false;
-        }
-        let idx = self.own_idx(a);
-        self.trail.push((idx, self.same[idx]));
-        self.same[idx] = b;
-        self.equal_inner(ta.a, tb.a) && self.equal_inner(ta.b, tb.b)
+        true
     }
 
     /// Coinductive equi-recursive type equality:
@@ -147,188 +160,304 @@ struct Checker<'a> {
     terms: &'a mut [Term],
     body_uses: Vec<Vec<(u32, u32)>>,
     vars: Vec<ScopeVar>,
+    once_in_scope: usize,
+    touched_vars: Vec<u32>,
+    term_work: Vec<(u32, u32)>,
 }
 
 impl<'a> Checker<'a> {
-    fn check_term(&mut self, t: u32, expected: u32) -> Result<(), String> {
-        let line = self.terms[t as usize].line;
-        self.terms[t as usize].ty = expected;
-        let ty = self.eq.book.get_type(expected, self.eq.body_types);
-        match self.terms[t as usize].kind.clone() {
-            TermKind::Var { var_idx } => {
-                let v = &mut self.vars[var_idx as usize];
-                v.uses += 1;
-                let v_ty = v.ty;
-                let v_name = v.name.clone();
-                if !self.eq.equal(v_ty, expected) {
-                    return Err(format!("line {line}: {v_name} has another type"));
-                }
-                Ok(())
-            }
-            TermKind::One => {
-                if ty.tag != TypeTag::Top {
-                    return Err(format!("line {line}: $ where the type is not ⊤"));
-                }
-                Ok(())
-            }
-            TermKind::Inj { side, inner } => {
-                if ty.tag != TypeTag::Sum {
-                    let ch = if side != 0 { '+' } else { '-' };
-                    return Err(format!("line {line}: {ch} where the type is not a sum"));
-                }
-                self.check_term(inner, if side != 0 { ty.b } else { ty.a })
-            }
-            TermKind::Tup { a, b } => {
-                if ty.tag != TypeTag::And {
-                    return Err(format!("line {line}: a pair where the type is not a pair"));
-                }
-                self.check_term(a, ty.a)?;
-                self.check_term(b, ty.b)
-            }
-            TermKind::Cal { target, arg } => {
-                let (f_arg, f_ret, f_name) = match target {
-                    CallTarget::Local(id) => {
-                        let (a, r) = self.funs_sig[id as usize];
-                        (a, r, format!("local#{id}"))
-                    }
-                    CallTarget::Book(id) => {
-                        let d = &self.eq.book.defs[id as usize];
-                        if d.alias_type != 0 {
-                            return Err(format!("line {line}: @{id} is not defined"));
-                        }
-                        (d.arg_type, d.ret_type, format!("@{id}"))
-                    }
-                };
-                if f_ret == 0 {
-                    return Err(format!("line {line}: {f_name} is not defined"));
-                }
-                if arg != 0 && f_arg == 0 {
-                    return Err(format!("line {line}: {f_name} is a constant"));
-                }
-                if !self.eq.equal(f_ret, expected) {
-                    return Err(format!("line {line}: {f_name} gives another type"));
-                }
-                if arg != 0 {
-                    self.check_term(arg, f_arg)?;
-                }
-                Ok(())
-            }
-            TermKind::Num { .. } => {
-                if ty.tag != TypeTag::U64 {
-                    return Err(format!("line {line}: a number where the type is not U64"));
-                }
-                Ok(())
-            }
-            TermKind::Opr { op, a, b } => {
-                if op.is_cmp() {
-                    let ta = self.eq.book.get_type(ty.a, self.eq.body_types).tag;
-                    let tb = self.eq.book.get_type(ty.b, self.eq.body_types).tag;
-                    if ty.tag != TypeTag::Sum || ta != TypeTag::Top || tb != TypeTag::Top {
-                        return Err(format!(
-                            "line {line}: a comparison where the type is not ⊤ | ⊤"
-                        ));
-                    }
-                } else if ty.tag != TypeTag::U64 {
-                    return Err(format!(
-                        "line {line}: an operation where the type is not U64"
-                    ));
-                }
-                let u64_ty = self.eq.book.u64_type;
-                self.check_term(a, u64_ty)?;
-                self.check_term(b, u64_ty)
-            }
-            _ => Err(format!("line {line}: unexpected λ inside expression")),
+    fn reset_touched_vars(&mut self) {
+        for &idx in &self.touched_vars {
+            self.vars[idx as usize].uses = 0;
         }
+        self.touched_vars.clear();
     }
 
-    fn check_tree(&mut self, t: u32, ret_type: u32, todo: &mut Vec<u32>) -> Result<(), String> {
-        if t == 0 {
-            return Ok(());
-        }
-        let line = self.terms[t as usize].line;
-        if !self.terms[t as usize].is_lam_tree() {
-            if !todo.is_empty() {
-                return Err(format!("line {line}: a body with a value still to take"));
-            }
-            for v in &mut self.vars {
-                v.uses = 0;
-            }
-            self.check_term(t, ret_type)?;
-            let mut shared = Vec::new();
-            for (idx, v) in self.vars.iter().enumerate() {
-                match v.mark {
-                    VarMark::Erase if v.uses != 0 => {
-                        return Err(format!("line {line}: {} is used {} times", v.name, v.uses));
+    fn check_term(
+        &mut self,
+        root_t: u32,
+        root_expected: u32,
+        once_satisfied: &mut usize,
+        has_bad_var_use: &mut bool,
+    ) -> Result<(), String> {
+        self.term_work.clear();
+        self.term_work.push((root_t, root_expected));
+
+        while let Some((t, expected)) = self.term_work.pop() {
+            let line = self.terms[t as usize].line;
+            self.terms[t as usize].ty = expected;
+            let ty = self.eq.book.get_type(expected, self.eq.body_types);
+            match self.terms[t as usize].kind {
+                TermKind::Var { var_idx } => {
+                    let (v_ty, mark, uses_after) = {
+                        let v = &mut self.vars[var_idx as usize];
+                        if v.uses == 0 {
+                            self.touched_vars.push(var_idx);
+                        }
+                        v.uses += 1;
+                        (v.ty, v.mark, v.uses)
+                    };
+                    match mark {
+                        VarMark::Erase => *has_bad_var_use = true,
+                        VarMark::Once => {
+                            if uses_after == 1 {
+                                *once_satisfied += 1;
+                            } else if uses_after == 2 {
+                                *once_satisfied -= 1;
+                                *has_bad_var_use = true;
+                            }
+                        }
+                        VarMark::Any => {}
                     }
-                    VarMark::Once if v.uses != 1 => {
-                        return Err(format!("line {line}: {} is used {} times", v.name, v.uses));
+                    if !self.eq.equal(v_ty, expected) {
+                        let v_name = self.vars[var_idx as usize].name.clone();
+                        return Err(format!("line {line}: {v_name} has another type"));
                     }
-                    VarMark::Any if v.uses > 0 => {
-                        shared.push((idx as u32, v.uses));
+                }
+                TermKind::One => {
+                    if ty.tag != TypeTag::Top {
+                        return Err(format!("line {line}: $ where the type is not ⊤"));
                     }
-                    _ => {}
                 }
+                TermKind::Inj { side, inner } => {
+                    if ty.tag != TypeTag::Sum {
+                        let ch = if side != 0 { '+' } else { '-' };
+                        return Err(format!("line {line}: {ch} where the type is not a sum"));
+                    }
+                    self.term_work
+                        .push((inner, if side != 0 { ty.b } else { ty.a }));
+                }
+                TermKind::Tup { a, b } => {
+                    if ty.tag != TypeTag::And {
+                        return Err(format!("line {line}: a pair where the type is not a pair"));
+                    }
+                    self.term_work.push((b, ty.b));
+                    self.term_work.push((a, ty.a));
+                }
+                TermKind::Cal { target, arg } => {
+                    let (f_arg, f_ret) = match target {
+                        CallTarget::Local(id) => self.funs_sig[id as usize],
+                        CallTarget::Book(id) => {
+                            let d = &self.eq.book.defs[id as usize];
+                            if d.alias_type != 0 {
+                                return Err(format!("line {line}: @{id} is not defined"));
+                            }
+                            (d.arg_type, d.ret_type)
+                        }
+                    };
+                    let fmt_name = || match target {
+                        CallTarget::Local(id) => format!("local#{id}"),
+                        CallTarget::Book(id) => format!("@{id}"),
+                    };
+                    if f_ret == 0 {
+                        return Err(format!("line {line}: {} is not defined", fmt_name()));
+                    }
+                    if arg != 0 && f_arg == 0 {
+                        return Err(format!("line {line}: {} is a constant", fmt_name()));
+                    }
+                    if !self.eq.equal(f_ret, expected) {
+                        return Err(format!("line {line}: {} gives another type", fmt_name()));
+                    }
+                    if arg != 0 {
+                        self.term_work.push((arg, f_arg));
+                    }
+                }
+                TermKind::Num { .. } => {
+                    if ty.tag != TypeTag::U64 {
+                        return Err(format!("line {line}: a number where the type is not U64"));
+                    }
+                }
+                TermKind::Opr { op, a, b } => {
+                    if op.is_cmp() {
+                        let ta = self.eq.book.get_type(ty.a, self.eq.body_types).tag;
+                        let tb = self.eq.book.get_type(ty.b, self.eq.body_types).tag;
+                        if ty.tag != TypeTag::Sum || ta != TypeTag::Top || tb != TypeTag::Top {
+                            return Err(format!(
+                                "line {line}: a comparison where the type is not ⊤ | ⊤"
+                            ));
+                        }
+                    } else if ty.tag != TypeTag::U64 {
+                        return Err(format!(
+                            "line {line}: an operation where the type is not U64"
+                        ));
+                    }
+                    let u64_ty = self.eq.book.u64_type;
+                    self.term_work.push((b, u64_ty));
+                    self.term_work.push((a, u64_ty));
+                }
+                _ => return Err(format!("line {line}: unexpected λ inside expression")),
             }
-            self.body_uses[t as usize] = shared;
-            return Ok(());
         }
-        let Some(cur_ty_id) = todo.pop() else {
-            return Err(format!("line {line}: a λ with no value to take"));
-        };
-        self.terms[t as usize].ty = cur_ty_id;
-        let cur_ty = self.eq.book.get_type(cur_ty_id, self.eq.body_types);
-        match self.terms[t as usize].kind.clone() {
-            TermKind::Lam { name, mark, body } => {
-                self.vars.push(ScopeVar {
-                    name,
-                    ty: cur_ty_id,
-                    mark,
-                    uses: 0,
-                });
-                let res = self.check_tree(body, ret_type, todo);
-                self.vars.pop();
-                todo.push(cur_ty_id);
-                res
-            }
-            TermKind::Uni { body } => {
-                if cur_ty.tag != TypeTag::Top {
-                    todo.push(cur_ty_id);
-                    return Err(format!("line {line}: λ$ where the type is not ⊤"));
-                }
-                let res = self.check_tree(body, ret_type, todo);
-                todo.push(cur_ty_id);
-                res
-            }
-            TermKind::Get { body } => {
-                if cur_ty.tag != TypeTag::And {
-                    todo.push(cur_ty_id);
-                    return Err(format!("line {line}: λ! where the type is not a pair"));
-                }
-                todo.push(cur_ty.b);
-                todo.push(cur_ty.a);
-                let res = self.check_tree(body, ret_type, todo);
-                todo.pop();
-                todo.pop();
-                todo.push(cur_ty_id);
-                res
-            }
-            TermKind::Mat { neg, pos } => {
-                if cur_ty.tag != TypeTag::Sum {
-                    todo.push(cur_ty_id);
-                    return Err(format!("line {line}: λ{{}} where the type is not a sum"));
-                }
-                todo.push(cur_ty.a);
-                let r1 = self.check_tree(neg, ret_type, todo);
-                todo.pop();
-                r1?;
-                todo.push(cur_ty.b);
-                let r2 = self.check_tree(pos, ret_type, todo);
-                todo.pop();
-                todo.push(cur_ty_id);
-                r2
-            }
-            _ => unreachable!(),
+        Ok(())
+    }
+
+    fn check_tree(&mut self, root_t: u32, ret_type: u32, todo: &mut Vec<u32>) -> Result<(), String> {
+        enum TreeStep {
+            Enter(u32),
+            LeaveLam { cur_ty_id: u32, was_once: bool },
+            LeaveUni { cur_ty_id: u32 },
+            LeaveGet { cur_ty_id: u32 },
+            MatAfterNeg { pos: u32, b_ty: u32, cur_ty_id: u32 },
+            MatAfterPos { cur_ty_id: u32 },
         }
+
+        let mut steps: Vec<TreeStep> = Vec::with_capacity(32);
+        steps.push(TreeStep::Enter(root_t));
+
+        while let Some(step) = steps.pop() {
+            match step {
+                TreeStep::LeaveLam {
+                    cur_ty_id,
+                    was_once,
+                } => {
+                    if was_once {
+                        self.once_in_scope -= 1;
+                    }
+                    self.vars.pop();
+                    todo.push(cur_ty_id);
+                }
+                TreeStep::LeaveUni { cur_ty_id } => {
+                    todo.push(cur_ty_id);
+                }
+                TreeStep::LeaveGet { cur_ty_id } => {
+                    todo.pop();
+                    todo.pop();
+                    todo.push(cur_ty_id);
+                }
+                TreeStep::MatAfterNeg {
+                    pos,
+                    b_ty,
+                    cur_ty_id,
+                } => {
+                    todo.pop();
+                    todo.push(b_ty);
+                    steps.push(TreeStep::MatAfterPos { cur_ty_id });
+                    steps.push(TreeStep::Enter(pos));
+                }
+                TreeStep::MatAfterPos { cur_ty_id } => {
+                    todo.pop();
+                    todo.push(cur_ty_id);
+                }
+                TreeStep::Enter(t) => {
+                    if t == 0 {
+                        continue;
+                    }
+                    let line = self.terms[t as usize].line;
+                    if !self.terms[t as usize].is_lam_tree() {
+                        if !todo.is_empty() {
+                            return Err(format!("line {line}: a body with a value still to take"));
+                        }
+                        self.touched_vars.clear();
+                        let mut once_satisfied = 0usize;
+                        let mut has_bad_var_use = false;
+                        if let Err(err) = self.check_term(
+                            t,
+                            ret_type,
+                            &mut once_satisfied,
+                            &mut has_bad_var_use,
+                        ) {
+                            self.reset_touched_vars();
+                            return Err(err);
+                        }
+                        if has_bad_var_use || once_satisfied != self.once_in_scope {
+                            // Cold error path: report exact first Linearity violation in scope order
+                            for v in &self.vars {
+                                match v.mark {
+                                    VarMark::Erase if v.uses != 0 => {
+                                        let msg = format!(
+                                            "line {line}: {} is used {} times",
+                                            v.name, v.uses
+                                        );
+                                        self.reset_touched_vars();
+                                        return Err(msg);
+                                    }
+                                    VarMark::Once if v.uses != 1 => {
+                                        let msg = format!(
+                                            "line {line}: {} is used {} times",
+                                            v.name, v.uses
+                                        );
+                                        self.reset_touched_vars();
+                                        return Err(msg);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            unreachable!("linearity mismatch must fail on at least one ScopeVar");
+                        }
+                        let mut shared = Vec::new();
+                        for &idx in &self.touched_vars {
+                            let v = &mut self.vars[idx as usize];
+                            let u = v.uses;
+                            v.uses = 0;
+                            if v.mark == VarMark::Any && u > 0 {
+                                shared.push((idx, u));
+                            }
+                        }
+                        self.touched_vars.clear();
+                        self.body_uses[t as usize] = shared;
+                        continue;
+                    }
+
+                    let Some(cur_ty_id) = todo.pop() else {
+                        return Err(format!("line {line}: a λ with no value to take"));
+                    };
+                    self.terms[t as usize].ty = cur_ty_id;
+                    let cur_ty = self.eq.book.get_type(cur_ty_id, self.eq.body_types);
+                    match self.terms[t as usize].kind.clone() {
+                        TermKind::Lam { name, mark, body } => {
+                            let was_once = mark == VarMark::Once;
+                            if was_once {
+                                self.once_in_scope += 1;
+                            }
+                            self.vars.push(ScopeVar {
+                                name,
+                                ty: cur_ty_id,
+                                mark,
+                                uses: 0,
+                            });
+                            steps.push(TreeStep::LeaveLam {
+                                cur_ty_id,
+                                was_once,
+                            });
+                            steps.push(TreeStep::Enter(body));
+                        }
+                        TermKind::Uni { body } => {
+                            if cur_ty.tag != TypeTag::Top {
+                                todo.push(cur_ty_id);
+                                return Err(format!("line {line}: λ$ where the type is not ⊤"));
+                            }
+                            steps.push(TreeStep::LeaveUni { cur_ty_id });
+                            steps.push(TreeStep::Enter(body));
+                        }
+                        TermKind::Get { body } => {
+                            if cur_ty.tag != TypeTag::And {
+                                todo.push(cur_ty_id);
+                                return Err(format!("line {line}: λ! where the type is not a pair"));
+                            }
+                            todo.push(cur_ty.b);
+                            todo.push(cur_ty.a);
+                            steps.push(TreeStep::LeaveGet { cur_ty_id });
+                            steps.push(TreeStep::Enter(body));
+                        }
+                        TermKind::Mat { neg, pos } => {
+                            if cur_ty.tag != TypeTag::Sum {
+                                todo.push(cur_ty_id);
+                                return Err(format!("line {line}: λ{{}} where the type is not a sum"));
+                            }
+                            todo.push(cur_ty.a);
+                            steps.push(TreeStep::MatAfterNeg {
+                                pos,
+                                b_ty: cur_ty.b,
+                                cur_ty_id,
+                            });
+                            steps.push(TreeStep::Enter(neg));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -367,10 +496,15 @@ pub fn check_file_with_mode(
         terms: &mut loaded.terms,
         body_uses,
         vars: Vec::new(),
+        once_in_scope: 0,
+        touched_vars: Vec::new(),
+        term_work: Vec::new(),
     };
     let mut todo = Vec::new();
     for (tree, arg_ty, ret_ty) in fun_roots {
         todo.clear();
+        checker.vars.clear();
+        checker.once_in_scope = 0;
         if arg_ty != 0 {
             todo.push(arg_ty);
         }
@@ -394,69 +528,100 @@ pub fn compute_head_shape(terms: &[Term], root_tree: u32) -> HeadShape {
         get_term: u32,
     }
 
-    fn mark_walk(terms: &[Term], mut t: u32, mut todo: Vec<Option<usize>>, nodes: &mut Vec<Node>) {
-        while !todo.is_empty() && terms[t as usize].is_lam_tree() {
-            let x = todo.pop().unwrap();
-            match terms[t as usize].kind {
-                TermKind::Mat { neg, pos } => {
-                    if !todo.is_empty() {
-                        todo.push(None);
-                        if neg != 0 {
-                            mark_walk(terms, neg, todo.clone(), nodes);
-                        }
-                        if pos != 0 {
-                            mark_walk(terms, pos, todo, nodes);
-                        }
-                    }
-                    return;
-                }
-                TermKind::Get { body } => {
-                    let pair_kids = if let Some(idx) = x {
-                        if let Some(kids) = nodes[idx].children {
-                            Some(kids)
-                        } else {
-                            let left = nodes.len();
-                            nodes.push(Node::default());
-                            let right = nodes.len();
-                            nodes.push(Node::default());
-                            nodes[idx].children = Some((left, right));
-                            nodes[idx].get_term = t;
-                            Some((left, right))
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(idx) = x {
-                        nodes[idx].marks |= 1;
-                    }
-                    if let Some((left, right)) = pair_kids {
-                        todo.push(Some(right));
-                        todo.push(Some(left));
-                    } else {
-                        todo.push(None);
-                        todo.push(None);
-                    }
-                    t = body;
-                }
-                TermKind::Lam { mark, body, .. } => {
-                    if let Some(idx) = x {
-                        nodes[idx].marks |= if mark == VarMark::Erase { 4 } else { 2 };
-                    }
-                    t = body;
-                }
-                TermKind::Uni { body } => {
-                    if let Some(idx) = x {
-                        nodes[idx].marks |= 2;
-                    }
-                    t = body;
-                }
-                _ => unreachable!(),
-            }
-        }
+    enum WalkStep {
+        Enter(u32),
+        RestorePush(Option<usize>),
+        RestorePop2Push(Option<usize>),
+        RestorePop1Push(Option<usize>),
     }
 
     let mut nodes = vec![Node::default()];
-    mark_walk(terms, root_tree, vec![Some(0)], &mut nodes);
+    let mut todo: Vec<Option<usize>> = vec![Some(0)];
+    let mut steps: Vec<WalkStep> = Vec::with_capacity(32);
+    steps.push(WalkStep::Enter(root_tree));
+
+    while let Some(step) = steps.pop() {
+        match step {
+            WalkStep::RestorePush(prev) => {
+                todo.push(prev);
+            }
+            WalkStep::RestorePop2Push(prev) => {
+                todo.pop();
+                todo.pop();
+                todo.push(prev);
+            }
+            WalkStep::RestorePop1Push(prev) => {
+                todo.pop();
+                todo.push(prev);
+            }
+            WalkStep::Enter(t) => {
+                if todo.is_empty() || t == 0 || !terms[t as usize].is_lam_tree() {
+                    continue;
+                }
+                let x = todo.pop().unwrap();
+                match terms[t as usize].kind {
+                    TermKind::Mat { neg, pos } => {
+                        if !todo.is_empty() {
+                            todo.push(None);
+                            steps.push(WalkStep::RestorePop1Push(x));
+                            if pos != 0 {
+                                steps.push(WalkStep::Enter(pos));
+                            }
+                            if neg != 0 {
+                                steps.push(WalkStep::Enter(neg));
+                            }
+                        } else {
+                            todo.push(x);
+                        }
+                    }
+                    TermKind::Get { body } => {
+                        let pair_kids = if let Some(idx) = x {
+                            if let Some(kids) = nodes[idx].children {
+                                Some(kids)
+                            } else {
+                                let left = nodes.len();
+                                nodes.push(Node::default());
+                                let right = nodes.len();
+                                nodes.push(Node::default());
+                                nodes[idx].children = Some((left, right));
+                                nodes[idx].get_term = t;
+                                Some((left, right))
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(idx) = x {
+                            nodes[idx].marks |= 1;
+                        }
+                        if let Some((left, right)) = pair_kids {
+                            todo.push(Some(right));
+                            todo.push(Some(left));
+                        } else {
+                            todo.push(None);
+                            todo.push(None);
+                        }
+                        steps.push(WalkStep::RestorePop2Push(x));
+                        steps.push(WalkStep::Enter(body));
+                    }
+                    TermKind::Lam { mark, body, .. } => {
+                        if let Some(idx) = x {
+                            nodes[idx].marks |= if mark == VarMark::Erase { 4 } else { 2 };
+                        }
+                        steps.push(WalkStep::RestorePush(x));
+                        steps.push(WalkStep::Enter(body));
+                    }
+                    TermKind::Uni { body } => {
+                        if let Some(idx) = x {
+                            nodes[idx].marks |= 2;
+                        }
+                        steps.push(WalkStep::RestorePush(x));
+                        steps.push(WalkStep::Enter(body));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
 
     let mut result = Vec::new();
     let mut stack = vec![0usize];
@@ -513,8 +678,51 @@ pub fn compute_head_shape_with_mode(
         get_term: u32,
     }
 
+    #[derive(Clone, Copy)]
+    struct SpineTodo {
+        slots: [Option<usize>; 2],
+        len: u8,
+    }
+
+    impl SpineTodo {
+        #[inline]
+        fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        fn push(&mut self, v: Option<usize>) {
+            debug_assert!((self.len as usize) < 2);
+            self.slots[self.len as usize] = v;
+            self.len += 1;
+        }
+
+        #[inline]
+        fn pop(&mut self) -> Option<Option<usize>> {
+            if self.len == 0 {
+                None
+            } else {
+                self.len -= 1;
+                Some(self.slots[self.len as usize])
+            }
+        }
+
+        #[inline]
+        fn mark_all_whole(&self, nodes: &mut [Node]) {
+            for i in 0..(self.len as usize) {
+                if let Some(idx) = self.slots[i] {
+                    nodes[idx].marks |= 2;
+                }
+            }
+        }
+    }
+
     let mut nodes = vec![Node::default()];
-    let mut worklist: Vec<(u32, Vec<Option<usize>>)> = vec![(root_tree, vec![Some(0)])];
+    let init_todo = SpineTodo {
+        slots: [Some(0), None],
+        len: 1,
+    };
+    let mut worklist: Vec<(u32, SpineTodo)> = vec![(root_tree, init_todo)];
 
     while let Some((mut t, mut todo)) = worklist.pop() {
         while !todo.is_empty() && t != 0 && terms[t as usize].is_lam_tree() {
@@ -533,21 +741,17 @@ pub fn compute_head_shape_with_mode(
                             && book.get_type(mty.b, body_types).tag == TypeTag::Top;
                         if is_total_bool_sum {
                             todo.push(None);
-                            worklist.push((pos, todo.clone()));
+                            worklist.push((pos, todo));
                             worklist.push((neg, todo));
                         } else {
-                            for rem in todo.iter().flatten() {
-                                nodes[*rem].marks |= 2;
-                            }
+                            todo.mark_all_whole(&mut nodes);
                         }
                     }
                     break;
                 }
                 TermKind::Get { body } => {
                     let Some(idx) = x else {
-                        for rem in todo.iter().flatten() {
-                            nodes[*rem].marks |= 2;
-                        }
+                        todo.mark_all_whole(&mut nodes);
                         break;
                     };
                     let (_left, right) = if let Some(kids) = nodes[idx].children {

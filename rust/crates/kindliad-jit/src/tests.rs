@@ -1176,3 +1176,423 @@ fn d6_left_nested_pair_across_2p18_alloc_charges_cold_read() {
         }
     );
 }
+
+#[test]
+fn fused_tail_dispatcher_exact_boundary_fuel_no_arm_kept_and_cold() {
+    // 1. Exact boundary fuel `0..=45` on `go(0, 42)`, `go(1, 0)`, and `go(2, 5)` in BOTH modes!
+    let loop_src = r#"
+        step : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
+            -: λ$ λ! λ-n. λacc. acc;
+            +: λ$ λ! λ+n. λacc. go([n - 1], [acc + n]);
+        };
+        go : U64 & U64 → U64 = λ! λ+n. λacc. step([0 < n], (n, acc));
+    "#;
+    for mode in [SpecMode::Kindliad, SpecMode::KindeliaC] {
+        let mut book = Book::with_spec_mode(mode);
+        let body = body_load(&mut book, loop_src).unwrap();
+        let ir = lower::lower_file(&book, &body, 0);
+        // Verify `go` fused `step` with `CmpBranchIR`!
+        assert!(
+            ir.funs[1]
+                .ops
+                .iter()
+                .any(|op| matches!(op, lower::IrOp::CmpBranchIR { op: Op::Lth, imm: 0, .. })),
+            "expected CmpBranchIR(0 < n) in fused `go`"
+        );
+        let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+        let go_off = jit.body_entry_offset(1).unwrap();
+
+        for &(n, acc) in &[(0u64, 42u64), (1, 0), (2, 5)] {
+            for fuel in 0..=45u64 {
+                let mut hi = Heap::with_run_capacity(4096, 16384);
+                let mut hj = Heap::with_run_capacity(4096, 16384);
+                let pi = hi.val_pair(n, acc);
+                let pj = hj.val_pair(n, acc);
+                let vi = eval_function(&book, Some(&body), None, Some(1), Some(pi), &mut hi, fuel, fuel);
+                let vj = jit.run(go_off, pj, &mut hj, fuel, fuel);
+                assert_eq!(
+                    vi, vj,
+                    "mode={mode:?} go({n}, {acc}) fuel={fuel}: interp={vi:?} vs jit={vj:?}"
+                );
+                if matches!(vj, Verdict::Ok { .. }) {
+                    assert_eq!(
+                        hi.run_born, hj.run_born,
+                        "mode={mode:?} go({n}, {acc}) fuel={fuel}: run_born mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Mutual tail-dispatcher where one arm hits `NoArm` (`step_partial` missing `-:` arm):
+    let partial_disp_src = r#"
+        step_partial : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
+            +: λ$ λ! λ+n. λacc. go_partial([n - 1], [acc + n]);
+        };
+        go_partial : U64 & U64 → U64 = λ! λ+n. λacc. step_partial([0 < n], (n, acc));
+    "#;
+    for mode in [SpecMode::Kindliad, SpecMode::KindeliaC] {
+        let mut book = Book::with_spec_mode(mode);
+        let body = body_load(&mut book, partial_disp_src).unwrap();
+        let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+        let go_off = jit.body_entry_offset(1).unwrap();
+        for &(n, acc) in &[(0u64, 7u64), (1, 10)] {
+            for fuel in 0..=35u64 {
+                let mut hi = Heap::with_run_capacity(4096, 16384);
+                let mut hj = Heap::with_run_capacity(4096, 16384);
+                let pi = hi.val_pair(n, acc);
+                let pj = hj.val_pair(n, acc);
+                let vi = eval_function(&book, Some(&body), None, Some(1), Some(pi), &mut hi, fuel, fuel);
+                let vj = jit.run(go_off, pj, &mut hj, fuel, fuel);
+                assert_eq!(
+                    vi, vj,
+                    "partial dispatcher mode={mode:?} n={n} fuel={fuel}: interp={vi:?} vs jit={vj:?}"
+                );
+            }
+        }
+    }
+
+    // 3. Mutual tail-dispatcher where `-:` arm opens a KEPT cell (`128` work) or AGED COLD cell (`256` cold work):
+    let kept_disp_src = r#"
+        step_kept : (⊤ | ⊤) & U64 & (U64 & U64) → U64 = λ! λ{
+            -: λ$ λ! λ-n. λ! λa. λb. [a + b];
+            +: λ$ λ! λ+n. λkp. go_kept([n - 1], kp);
+        };
+        go_kept : U64 & (U64 & U64) → U64 = λ! λ+n. λkp. step_kept([0 < n], (n, kp));
+    "#;
+    {
+        let mut book = Book::with_spec_mode(SpecMode::Kindliad);
+        let body = body_load(&mut book, kept_disp_src).unwrap();
+        let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+        let go_off = jit.body_entry_offset(1).unwrap();
+
+        let make_kept_arg = |n: u64| {
+            let mut h = Heap::with_run_capacity(4096, 16384);
+            let idx = h.kept.len() as u64;
+            h.kept.push([300, 400]);
+            h.kept_refs.push((1u32 << 31) | 1);
+            h.kept_size.push(1);
+            let kp = runtime::encode_kept_cell(idx);
+            let arg = h.val_pair(n, kp);
+            (h, arg)
+        };
+        for fuel in [0u64, 7, 8, 9, 10, 135, 136, 140, 142, 143, 144, 160, 161, 162, 165] {
+            for n in [0u64, 1] {
+                let (mut hi, ai) = make_kept_arg(n);
+                let (mut hj, aj) = make_kept_arg(n);
+                let vi = eval_function(&book, Some(&body), None, Some(1), Some(ai), &mut hi, fuel, fuel);
+                let vj = jit.run(go_off, aj, &mut hj, fuel, fuel);
+                assert_eq!(vi, vj, "kept dispatcher n={n} fuel={fuel}");
+                if matches!(vj, Verdict::Ok { .. }) {
+                    assert_eq!(hi.run_born, hj.run_born);
+                }
+            }
+        }
+
+        // Exact cold-boundary test where `go_kept(0, old_pair)`'s virtual `BumpCells(2)` itself pushes
+        // `run_born - 0` from `WINDOW - 1` (`262,143`, hot!) to `WINDOW + 1` (`262,145`, cold -> charges 256!):
+        let make_boundary_cold_arg = || {
+            let mut h = Heap::new();
+            let old_pair = h.val_pair(111, 222); // born at cid = 0 (`run_born = 1`)
+            let outer = h.val_pair(0, old_pair); // born at cid = 1 (`run_born = 2`)
+            h.run_born = WINDOW - 1; // 262,143 (< WINDOW! `BumpCells(2)` makes it 262,145 >= WINDOW!)
+            (h, outer)
+        };
+        for cold_budget in [200u64, 255, 256, 500] {
+            let (mut hi, ai) = make_boundary_cold_arg();
+            let (mut hj, aj) = make_boundary_cold_arg();
+            let vi = eval_function(&book, Some(&body), None, Some(1), Some(ai), &mut hi, 1000, cold_budget);
+            let vj = jit.run(go_off, aj, &mut hj, 1000, cold_budget);
+            assert_eq!(vi, vj, "cold-boundary dispatcher cold_budget={cold_budget}");
+            if cold_budget >= COLD_WORK {
+                assert_eq!(
+                    vj,
+                    Verdict::Ok {
+                        value: 333,
+                        fuel_left: 983,
+                        cold_left: cold_budget - COLD_WORK,
+                    }
+                );
+                assert_eq!(hi.run_born, hj.run_born);
+            } else {
+                assert_eq!(vj, Verdict::OutOfWork);
+            }
+        }
+    }
+
+    // 4. Non-tail single-expression helpers (`add2`, `swap`, `sqr`) inside loops and tuples:
+    let helper_src = r#"
+        add2 : U64 & U64 → U64 = λ! λa. λb. [a + b];
+        sqr  : U64 → U64 = λ+x. [x * x];
+        swap : U64 & U64 → U64 & U64 = λ! λa. λb. (b, a);
+        step : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
+            -: λ$ λ! λ-n. λacc. acc;
+            +: λ$ λ! λ+n. λacc. go([n - 1], add2(acc, sqr(n)));
+        };
+        go : U64 & U64 → U64 = λ! λ+n. λacc. step([0 < n], (n, acc));
+        main : U64 → (U64 & U64) & U64 = λ+n. (swap(10, 20), go(n, 0));
+    "#;
+    for mode in [SpecMode::Kindliad, SpecMode::KindeliaC] {
+        let mut book = Book::with_spec_mode(mode);
+        let body = body_load(&mut book, helper_src).unwrap();
+        let last = body.last_fun.unwrap() as usize;
+        let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+        let entry = jit.body_entry_offset(last).unwrap();
+        for fuel in (0..=90u64).chain([500u64]) {
+            let mut hi = Heap::with_run_capacity(4096, 16384);
+            let mut hj = Heap::with_run_capacity(4096, 16384);
+            let vi = eval_function(&book, Some(&body), None, Some(last), Some(3), &mut hi, fuel, fuel);
+            let vj = jit.run(entry, 3, &mut hj, fuel, fuel);
+            match (&vi, &vj) {
+                (
+                    Verdict::Ok {
+                        value: oi,
+                        fuel_left: fli,
+                        cold_left: cli,
+                    },
+                    Verdict::Ok {
+                        value: oj,
+                        fuel_left: flj,
+                        cold_left: clj,
+                    },
+                ) => {
+                    assert_eq!(fli, flj, "mode={mode:?} fuel={fuel} fuel_left");
+                    assert_eq!(cli, clj, "mode={mode:?} fuel={fuel} cold_left");
+                    assert_eq!(hi.run_born, hj.run_born, "mode={mode:?} fuel={fuel} run_born");
+                    let (sw_i, sum_i) = hi.val_open(*oi);
+                    let (sw_j, sum_j) = hj.val_open(*oj);
+                    assert_eq!((hi.val_open(sw_i), sum_i), ((20, 10), 14));
+                    assert_eq!((hj.val_open(sw_j), sum_j), ((20, 10), 14));
+                }
+                _ => assert_eq!(vi, vj, "mode={mode:?} fuel={fuel}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn cmp_branch_all_forms_and_u64_boundaries() {
+    // Exercise CmpBranchRR, CmpBranchRI, CmpBranchIR across Op::Eql & Op::Lth, BOTH fallthrough
+    // polarities (`pos` has call vs `neg` has call), and extreme 64-bit boundary constants.
+    let cmp_src = r#"
+        id_u : U64 → U64 = λx. x;
+        // Fallthrough `+:` (`branch_on_true = false` -> jumps to `-:` when false)
+        br_pos : (⊤ | ⊤) → U64 = λ{ -: λ$ 100; +: λ$ id_u(200); };
+        // Fallthrough `-:` (`branch_on_true = true` -> jumps to `+:` when true)
+        br_neg : (⊤ | ⊤) → U64 = λ{ -: λ$ id_u(100); +: λ$ 200; };
+
+        rr_eql_p : U64 & U64 → U64 = λ! λa. λb. br_pos([a == b]);
+        rr_eql_n : U64 & U64 → U64 = λ! λa. λb. br_neg([a == b]);
+        rr_lth_p : U64 & U64 → U64 = λ! λa. λb. br_pos([a < b]);
+        rr_lth_n : U64 & U64 → U64 = λ! λa. λb. br_neg([a < b]);
+
+        ri_eql_0_p   : U64 → U64 = λa. br_pos([a == 0]);
+        ri_eql_0_n   : U64 → U64 = λa. br_neg([a == 0]);
+        ri_lth_0_p   : U64 → U64 = λa. br_pos([a < 0]);
+        ri_lth_0_n   : U64 → U64 = λa. br_neg([a < 0]);
+        ri_lth_42_p  : U64 → U64 = λa. br_pos([a < 42]);
+        ri_lth_2g_p  : U64 → U64 = λa. br_pos([a < 0x80000000]);
+        ri_eql_max_p : U64 → U64 = λa. br_pos([a == 0xffffffffffffffff]);
+        ri_lth_max_p : U64 → U64 = λa. br_pos([a < 0xffffffffffffffff]);
+
+        ir_eql_0_p   : U64 → U64 = λb. br_pos([0 == b]);
+        ir_lth_0_p   : U64 → U64 = λb. br_pos([0 < b]);
+        ir_lth_0_n   : U64 → U64 = λb. br_neg([0 < b]);
+        ir_lth_42_p  : U64 → U64 = λb. br_pos([42 < b]);
+        ir_lth_2g_p  : U64 → U64 = λb. br_pos([0x80000000 < b]);
+        ir_eql_max_p : U64 → U64 = λb. br_pos([0xffffffffffffffff == b]);
+        ir_lth_max_p : U64 → U64 = λb. br_pos([0xffffffffffffffff < b]);
+    "#;
+    let mut book = Book::new();
+    let body = body_load(&mut book, cmp_src).unwrap();
+    let ir = lower::lower_file(&book, &body, 0);
+    assert!(ir.funs.iter().any(|f| f.ops.iter().any(|o| matches!(o, lower::IrOp::CmpBranchRR { .. }))));
+    assert!(ir.funs.iter().any(|f| f.ops.iter().any(|o| matches!(o, lower::IrOp::CmpBranchRI { .. }))));
+    assert!(ir.funs.iter().any(|f| f.ops.iter().any(|o| matches!(o, lower::IrOp::CmpBranchIR { .. }))));
+
+    let (arm_b, x86_b) = jit::compile_both_arches_for_test(&book, &body);
+    assert!(!arm_b.is_empty() && !x86_b.is_empty());
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).unwrap();
+
+    let vals: &[u64] = &[
+        0,
+        1,
+        41,
+        42,
+        43,
+        4095,
+        4096,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0x8000_0001,
+        0xFFFF_FFFF_8000_0000,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+
+    // RR functions are indices 3..=6
+    for f_idx in 3..=6usize {
+        let off = jit.body_entry_offset(f_idx).unwrap();
+        for &a in vals {
+            for &b in vals {
+                let mut hi = Heap::with_run_capacity(4096, 16384);
+                let mut hj = Heap::with_run_capacity(4096, 16384);
+                let pi = hi.val_pair(a, b);
+                let pj = hj.val_pair(a, b);
+                let vi = eval_function(&book, Some(&body), None, Some(f_idx), Some(pi), &mut hi, 1000, 1000);
+                let vj = jit.run(off, pj, &mut hj, 1000, 1000);
+                assert_eq!(vi, vj, "RR fn={} a={a:#x} b={b:#x}", body.funs[f_idx].name);
+            }
+        }
+    }
+
+    // RI & IR 1-arg functions are indices 7..body.funs.len()
+    for f_idx in 7..body.funs.len() {
+        let off = jit.body_entry_offset(f_idx).unwrap();
+        for &x in vals {
+            let mut hi = Heap::with_run_capacity(4096, 16384);
+            let mut hj = Heap::with_run_capacity(4096, 16384);
+            let vi = eval_function(&book, Some(&body), None, Some(f_idx), Some(x), &mut hi, 1000, 1000);
+            let vj = jit.run(off, x, &mut hj, 1000, 1000);
+            assert_eq!(vi, vj, "RI/IR fn={} x={x:#x}", body.funs[f_idx].name);
+        }
+    }
+}
+
+#[test]
+fn frontend_and_incremental_jit_linear_scaling_and_small_stack_safety() {
+    // 1. Hopcroft–Karp `Book::type_one` on coprime μ-cycles (P = 1999, Q = 1997 -> P*Q ≈ 4,000,000
+    //    pairs under naive HashSet, vs ~4,000 union-find steps in < 50ms!):
+    {
+        let mut book = Book::new();
+        let build_cycle = |var: &str, period: usize| -> String {
+            let mut s = format!("μ{var}. ");
+            for _ in 0..period {
+                s.push_str("U64 & ");
+            }
+            s.push_str(var);
+            s
+        };
+        let src = format!(
+            "C1 = {};\nC2 = {};\nBad = {} & ⊤;\n",
+            build_cycle("X", 1999),
+            build_cycle("Y", 1997),
+            build_cycle("Z", 500)
+        );
+        assert!(src.len() < FILE_MOST);
+        let t0 = Instant::now();
+        assert_eq!(book_load(&mut book, &src).unwrap(), 3);
+        let c1 = book.defs[0].alias_type;
+        let c2 = book.defs[1].alias_type;
+        let bad = book.defs[2].alias_type;
+        assert!(book.type_one(c1, c2, &[]));
+        assert!(!book.type_one(c1, bad, &[]));
+        let dt = t0.elapsed();
+        assert!(
+            dt.as_millis() < 250,
+            "expected O(P+Q) type_one + book_load < 250ms, took {dt:?}"
+        );
+    }
+
+    // 2. Small 256 KiB host thread stack safety on deep `+` Inj chains, nested tuples, and
+    //    branchy `λ-` + `λ{}` functions (`O(N)` `touched_vars` + zero host recursion):
+    let handle = std::thread::Builder::new()
+        .name("tiny-stack-parser-checker".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut book = Book::new();
+            // 10,000-deep `+` sign chain over `-$` on `S = μX. ⊤ | X`
+            let mut deep_signs = String::from("S = μX. ⊤ | X;\nf : U64 → S = λ-x. ");
+            for _ in 0..10_000 {
+                deep_signs.push('+');
+            }
+            deep_signs.push_str("-$;\n");
+            let loaded = body_load(&mut book, &deep_signs).expect("10k Inj chain on 256KiB stack");
+            assert_eq!(loaded.funs.len(), 1);
+
+            // Branchy function with 400 `λ-` binders + 300 `Mat` leaves (`O(V + L)` check!)
+            let mut branchy_ty = String::from("(⊤ | ⊤)");
+            let mut branchy_tree = String::new();
+            for i in 0..400 {
+                branchy_ty = format!("U64 & {branchy_ty}");
+                branchy_tree.push_str(&format!("λ! λ-v{i}. "));
+            }
+            let mut chain_ty = String::from("U64");
+            let mut chain_tree = String::from("λx. x");
+            for _ in 0..250 {
+                chain_ty = format!("⊤ | ({chain_ty})");
+                chain_tree = format!("λ{{ -: λ$ 0; +: {chain_tree}; }}");
+            }
+            // Replace innermost `(⊤ | ⊤)` with `chain_ty`
+            let full_src = format!(
+                "TChain = {chain_ty};\nf : {} → U64 = {branchy_tree}{chain_tree};\n",
+                branchy_ty.replace("(⊤ | ⊤)", "TChain")
+            );
+            assert!(full_src.len() < FILE_MOST);
+            let loaded_b = body_load(&mut book, &full_src).expect("branchy function on 256KiB stack");
+            assert_eq!(loaded_b.funs.len(), 1);
+        })
+        .unwrap();
+    handle.join().expect("256KiB worker thread must not overflow stack");
+
+    // 3. `IncrementalJit::reset_for_next_tx` & `truncate_to_book_mark` cross-Tx lifecycle:
+    {
+        let mut book = Book::new();
+        assert_eq!(
+            book_load(&mut book, "inc10 : U64 → U64 = λx. [x + 10];\n").unwrap(),
+            1
+        );
+        let mark1 = book.mark();
+
+        let mut inc = IncrementalJit::new();
+        // Tx 1: pure body (0 Book calls) -> must NOT allocate `book_dispatch`!
+        let body1 = body_load(&mut book, "b1 : (⊤ | ⊤) → U64 = λ{ +: λ$ 7; };\n").unwrap();
+        inc.ensure_body_compiled(&book, &body1).unwrap();
+        let mut heap = Heap::with_run_capacity(4096, 16384);
+        assert_eq!(
+            inc.run_body(0, 2, &mut heap, 1000, 1000),
+            Verdict::NoArm {
+                fun_name: "b1".to_string(),
+                side: 0,
+            }
+        );
+
+        // Reset for Tx 2 (reusing body code buffer) and compile Book file 0 + provisional Book file 1!
+        inc.reset_for_next_tx();
+        assert_eq!(
+            book_load(&mut book, "mul3 : U64 → U64 = λx. [x * 3];\n").unwrap(),
+            1
+        );
+        inc.ensure_book_file_compiled(&book, 0).unwrap();
+        inc.ensure_book_file_compiled(&book, 1).unwrap();
+        let body2 = body_load(&mut book, "b2 : U64 → U64 = λx. @1(@0(x));\n").unwrap();
+        inc.ensure_body_compiled(&book, &body2).unwrap();
+        assert_eq!(
+            inc.run_body(0, 4, &mut heap, 1000, 1000),
+            Verdict::Ok {
+                value: 42,
+                fuel_left: 992,
+                cold_left: 1000,
+            }
+        );
+
+        // Roll back provisional Book file 1 (`@1`) and reset for Tx 3:
+        book.undo(mark1);
+        inc.truncate_to_book_mark(mark1);
+        inc.reset_for_next_tx();
+
+        // `@0` remains cached and executable without recompiling File 0; `@1` is now InvalidEntry!
+        assert_eq!(inc.book_file_compile_count, 2);
+        assert_eq!(inc.run_book(1, 4, &mut heap, 1000, 1000), Verdict::InvalidEntry);
+        let body3 = body_load(&mut book, "b3 : U64 → U64 = λx. @0([x + 1]);\n").unwrap();
+        inc.ensure_body_compiled(&book, &body3).unwrap();
+        assert_eq!(
+            inc.run_body(0, 31, &mut heap, 1000, 1000),
+            Verdict::Ok {
+                value: 42,
+                fuel_left: 994,
+                cold_left: 1000,
+            }
+        );
+    }
+}

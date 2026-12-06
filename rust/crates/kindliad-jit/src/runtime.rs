@@ -119,9 +119,9 @@ pub struct Heap {
     pub ring_pos: u64,
 }
 
-/// Default run-heap cell capacity (`2^28 + 4096` 16-byte cells ≈ 4 GiB lazy virtual `mmap`,
-/// covering full `BLOCK_WORK = 2^28` runs with zero untouched physical RSS).
-pub const DEFAULT_RUN_CELLS: u64 = (1u64 << 28) + 4096;
+/// Default run-heap cell capacity (`2^28 + 131_072` 16-byte cells ≈ 4 GiB lazy virtual `mmap`,
+/// covering full `BLOCK_WORK = 2^28` runs plus `65_536` unpaid cell slack without reallocation).
+pub const DEFAULT_RUN_CELLS: u64 = (1u64 << 28) + 131_072;
 
 /// Default NanoBend call/value stack capacity (`2^30 + 4096` `u64` words ≈ 8 GiB lazy virtual
 /// `mmap`, matching `SPEC.md` §2 `2^33` bytes with zero untouched physical RSS).
@@ -462,7 +462,8 @@ impl Heap {
     pub fn heap_back(&mut self) {
         self.run_born = 0;
         if self.ring_pos != 0 {
-            for slot in &mut self.ring {
+            let used = (self.ring_pos as usize).min(HOT);
+            for slot in &mut self.ring[..used] {
                 let p = *slot as usize;
                 if p != 0 {
                     self.flags[p] = 0;

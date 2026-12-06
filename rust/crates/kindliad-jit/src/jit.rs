@@ -8,7 +8,9 @@ use crate::emit_x86_64::compile_x86_64;
 use crate::jit_mem::JitCodeBuffer;
 use crate::lower::{lower_file, IrFile};
 use crate::runtime::{Heap, Val, Verdict, MAX_RUN_CELLS};
-use crate::types::{Book, LoadedFile, REACH_BYTE, REACH_WORK};
+use crate::types::{Book, BookMark, LoadedFile, REACH_BYTE, REACH_WORK};
+
+const BODY_FUN_ID_BIT: u32 = 1 << 30;
 
 pub const VERDICT_OK: u64 = 0;
 pub const VERDICT_OUT_OF_WORK: u64 = 1;
@@ -89,7 +91,8 @@ fn run_native_entry(
     book_dispatch: &[usize],
     max_frame_slots: usize,
     max_alloc_slack: u64,
-    fun_names: &[String],
+    book_fun_names: &[String],
+    body_fun_names: &[String],
     arg: Val,
     heap: &mut Heap,
     fuel: u64,
@@ -152,10 +155,19 @@ fn run_native_entry(
         VERDICT_OUT_OF_STACK => Verdict::OutOfStack,
         VERDICT_INVALID_ENTRY => Verdict::InvalidEntry,
         VERDICT_NO_ARM => {
-            let name = fun_names
-                .get(ctx.halt_fun as usize)
-                .cloned()
-                .unwrap_or_else(|| format!("fun#{}", ctx.halt_fun));
+            let raw_id = ctx.halt_fun;
+            let name = if (raw_id & (BODY_FUN_ID_BIT as u64)) != 0 {
+                let idx = (raw_id & !(BODY_FUN_ID_BIT as u64)) as usize;
+                body_fun_names
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("body_fun#{idx}"))
+            } else {
+                book_fun_names
+                    .get(raw_id as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("fun#{raw_id}"))
+            };
             Verdict::NoArm {
                 fun_name: name,
                 side: ctx.halt_side as u8,
@@ -370,6 +382,7 @@ impl CompiledJit {
             self.max_frame_slots,
             self.max_alloc_slack,
             &self.fun_names,
+            &[],
             arg,
             heap,
             fuel,
@@ -384,7 +397,10 @@ struct CompiledFileUnit {
     entry_offs: Vec<usize>,
 }
 
-fn compile_single_ir_unit(ir: &IrFile) -> Result<(CompiledFileUnit, usize), String> {
+fn compile_single_ir_unit_reusing(
+    ir: &IrFile,
+    reuse_buf: Option<JitCodeBuffer>,
+) -> Result<(CompiledFileUnit, usize), String> {
     #[cfg(target_arch = "aarch64")]
     let (bytes, trampoline_off, file_entries) = {
         let unit = compile_aarch64(std::slice::from_ref(ir), &[])?;
@@ -398,8 +414,10 @@ fn compile_single_ir_unit(ir: &IrFile) -> Result<(CompiledFileUnit, usize), Stri
     };
 
     let code_bytes = bytes.len();
-    let mut code_buf =
-        JitCodeBuffer::new(code_bytes.max(16384)).map_err(|e| format!("jit mmap: {e}"))?;
+    let mut code_buf = match reuse_buf {
+        Some(buf) if buf.capacity() >= code_bytes => buf,
+        _ => JitCodeBuffer::new(code_bytes.max(16384)).map_err(|e| format!("jit mmap: {e}"))?,
+    };
     code_buf
         .publish(&bytes)
         .map_err(|e| format!("jit publish: {e}"))?;
@@ -414,17 +432,35 @@ fn compile_single_ir_unit(ir: &IrFile) -> Result<(CompiledFileUnit, usize), Stri
     ))
 }
 
-/// True `O(|code|)` incremental native JIT session (`JitEngine.Claim.linearCompileOnMachine`):
-/// compiles `body` at most once and compiles each newly reached `BookFile` at most once,
-/// dispatching cross-file `@N` calls indirectly through `book_dispatch`.
-pub struct IncrementalJit {
-    body_unit: Option<CompiledFileUnit>,
-    book_units: Vec<CompiledFileUnit>,
-    compiled_book_files: HashSet<usize>,
-    book_dispatch: Vec<usize>,
-    fun_names: Vec<String>,
+struct BookCompiledEntry {
+    file_idx: usize,
+    book_start: u32,
+    book_end: u32,
+    fun_names_end: usize,
     max_frame_slots: usize,
     max_alloc_slack: u64,
+    code_bytes: usize,
+    unit: CompiledFileUnit,
+}
+
+/// True `O(|code|)` incremental native JIT session (`JitEngine.Claim.linearCompileOnMachine`):
+/// compiles `body` at most once per Tx (reusing its W^X buffer across Txs via [`Self::reset_for_next_tx`])
+/// and compiles each newly reached `BookFile` at most once across Txs (supporting rollback via
+/// [`Self::truncate_to_book_mark`]), dispatching cross-file `@N` calls indirectly through `book_dispatch`.
+pub struct IncrementalJit {
+    body_unit: Option<CompiledFileUnit>,
+    cached_body_buf: Option<JitCodeBuffer>,
+    book_units: Vec<BookCompiledEntry>,
+    compiled_book_files: HashSet<usize>,
+    book_dispatch: Vec<usize>,
+    book_fun_names: Vec<String>,
+    body_fun_names: Vec<String>,
+    book_max_frame_slots: usize,
+    book_max_alloc_slack: u64,
+    body_max_frame_slots: usize,
+    body_max_alloc_slack: u64,
+    book_code_bytes: usize,
+    body_code_bytes: usize,
     pub body_compile_count: usize,
     pub book_file_compile_count: usize,
     pub total_code_bytes: usize,
@@ -440,52 +476,129 @@ impl IncrementalJit {
     pub fn new() -> Self {
         Self {
             body_unit: None,
+            cached_body_buf: None,
             book_units: Vec::new(),
             compiled_book_files: HashSet::new(),
             book_dispatch: Vec::new(),
-            fun_names: Vec::new(),
-            max_frame_slots: 4096,
-            max_alloc_slack: 65_536,
+            book_fun_names: Vec::new(),
+            body_fun_names: Vec::new(),
+            book_max_frame_slots: 4096,
+            book_max_alloc_slack: 65_536,
+            body_max_frame_slots: 4096,
+            body_max_alloc_slack: 65_536,
+            book_code_bytes: 0,
+            body_code_bytes: 0,
             body_compile_count: 0,
             book_file_compile_count: 0,
             total_code_bytes: 0,
         }
     }
 
-    fn absorb_ir_meta(&mut self, ir: &IrFile) {
+    fn ir_limits(ir: &IrFile) -> (usize, u64) {
+        let mut max_slots: usize = 4096;
+        let mut max_slack: u64 = 65_536;
         for fun in &ir.funs {
-            self.fun_names.push(fun.name.clone());
             let slots = (fun.max_slot as usize).saturating_add(4);
-            if slots > self.max_frame_slots {
-                self.max_frame_slots = slots;
+            if slots > max_slots {
+                max_slots = slots;
             }
-            if (fun.max_unpaid_cells as u64) > self.max_alloc_slack {
-                self.max_alloc_slack = fun.max_unpaid_cells as u64;
+            if (fun.max_unpaid_cells as u64) > max_slack {
+                max_slack = fun.max_unpaid_cells as u64;
             }
+        }
+        (max_slots, max_slack)
+    }
+
+    /// Clear transient per-Tx `body` code (retaining its executable buffer for zero-`mmap` reuse
+    /// on the next Tx) while keeping all compiled `Book` units and `book_dispatch` intact.
+    pub fn reset_for_next_tx(&mut self) {
+        if let Some(unit) = self.body_unit.take() {
+            let keep_new = self
+                .cached_body_buf
+                .as_ref()
+                .is_none_or(|old| unit.code_buf.capacity() >= old.capacity());
+            if keep_new {
+                self.cached_body_buf = Some(unit.code_buf);
+            }
+        }
+        self.body_fun_names.clear();
+        self.body_max_frame_slots = 4096;
+        self.body_max_alloc_slack = 65_536;
+        self.body_code_bytes = 0;
+        self.total_code_bytes = self.book_code_bytes;
+    }
+
+    /// Roll back compiled `Book` units and `book_dispatch` entries added after `mark` (matching
+    /// [`Book::undo`]).
+    pub fn truncate_to_book_mark(&mut self, mark: BookMark) {
+        let max_defs = mark.defs as usize;
+        if self.book_dispatch.len() > max_defs {
+            self.book_dispatch.truncate(max_defs);
+        }
+        let max_files = mark.files as usize;
+        let mut any_dropped = false;
+        let mut idx = 0usize;
+        while idx < self.book_units.len() {
+            if self.book_units[idx].file_idx >= max_files {
+                let removed = self.book_units.remove(idx);
+                self.compiled_book_files.remove(&removed.file_idx);
+                for bid in removed.book_start..removed.book_end {
+                    if let Some(slot) = self.book_dispatch.get_mut(bid as usize) {
+                        *slot = 0;
+                    }
+                }
+                any_dropped = true;
+            } else {
+                idx += 1;
+            }
+        }
+        if any_dropped {
+            let names_end = self
+                .book_units
+                .last()
+                .map_or(0, |last| last.fun_names_end);
+            self.book_fun_names.truncate(names_end);
+            self.book_max_frame_slots = 4096;
+            self.book_max_alloc_slack = 65_536;
+            self.book_code_bytes = 0;
+            for entry in &self.book_units {
+                if entry.max_frame_slots > self.book_max_frame_slots {
+                    self.book_max_frame_slots = entry.max_frame_slots;
+                }
+                if entry.max_alloc_slack > self.book_max_alloc_slack {
+                    self.book_max_alloc_slack = entry.max_alloc_slack;
+                }
+                self.book_code_bytes = self.book_code_bytes.saturating_add(entry.code_bytes);
+            }
+            self.total_code_bytes = self.book_code_bytes.saturating_add(self.body_code_bytes);
         }
     }
 
-    /// Compile `body` if not already compiled in this session (`<= 1` compilation total).
+    /// Compile `body` if not already compiled in this session (`<= 1` compilation per Tx).
     pub fn ensure_body_compiled(&mut self, book: &Book, body: &LoadedFile) -> Result<(), String> {
         if self.body_unit.is_some() {
             return Ok(());
         }
-        let base = self.fun_names.len() as u32;
-        let ir = lower_file(book, body, base);
-        self.absorb_ir_meta(&ir);
-        let (unit, code_bytes) = compile_single_ir_unit(&ir)?;
-        if self.book_dispatch.len() < book.defs.len() {
-            self.book_dispatch.resize(book.defs.len(), 0);
+        let ir = lower_file(book, body, BODY_FUN_ID_BIT);
+        self.body_fun_names.clear();
+        for fun in &ir.funs {
+            self.body_fun_names.push(fun.name.clone());
         }
+        let (max_slots, max_slack) = Self::ir_limits(&ir);
+        self.body_max_frame_slots = max_slots;
+        self.body_max_alloc_slack = max_slack;
+        let reuse = self.cached_body_buf.take();
+        let (unit, code_bytes) = compile_single_ir_unit_reusing(&ir, reuse)?;
         self.body_compile_count += 1;
-        self.total_code_bytes = self.total_code_bytes.saturating_add(code_bytes);
+        self.body_code_bytes = code_bytes;
+        self.total_code_bytes = self.book_code_bytes.saturating_add(self.body_code_bytes);
         self.body_unit = Some(unit);
         Ok(())
     }
 
     /// Compile `book.files[file_idx]` if not already compiled in this session (`<= 1` compilation
     /// per reached `BookFile`), populating `self.book_dispatch[bid]` with absolute native entry
-    /// pointers.
+    /// pointers without touching unreached Book definitions.
     pub fn ensure_book_file_compiled(
         &mut self,
         book: &Book,
@@ -498,19 +611,29 @@ impl IncrementalJit {
             .files
             .get(file_idx)
             .ok_or_else(|| format!("missing BookFile index {file_idx}"))?;
-        let base = self.fun_names.len() as u32;
+        let base = self.book_fun_names.len() as u32;
         let ir = lower_file(book, &bf.parsed, base);
-        self.absorb_ir_meta(&ir);
-        let (unit, code_bytes) = compile_single_ir_unit(&ir)?;
-
-        if self.book_dispatch.len() < book.defs.len() {
-            self.book_dispatch.resize(book.defs.len(), 0);
+        for fun in &ir.funs {
+            self.book_fun_names.push(fun.name.clone());
         }
+        let fun_names_end = self.book_fun_names.len();
+        let (max_slots, max_slack) = Self::ir_limits(&ir);
+        if max_slots > self.book_max_frame_slots {
+            self.book_max_frame_slots = max_slots;
+        }
+        if max_slack > self.book_max_alloc_slack {
+            self.book_max_alloc_slack = max_slack;
+        }
+        let (unit, code_bytes) = compile_single_ir_unit_reusing(&ir, None)?;
+
         let end_def = if file_idx + 1 < book.files.len() {
             book.files[file_idx + 1].book_start
         } else {
             book.defs.len() as u32
         };
+        if self.book_dispatch.len() < end_def as usize {
+            self.book_dispatch.resize(end_def as usize, 0);
+        }
         let base_addr = unit.code_buf.base_ptr() as usize;
         for bid in bf.book_start..end_def {
             let d = &book.defs[bid as usize];
@@ -525,8 +648,18 @@ impl IncrementalJit {
 
         self.compiled_book_files.insert(file_idx);
         self.book_file_compile_count += 1;
-        self.total_code_bytes = self.total_code_bytes.saturating_add(code_bytes);
-        self.book_units.push(unit);
+        self.book_code_bytes = self.book_code_bytes.saturating_add(code_bytes);
+        self.total_code_bytes = self.book_code_bytes.saturating_add(self.body_code_bytes);
+        self.book_units.push(BookCompiledEntry {
+            file_idx,
+            book_start: bf.book_start,
+            book_end: end_def,
+            fun_names_end,
+            max_frame_slots: max_slots,
+            max_alloc_slack: max_slack,
+            code_bytes,
+            unit,
+        });
         Ok(())
     }
 
@@ -551,9 +684,10 @@ impl IncrementalJit {
             tramp_ptr,
             entry_ptr,
             &self.book_dispatch,
-            self.max_frame_slots,
-            self.max_alloc_slack,
-            &self.fun_names,
+            self.book_max_frame_slots.max(self.body_max_frame_slots),
+            self.book_max_alloc_slack.max(self.body_max_alloc_slack),
+            &self.book_fun_names,
+            &self.body_fun_names,
             arg,
             heap,
             fuel,
@@ -577,7 +711,11 @@ impl IncrementalJit {
         else {
             return Verdict::InvalidEntry;
         };
-        let Some(tramp_unit) = self.body_unit.as_ref().or_else(|| self.book_units.first()) else {
+        let Some(tramp_unit) = self
+            .body_unit
+            .as_ref()
+            .or_else(|| self.book_units.first().map(|e| &e.unit))
+        else {
             return Verdict::InvalidEntry;
         };
         let tramp_ptr = unsafe { tramp_unit.code_buf.base_ptr().add(tramp_unit.trampoline_off) };
@@ -585,9 +723,10 @@ impl IncrementalJit {
             tramp_ptr,
             abs_entry as *const u8,
             &self.book_dispatch,
-            self.max_frame_slots,
-            self.max_alloc_slack,
-            &self.fun_names,
+            self.book_max_frame_slots.max(self.body_max_frame_slots),
+            self.book_max_alloc_slack.max(self.body_max_alloc_slack),
+            &self.book_fun_names,
+            &self.body_fun_names,
             arg,
             heap,
             fuel,

@@ -48,6 +48,8 @@ const CC_B: u8 = 0x2; // unsigned <  (CF=1)
 const CC_AE: u8 = 0x3; // unsigned >= (CF=0)
 const CC_E: u8 = 0x4; // ==          (ZF=1)
 const CC_NE: u8 = 0x5; // !=          (ZF=0)
+const CC_BE: u8 = 0x6; // unsigned <= (CF=1 || ZF=1)
+const CC_A: u8 = 0x7; // unsigned >  (CF=0 && ZF=0)
 
 /// Compiled code image produced by the 1-pass `x86_64` emitter.
 pub struct X86CompiledUnit {
@@ -264,6 +266,13 @@ impl X86Asm {
     fn cmp_rr(&mut self, a: u8, b: u8) {
         self.rex(true, a, 0, b);
         self.b(0x3B);
+        self.modrm_rr(a, b);
+    }
+
+    #[inline]
+    fn test_rr(&mut self, a: u8, b: u8) {
+        self.rex(true, a, 0, b);
+        self.b(0x85);
         self.modrm_rr(a, b);
     }
 
@@ -824,6 +833,11 @@ impl X86Asm {
 
         for (op_idx, op) in fun.ops.iter().enumerate() {
             if op_idx == fun.unboxed_op_idx {
+                if op_idx > 0 {
+                    while (self.here() & 15) != 0 {
+                        self.b(0x90); // NOP (16-byte align hot unboxed loop entry)
+                    }
+                }
                 unboxed_entry = self.here();
             }
             match *op {
@@ -839,6 +853,103 @@ impl X86Asm {
                     self.bt_imm(r, 0);
                     let site = self.jcc_placeholder(if branch_on_side != 0 { CC_B } else { CC_AE });
                     branch_patches.push((site, else_label));
+                }
+                IrOp::CmpBranchRR {
+                    op,
+                    lhs,
+                    rhs,
+                    branch_on_true,
+                    target_label,
+                } => {
+                    let rx = self.load_slot(lhs, RDI);
+                    let ry = self.load_slot(rhs, RSI);
+                    self.cmp_rr(rx, ry);
+                    let cc = match (op, branch_on_true) {
+                        (Op::Eql, true) => CC_E,
+                        (Op::Eql, false) => CC_NE,
+                        (Op::Lth, true) => CC_B,
+                        (Op::Lth, false) => CC_AE,
+                        _ => unreachable!(),
+                    };
+                    let site = self.jcc_placeholder(cc);
+                    branch_patches.push((site, target_label));
+                }
+                IrOp::CmpBranchRI {
+                    op,
+                    lhs,
+                    imm,
+                    branch_on_true,
+                    target_label,
+                } => {
+                    let rx = self.load_slot(lhs, RDI);
+                    if op == Op::Eql && imm == 0 {
+                        self.test_rr(rx, rx);
+                        let site = self.jcc_placeholder(if branch_on_true { CC_E } else { CC_NE });
+                        branch_patches.push((site, target_label));
+                    } else if op == Op::Lth && imm == 0 {
+                        if !branch_on_true {
+                            let site = self.jmp_placeholder();
+                            branch_patches.push((site, target_label));
+                        }
+                    } else {
+                        if let Ok(simm) = i32::try_from(imm as i64) {
+                            self.cmp_imm32(rx, simm);
+                        } else {
+                            self.mov_imm64(RSI, imm);
+                            self.cmp_rr(rx, RSI);
+                        }
+                        let cc = match (op, branch_on_true) {
+                            (Op::Eql, true) => CC_E,
+                            (Op::Eql, false) => CC_NE,
+                            (Op::Lth, true) => CC_B,
+                            (Op::Lth, false) => CC_AE,
+                            _ => unreachable!(),
+                        };
+                        let site = self.jcc_placeholder(cc);
+                        branch_patches.push((site, target_label));
+                    }
+                }
+                IrOp::CmpBranchIR {
+                    op,
+                    imm,
+                    rhs,
+                    branch_on_true,
+                    target_label,
+                } => {
+                    let ry = self.load_slot(rhs, RSI);
+                    if imm == 0 && (op == Op::Lth || op == Op::Eql) {
+                        self.test_rr(ry, ry);
+                        let on_nonzero = if op == Op::Lth {
+                            branch_on_true
+                        } else {
+                            !branch_on_true
+                        };
+                        let site = self.jcc_placeholder(if on_nonzero { CC_NE } else { CC_E });
+                        branch_patches.push((site, target_label));
+                    } else if let Ok(simm) = i32::try_from(imm as i64) {
+                        self.cmp_imm32(ry, simm);
+                        let cc = match (op, branch_on_true) {
+                            (Op::Eql, true) => CC_E,
+                            (Op::Eql, false) => CC_NE,
+                            (Op::Lth, true) => CC_A,
+                            (Op::Lth, false) => CC_BE,
+                            _ => unreachable!(),
+                        };
+                        let site = self.jcc_placeholder(cc);
+                        branch_patches.push((site, target_label));
+                    } else {
+                        self.mov_imm64(RDI, imm);
+                        self.cmp_rr(RDI, ry);
+                        let cc = match (op, branch_on_true) {
+                            (Op::Eql, true) => CC_E,
+                            (Op::Eql, false) => CC_NE,
+                            (Op::Lth, true) => CC_B,
+                            (Op::Lth, false) => CC_AE,
+                            _ => unreachable!(),
+                        };
+                        let site = self.jcc_placeholder(cc);
+                        branch_patches.push((site, target_label));
+                    }
                 }
                 IrOp::MatPeel { slot, check_box } => {
                     let r = self.load_slot(slot, RAX);
@@ -995,8 +1106,34 @@ impl X86Asm {
                 IrOp::OprRI { op, dst, lhs, imm } => {
                     let rx = self.load_slot(lhs, RDI);
                     let rd = self.dst_slot(dst, RAX);
-                    self.mov_imm64(RSI, imm);
-                    self.emit_opr(op, rd, rx, RSI);
+                    match op {
+                        Op::Add if i32::try_from(imm as i64).is_ok() => {
+                            self.mov_rr(rd, rx);
+                            self.add_imm(rd, imm as i64 as i32);
+                        }
+                        Op::Sub if i32::try_from(imm as i64).is_ok() => {
+                            self.mov_rr(rd, rx);
+                            self.sub_imm(rd, imm as i64 as i32);
+                        }
+                        Op::Shl if imm >= 64 => {
+                            self.mov_imm64(rd, 0);
+                        }
+                        Op::Shl => {
+                            self.mov_rr(rd, rx);
+                            self.shl_imm(rd, imm as u8);
+                        }
+                        Op::Shr if imm >= 64 => {
+                            self.mov_imm64(rd, 0);
+                        }
+                        Op::Shr => {
+                            self.mov_rr(rd, rx);
+                            self.shr_imm(rd, imm as u8);
+                        }
+                        _ => {
+                            self.mov_imm64(RSI, imm);
+                            self.emit_opr(op, rd, rx, RSI);
+                        }
+                    }
                     self.store_slot(dst, rd);
                 }
                 IrOp::OprIR { op, dst, imm, rhs } => {
@@ -1018,22 +1155,30 @@ impl X86Asm {
                     arity,
                     ret_slot,
                 } => {
-                    // Spill caller + arg slots in 1..=min(up+arity, 4) to explicit FP frame
-                    let save_top = (up + arity).min(SLOT_REGS.len() as u32);
-                    for s in 1..=save_top {
+                    // 1. Spill only caller's live register slots 1..=min(up, 4) to explicit FP frame
+                    let save_caller = up.min(SLOT_REGS.len() as u32);
+                    for s in 1..=save_caller {
                         self.str_u64(SLOT_REGS[(s - 1) as usize], R12, (8 * s) as i32);
                     }
-                    // Advance explicit FP frame and check ctx.flow_limit (zero host rsp mutation!)
+                    // 2. Move child's register arguments 1..=min(arity, 4) directly before advancing R12
+                    let load_args = arity.min(SLOT_REGS.len() as u32);
+                    if up > 0 {
+                        for j in 1..=load_args {
+                            let src_slot = up + j;
+                            let dst_reg = SLOT_REGS[(j - 1) as usize];
+                            if let Some(src_reg) = Self::slot_reg(src_slot) {
+                                self.mov_rr(dst_reg, src_reg);
+                            } else {
+                                self.ldr_u64(dst_reg, R12, (8 * src_slot) as i32);
+                            }
+                        }
+                    }
+                    // 3. Advance explicit FP frame and check ctx.flow_limit (zero host rsp mutation!)
                     self.add_imm(R12, (8 * up) as i32);
                     self.ldr_u64(RAX, RBX, CTX_OFF_FLOW_LIMIT as i32);
                     self.cmp_rr(R12, RAX);
                     self.jcc_to(CC_AE, self.oos_off)?;
-                    // Load child's register-cached arguments 1..=min(arity, 4)
-                    let load_args = arity.min(SLOT_REGS.len() as u32);
-                    for j in 1..=load_args {
-                        self.ldr_u64(SLOT_REGS[(j - 1) as usize], R12, (8 * j) as i32);
-                    }
-                    // Store return address into [R12 + 0] and jump to local or indirect Book target
+                    // 4. Store return address into [R12 + 0] and jump to local or indirect Book target
                     let ret_lea = self.lea_rip_placeholder(RAX);
                     self.str_u64(RAX, R12, 0);
                     match target {
@@ -1050,10 +1195,9 @@ impl X86Asm {
                     }
                     let after_call = self.here();
                     self.patch_rel32(ret_lea, after_call)?;
-                    // Restore FP and caller's live slots 1..=min(up, 4)
+                    // 5. Restore FP and caller's live slots 1..=min(up, 4)
                     self.sub_imm(R12, (8 * up) as i32);
-                    let restore_top = up.min(SLOT_REGS.len() as u32);
-                    for s in 1..=restore_top {
+                    for s in 1..=save_caller {
                         self.ldr_u64(SLOT_REGS[(s - 1) as usize], R12, (8 * s) as i32);
                     }
                     self.store_slot(ret_slot, RAX);

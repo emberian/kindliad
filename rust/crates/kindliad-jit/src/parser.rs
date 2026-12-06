@@ -13,6 +13,7 @@ use crate::types::{
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
+    cur_line: u32,
     book: &'a mut Book,
     loose: bool,
     book_base: u32,
@@ -53,6 +54,7 @@ impl<'a> Parser<'a> {
         Self {
             src,
             pos: 0,
+            cur_line: 1,
             book,
             loose,
             book_base,
@@ -94,6 +96,9 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 Some(b) if b == b' ' || b.wrapping_sub(b'\t') < 5 => {
+                    if b == b'\n' {
+                        self.cur_line += 1;
+                    }
                     self.pos += 1;
                 }
                 Some(b'/') if self.src.get(self.pos + 1) == Some(&b'/') => {
@@ -202,88 +207,120 @@ impl<'a> Parser<'a> {
         self.book.get_type(id, &self.body_types)
     }
 
-    fn parse_type_atom(&mut self) -> Result<u32, String> {
-        self.skip();
-        let at = self.pos;
-        if self.take("⊤") {
-            return Ok(self.alloc_type(TypeTag::Top, 0, 0));
-        }
-        if self.take("⊥") {
-            return Ok(self.alloc_type(TypeTag::Bot, 0, 0));
-        }
-        if self.take("(") {
-            let t = self.parse_type()?;
-            self.need(")")?;
-            return Ok(t);
-        }
-        if self.take("μ") {
-            let name = self.parse_name()?;
-            let t = self.alloc_type(TypeTag::Nil, 0, 0);
-            let old = self.aliases.insert(name.clone(), t);
-            self.need(".")?;
-            let body = self.parse_type()?;
-            let mut body_node = self.get_type(body);
-            if body_node.tag != TypeTag::Nil {
-                body_node.unroll = if body_node.unroll != 0 {
-                    body_node.unroll
-                } else if !self.is_own_type(body) {
-                    body
-                } else {
-                    0
-                };
-            }
-            self.set_type(t, body_node);
-            if let Some(prev) = old {
-                self.aliases.insert(name, prev);
-            } else {
-                self.aliases.remove(&name);
-            }
-            if self.get_type(t).tag == TypeTag::Nil {
-                return self.fail(at, "a fixed point of nothing");
-            }
-            return Ok(t);
-        }
-        if self.take("@") {
-            let idx = self.parse_book_ref()?;
-            let def = &self.book.defs[idx as usize];
-            if def.alias_type == 0 {
-                return self.fail(at, format!("unknown type @{idx}"));
-            }
-            return Ok(def.alias_type);
-        }
-        let name = self.parse_name()?;
-        if let Some(&ty) = self.aliases.get(&name) {
-            return Ok(ty);
-        }
-        if name == "U64" {
-            return Ok(self.book.u64_type);
-        }
-        self.fail(at, format!("unknown type {name}"))
-    }
-
-    fn parse_type_and(&mut self) -> Result<u32, String> {
-        let a = self.parse_type_atom()?;
-        if self.take("&") {
-            let b = self.parse_type_and()?;
-            Ok(self.alloc_type(TypeTag::And, a, b))
-        } else {
-            Ok(a)
-        }
-    }
-
+    /// Iterative zero-host-recursion type parser (`Type ::= TypeAnd ('|' Type)?`,
+    /// `TypeAnd ::= TypeAtom ('&' TypeAnd)?`).
     fn parse_type(&mut self) -> Result<u32, String> {
-        let a = self.parse_type_and()?;
-        if self.take("|") {
-            let b = self.parse_type()?;
-            Ok(self.alloc_type(TypeTag::Sum, a, b))
-        } else {
-            Ok(a)
+        enum TypeCont {
+            Paren,
+            Mu {
+                name: String,
+                t: u32,
+                old: Option<u32>,
+                at: usize,
+            },
+            AndLhs(u32),
+            SumLhs(u32),
+        }
+
+        let mut conts: Vec<TypeCont> = Vec::new();
+
+        'expect_atom: loop {
+            self.skip();
+            let at = self.pos;
+            let mut ty: u32 = if self.src[self.pos..].starts_with("⊤".as_bytes()) {
+                self.pos += "⊤".len();
+                self.alloc_type(TypeTag::Top, 0, 0)
+            } else if self.src[self.pos..].starts_with("⊥".as_bytes()) {
+                self.pos += "⊥".len();
+                self.alloc_type(TypeTag::Bot, 0, 0)
+            } else if self.peek() == Some(b'(') {
+                self.pos += 1;
+                conts.push(TypeCont::Paren);
+                continue 'expect_atom;
+            } else if self.src[self.pos..].starts_with("μ".as_bytes()) {
+                self.pos += "μ".len();
+                let name = self.parse_name()?;
+                let t = self.alloc_type(TypeTag::Nil, 0, 0);
+                let old = self.aliases.insert(name.clone(), t);
+                self.need(".")?;
+                conts.push(TypeCont::Mu { name, t, old, at });
+                continue 'expect_atom;
+            } else if self.peek() == Some(b'@') {
+                self.pos += 1;
+                let idx = self.parse_book_ref()?;
+                let def = &self.book.defs[idx as usize];
+                if def.alias_type == 0 {
+                    return self.fail(at, format!("unknown type @{idx}"));
+                }
+                def.alias_type
+            } else {
+                let name = self.parse_name()?;
+                if let Some(&alias_ty) = self.aliases.get(&name) {
+                    alias_ty
+                } else if name == "U64" {
+                    self.book.u64_type
+                } else {
+                    return self.fail(at, format!("unknown type {name}"));
+                }
+            };
+
+            loop {
+                if self.take("&") {
+                    conts.push(TypeCont::AndLhs(ty));
+                    continue 'expect_atom;
+                }
+                while let Some(TypeCont::AndLhs(_)) = conts.last() {
+                    let Some(TypeCont::AndLhs(lhs)) = conts.pop() else {
+                        unreachable!()
+                    };
+                    ty = self.alloc_type(TypeTag::And, lhs, ty);
+                }
+                if self.take("|") {
+                    conts.push(TypeCont::SumLhs(ty));
+                    continue 'expect_atom;
+                }
+                while let Some(TypeCont::SumLhs(_)) = conts.last() {
+                    let Some(TypeCont::SumLhs(lhs)) = conts.pop() else {
+                        unreachable!()
+                    };
+                    ty = self.alloc_type(TypeTag::Sum, lhs, ty);
+                }
+                match conts.pop() {
+                    None => return Ok(ty),
+                    Some(TypeCont::Paren) => {
+                        self.need(")")?;
+                    }
+                    Some(TypeCont::Mu { name, t, old, at }) => {
+                        let mut body_node = self.get_type(ty);
+                        if body_node.tag != TypeTag::Nil {
+                            body_node.unroll = if body_node.unroll != 0 {
+                                body_node.unroll
+                            } else if !self.is_own_type(ty) {
+                                ty
+                            } else {
+                                0
+                            };
+                        }
+                        self.set_type(t, body_node);
+                        if let Some(prev) = old {
+                            self.aliases.insert(name, prev);
+                        } else {
+                            self.aliases.remove(&name);
+                        }
+                        if self.get_type(t).tag == TypeTag::Nil {
+                            return self.fail(at, "a fixed point of nothing");
+                        }
+                        ty = t;
+                    }
+                    Some(TypeCont::AndLhs(_) | TypeCont::SumLhs(_)) => unreachable!(),
+                }
+            }
         }
     }
 
-    fn alloc_term(&mut self, offset: usize, kind: TermKind) -> u32 {
+    #[inline]
+    fn alloc_term_line(&mut self, line: u32, kind: TermKind) -> u32 {
         let id = self.terms.len() as u32;
-        let line = self.line_at(offset);
         self.terms.push(Term { line, kind, ty: 0 });
         id
     }
@@ -310,219 +347,469 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_term_tup(&mut self) -> Result<u32, String> {
-        let start = self.pos;
-        let a = self.parse_term()?;
-        if self.take(")") {
-            return Ok(a);
-        }
-        self.need(",")?;
-        let b = self.parse_term_tup()?;
-        Ok(self.alloc_term(start, TermKind::Tup { a, b }))
-    }
-
-    fn parse_term(&mut self) -> Result<u32, String> {
+    #[inline]
+    fn take_op(&mut self) -> Option<Op> {
         self.skip();
-        let at = self.pos;
-        let Some(c) = self.peek() else {
-            return self.fail(at, "unexpected end of input");
-        };
-        match c {
-            b'$' => {
+        match self.peek()? {
+            b'+' => {
                 self.pos += 1;
-                Ok(self.alloc_term(at, TermKind::One))
+                Some(Op::Add)
             }
-            b'[' => {
+            b'-' => {
                 self.pos += 1;
-                let a = self.parse_term()?;
-                let mut found_op = None;
-                for (op, text) in Op::ALL {
-                    if self.take(text) {
-                        found_op = Some(op);
-                        break;
-                    }
-                }
-                let Some(op) = found_op else {
-                    return self.fail(self.pos, "expected an operation");
-                };
-                let b = self.parse_term()?;
-                self.need("]")?;
-                Ok(self.alloc_term(at, TermKind::Opr { op, a, b }))
+                Some(Op::Sub)
             }
-            b'+' | b'-' => {
-                self.pos += 1;
-                let side = u8::from(c == b'+');
-                let inner = self.parse_term()?;
-                Ok(self.alloc_term(at, TermKind::Inj { side, inner }))
-            }
-            b'(' => {
-                self.pos += 1;
-                self.parse_term_tup()
-            }
-            b'@' => {
-                self.pos += 1;
-                let idx = self.parse_book_ref()?;
-                let (is_alias, is_const) = {
-                    let d = &self.book.defs[idx as usize];
-                    (d.alias_type != 0, d.alias_type == 0 && d.arg_type == 0)
-                };
-                if self.take("(") {
-                    let arg = self.parse_term_tup()?;
-                    if !is_alias {
-                        self.record_book_dep(idx);
-                    }
-                    return Ok(self.alloc_term(
-                        at,
-                        TermKind::Cal {
-                            target: CallTarget::Book(idx),
-                            arg,
-                        },
-                    ));
-                }
-                if is_alias || !is_const {
-                    return self.fail(
-                        at,
-                        format!("@{idx} is no variable, and no constant defined above"),
-                    );
-                }
-                self.record_book_dep(idx);
-                Ok(self.alloc_term(
-                    at,
-                    TermKind::Cal {
-                        target: CallTarget::Book(idx),
-                        arg: 0,
-                    },
-                ))
-            }
-            b'0'..=b'9' => {
-                let hex = self.src[self.pos..].starts_with(b"0x");
-                if hex {
+            b'*' => {
+                if self.src.get(self.pos + 1) == Some(&b'^') {
                     self.pos += 2;
-                    let hex_start = self.pos;
-                    while self.peek().is_some_and(|b| b.is_ascii_hexdigit()) {
-                        self.pos += 1;
-                    }
-                    if self.pos == hex_start {
-                        return self.fail(at, "expected a hex digit");
-                    }
-                    let s = std::str::from_utf8(&self.src[hex_start..self.pos]).unwrap();
-                    let val = u64::from_str_radix(s, 16)
-                        .map_err(|_| format!("line {}: a number past 2^64", self.line_at(at)))?;
-                    Ok(self.alloc_term(at, TermKind::Num { val }))
+                    Some(Op::Mlh)
                 } else {
-                    let dec_start = self.pos;
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        self.pos += 1;
-                    }
-                    let s = std::str::from_utf8(&self.src[dec_start..self.pos]).unwrap();
-                    let val: u64 = s
-                        .parse()
-                        .map_err(|_| format!("line {}: a number past 2^64", self.line_at(at)))?;
-                    Ok(self.alloc_term(at, TermKind::Num { val }))
+                    self.pos += 1;
+                    Some(Op::Mul)
                 }
             }
-            _ => {
-                let name = self.parse_name()?;
-                if let Some(&var_idx) = self.vars_in_scope.get(&name) {
-                    return Ok(self.alloc_term(at, TermKind::Var { var_idx }));
-                }
-                if self.take("(") {
-                    let arg = self.parse_term_tup()?;
-                    let fid = self.get_or_reserve_fun(&name);
-                    return Ok(self.alloc_term(
-                        at,
-                        TermKind::Cal {
-                            target: CallTarget::Local(fid),
-                            arg,
-                        },
-                    ));
-                }
-                // Must be a constant already defined above in this file.
-                if let Some(&fid) = self.fun_map.get(&name) {
-                    let slot = &self.funs[fid as usize];
-                    if slot.defined && slot.arg_type == 0 {
-                        return Ok(self.alloc_term(
-                            at,
-                            TermKind::Cal {
-                                target: CallTarget::Local(fid),
-                                arg: 0,
-                            },
-                        ));
-                    }
-                }
-                self.fail(
-                    at,
-                    format!("{name} is no variable, and no constant defined above"),
-                )
+            b'/' => {
+                self.pos += 1;
+                Some(Op::Div)
             }
+            b'%' => {
+                self.pos += 1;
+                Some(Op::Mod)
+            }
+            b'&' => {
+                self.pos += 1;
+                Some(Op::And)
+            }
+            b'|' => {
+                self.pos += 1;
+                Some(Op::Ior)
+            }
+            b'^' => {
+                self.pos += 1;
+                Some(Op::Xor)
+            }
+            b'<' => {
+                if self.src.get(self.pos + 1) == Some(&b'<') {
+                    self.pos += 2;
+                    Some(Op::Shl)
+                } else {
+                    self.pos += 1;
+                    Some(Op::Lth)
+                }
+            }
+            b'>' if self.src.get(self.pos + 1) == Some(&b'>') => {
+                self.pos += 2;
+                Some(Op::Shr)
+            }
+            b'=' if self.src.get(self.pos + 1) == Some(&b'=') => {
+                self.pos += 2;
+                Some(Op::Eql)
+            }
+            _ => None,
         }
     }
 
-    fn parse_arm(&mut self, sign: &str) -> Result<u32, String> {
-        if !self.take(sign) {
-            return Ok(0);
-        }
-        let body = self.parse_tree()?;
+    #[inline]
+    fn finish_arm_sep(&mut self) -> Result<(), String> {
         if !self.take(";") {
             self.skip();
             if self.peek() != Some(b'}') {
                 return self.fail(self.pos, "expected ; or }");
             }
         }
-        Ok(body)
+        Ok(())
     }
 
+    /// Iterative zero-host-recursion `λ`-tree and expression parser (`O(N)` time, `O(1)` `cur_line`
+    /// tracking, safe on 64 KiB deeply nested `+`/`(`/`,`/`λ{}` inputs on small worker stacks).
     fn parse_tree(&mut self) -> Result<u32, String> {
-        self.skip();
-        let at = self.pos;
-        if !self.take("λ") {
-            return self.parse_term();
+        enum AstCont {
+            TreeGet {
+                line: u32,
+            },
+            TreeUni {
+                line: u32,
+            },
+            TreeLam {
+                line: u32,
+                name: String,
+                mark: VarMark,
+            },
+            TreeMatNeg {
+                line: u32,
+            },
+            TreeMatPos {
+                line: u32,
+                neg: u32,
+            },
+            TermInj {
+                line: u32,
+                side: u8,
+            },
+            TermOprLeft {
+                line: u32,
+            },
+            TermOprRight {
+                line: u32,
+                op: Op,
+                a: u32,
+            },
+            TupOpen {
+                elem_start_line: u32,
+            },
+            CallOpen {
+                call_line: u32,
+                target: CallTarget,
+                is_book_non_alias: Option<u32>,
+                elem_start_line: u32,
+            },
+            TupLhs {
+                pair_line: u32,
+                a: u32,
+                next_elem_start_line: u32,
+            },
         }
-        self.skip();
-        let mut mark = VarMark::Once;
-        match self.peek() {
-            Some(b'!') => {
-                self.pos += 1;
-                let body = self.parse_tree()?;
-                return Ok(self.alloc_term(at, TermKind::Get { body }));
-            }
-            Some(b'$') => {
-                self.pos += 1;
-                let body = self.parse_tree()?;
-                return Ok(self.alloc_term(at, TermKind::Uni { body }));
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                let neg = self.parse_arm("-:")?;
-                let pos = self.parse_arm("+:")?;
-                self.need("}")?;
-                if neg == 0 && pos == 0 {
-                    return self.fail(at, "a λ{} with no arm");
+
+        let mut conts: Vec<AstCont> = Vec::with_capacity(32);
+        let mut in_tree = true;
+
+        'parse_next: loop {
+            if in_tree {
+                self.skip();
+                let at = self.pos;
+                let line = self.cur_line;
+                if self.src[self.pos..].starts_with("λ".as_bytes()) {
+                    self.pos += "λ".len();
+                    self.skip();
+                    let mut mark = VarMark::Once;
+                    match self.peek() {
+                        Some(b'!') => {
+                            self.pos += 1;
+                            conts.push(AstCont::TreeGet { line });
+                            continue 'parse_next;
+                        }
+                        Some(b'$') => {
+                            self.pos += 1;
+                            conts.push(AstCont::TreeUni { line });
+                            continue 'parse_next;
+                        }
+                        Some(b'{') => {
+                            self.pos += 1;
+                            if self.take("-:") {
+                                conts.push(AstCont::TreeMatNeg { line });
+                                continue 'parse_next;
+                            }
+                            if self.take("+:") {
+                                conts.push(AstCont::TreeMatPos { line, neg: 0 });
+                                continue 'parse_next;
+                            }
+                            self.need("}")?;
+                            return self.fail(at, "a λ{} with no arm");
+                        }
+                        Some(b'-') => {
+                            self.pos += 1;
+                            mark = VarMark::Erase;
+                        }
+                        Some(b'+') => {
+                            self.pos += 1;
+                            mark = VarMark::Any;
+                        }
+                        _ => {}
+                    }
+                    let name = self.parse_name()?;
+                    if self.vars_in_scope.contains_key(&name) {
+                        return self.fail(at, format!("{name} is bound twice"));
+                    }
+                    self.need(".")?;
+                    let var_idx = self.vars_len;
+                    self.vars_len += 1;
+                    self.vars_in_scope.insert(name.clone(), var_idx);
+                    conts.push(AstCont::TreeLam { line, name, mark });
+                    continue 'parse_next;
                 }
-                return Ok(self.alloc_term(at, TermKind::Mat { neg, pos }));
+                in_tree = false;
             }
-            Some(b'-') => {
-                self.pos += 1;
-                mark = VarMark::Erase;
+
+            // Term mode (`in_tree == false`)
+            self.skip();
+            let at = self.pos;
+            let line = self.cur_line;
+            let Some(c) = self.peek() else {
+                return self.fail(at, "unexpected end of input");
+            };
+            let mut val: u32 = match c {
+                b'$' => {
+                    self.pos += 1;
+                    self.alloc_term_line(line, TermKind::One)
+                }
+                b'[' => {
+                    self.pos += 1;
+                    conts.push(AstCont::TermOprLeft { line });
+                    continue 'parse_next;
+                }
+                b'+' | b'-' => {
+                    self.pos += 1;
+                    let side = u8::from(c == b'+');
+                    conts.push(AstCont::TermInj { line, side });
+                    continue 'parse_next;
+                }
+                b'(' => {
+                    self.pos += 1;
+                    conts.push(AstCont::TupOpen {
+                        elem_start_line: self.cur_line,
+                    });
+                    continue 'parse_next;
+                }
+                b'@' => {
+                    self.pos += 1;
+                    let idx = self.parse_book_ref()?;
+                    let (is_alias, is_const) = {
+                        let d = &self.book.defs[idx as usize];
+                        (d.alias_type != 0, d.alias_type == 0 && d.arg_type == 0)
+                    };
+                    if self.take("(") {
+                        conts.push(AstCont::CallOpen {
+                            call_line: line,
+                            target: CallTarget::Book(idx),
+                            is_book_non_alias: (!is_alias).then_some(idx),
+                            elem_start_line: self.cur_line,
+                        });
+                        continue 'parse_next;
+                    }
+                    if is_alias || !is_const {
+                        return self.fail(
+                            at,
+                            format!("@{idx} is no variable, and no constant defined above"),
+                        );
+                    }
+                    self.record_book_dep(idx);
+                    self.alloc_term_line(
+                        line,
+                        TermKind::Cal {
+                            target: CallTarget::Book(idx),
+                            arg: 0,
+                        },
+                    )
+                }
+                b'0'..=b'9' => {
+                    let hex = self.src[self.pos..].starts_with(b"0x");
+                    if hex {
+                        self.pos += 2;
+                        let hex_start = self.pos;
+                        while self.peek().is_some_and(|b| b.is_ascii_hexdigit()) {
+                            self.pos += 1;
+                        }
+                        if self.pos == hex_start {
+                            return self.fail(at, "expected a hex digit");
+                        }
+                        let s = std::str::from_utf8(&self.src[hex_start..self.pos]).unwrap();
+                        let num = u64::from_str_radix(s, 16).map_err(|_| {
+                            format!("line {}: a number past 2^64", self.line_at(at))
+                        })?;
+                        self.alloc_term_line(line, TermKind::Num { val: num })
+                    } else {
+                        let dec_start = self.pos;
+                        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                            self.pos += 1;
+                        }
+                        let s = std::str::from_utf8(&self.src[dec_start..self.pos]).unwrap();
+                        let num: u64 = s.parse().map_err(|_| {
+                            format!("line {}: a number past 2^64", self.line_at(at))
+                        })?;
+                        self.alloc_term_line(line, TermKind::Num { val: num })
+                    }
+                }
+                _ => {
+                    let name = self.parse_name()?;
+                    if let Some(&var_idx) = self.vars_in_scope.get(&name) {
+                        self.alloc_term_line(line, TermKind::Var { var_idx })
+                    } else if self.take("(") {
+                        let fid = self.get_or_reserve_fun(&name);
+                        conts.push(AstCont::CallOpen {
+                            call_line: line,
+                            target: CallTarget::Local(fid),
+                            is_book_non_alias: None,
+                            elem_start_line: self.cur_line,
+                        });
+                        continue 'parse_next;
+                    } else if let Some(&fid) = self.fun_map.get(&name) {
+                        let slot = &self.funs[fid as usize];
+                        if slot.defined && slot.arg_type == 0 {
+                            self.alloc_term_line(
+                                line,
+                                TermKind::Cal {
+                                    target: CallTarget::Local(fid),
+                                    arg: 0,
+                                },
+                            )
+                        } else {
+                            return self.fail(
+                                at,
+                                format!("{name} is no variable, and no constant defined above"),
+                            );
+                        }
+                    } else {
+                        return self.fail(
+                            at,
+                            format!("{name} is no variable, and no constant defined above"),
+                        );
+                    }
+                }
+            };
+
+            // Unwind continuations with `val`
+            loop {
+                match conts.pop() {
+                    None => return Ok(val),
+                    Some(AstCont::TermInj { line, side }) => {
+                        val = self.alloc_term_line(line, TermKind::Inj { side, inner: val });
+                    }
+                    Some(AstCont::TermOprLeft { line }) => {
+                        let Some(op) = self.take_op() else {
+                            return self.fail(self.pos, "expected an operation");
+                        };
+                        conts.push(AstCont::TermOprRight { line, op, a: val });
+                        in_tree = false;
+                        continue 'parse_next;
+                    }
+                    Some(AstCont::TermOprRight { line, op, a }) => {
+                        self.need("]")?;
+                        val = self.alloc_term_line(line, TermKind::Opr { op, a, b: val });
+                    }
+                    Some(AstCont::TupOpen { elem_start_line }) => {
+                        if !self.take(")") {
+                            self.need(",")?;
+                            let next_start = self.cur_line;
+                            conts.push(AstCont::TupOpen { elem_start_line });
+                            conts.push(AstCont::TupLhs {
+                                pair_line: elem_start_line,
+                                a: val,
+                                next_elem_start_line: next_start,
+                            });
+                            in_tree = false;
+                            continue 'parse_next;
+                        }
+                    }
+                    Some(AstCont::CallOpen {
+                        call_line,
+                        target,
+                        is_book_non_alias,
+                        elem_start_line,
+                    }) => {
+                        if self.take(")") {
+                            if let Some(bid) = is_book_non_alias {
+                                self.record_book_dep(bid);
+                            }
+                            val =
+                                self.alloc_term_line(call_line, TermKind::Cal { target, arg: val });
+                        } else {
+                            self.need(",")?;
+                            let next_start = self.cur_line;
+                            conts.push(AstCont::CallOpen {
+                                call_line,
+                                target,
+                                is_book_non_alias,
+                                elem_start_line,
+                            });
+                            conts.push(AstCont::TupLhs {
+                                pair_line: elem_start_line,
+                                a: val,
+                                next_elem_start_line: next_start,
+                            });
+                            in_tree = false;
+                            continue 'parse_next;
+                        }
+                    }
+                    Some(AstCont::TupLhs {
+                        pair_line,
+                        a,
+                        next_elem_start_line,
+                    }) => {
+                        if self.take(")") {
+                            val = self.alloc_term_line(pair_line, TermKind::Tup { a, b: val });
+                            // Continue unwinding remaining TupLhs frames and finish the enclosing TupOpen/CallOpen!
+                            while let Some(AstCont::TupLhs { .. }) = conts.last() {
+                                let Some(AstCont::TupLhs {
+                                    pair_line: pl,
+                                    a: lhs_a,
+                                    ..
+                                }) = conts.pop()
+                                else {
+                                    unreachable!()
+                                };
+                                val = self.alloc_term_line(pl, TermKind::Tup { a: lhs_a, b: val });
+                            }
+                            match conts.pop() {
+                                Some(AstCont::TupOpen { .. }) => {}
+                                Some(AstCont::CallOpen {
+                                    call_line,
+                                    target,
+                                    is_book_non_alias,
+                                    ..
+                                }) => {
+                                    if let Some(bid) = is_book_non_alias {
+                                        self.record_book_dep(bid);
+                                    }
+                                    val = self.alloc_term_line(
+                                        call_line,
+                                        TermKind::Cal { target, arg: val },
+                                    );
+                                }
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            self.need(",")?;
+                            let next_start = self.cur_line;
+                            conts.push(AstCont::TupLhs {
+                                pair_line,
+                                a,
+                                next_elem_start_line,
+                            });
+                            conts.push(AstCont::TupLhs {
+                                pair_line: next_elem_start_line,
+                                a: val,
+                                next_elem_start_line: next_start,
+                            });
+                            in_tree = false;
+                            continue 'parse_next;
+                        }
+                    }
+                    Some(AstCont::TreeGet { line }) => {
+                        val = self.alloc_term_line(line, TermKind::Get { body: val });
+                    }
+                    Some(AstCont::TreeUni { line }) => {
+                        val = self.alloc_term_line(line, TermKind::Uni { body: val });
+                    }
+                    Some(AstCont::TreeLam { line, name, mark }) => {
+                        self.vars_in_scope.remove(&name);
+                        self.vars_len -= 1;
+                        val = self.alloc_term_line(
+                            line,
+                            TermKind::Lam {
+                                name,
+                                mark,
+                                body: val,
+                            },
+                        );
+                    }
+                    Some(AstCont::TreeMatNeg { line }) => {
+                        self.finish_arm_sep()?;
+                        if self.take("+:") {
+                            conts.push(AstCont::TreeMatPos { line, neg: val });
+                            in_tree = true;
+                            continue 'parse_next;
+                        }
+                        self.need("}")?;
+                        val = self.alloc_term_line(line, TermKind::Mat { neg: val, pos: 0 });
+                    }
+                    Some(AstCont::TreeMatPos { line, neg }) => {
+                        self.finish_arm_sep()?;
+                        self.need("}")?;
+                        val = self.alloc_term_line(line, TermKind::Mat { neg, pos: val });
+                    }
+                }
             }
-            Some(b'+') => {
-                self.pos += 1;
-                mark = VarMark::Any;
-            }
-            _ => {}
         }
-        let name = self.parse_name()?;
-        if self.vars_in_scope.contains_key(&name) {
-            return self.fail(at, format!("{name} is bound twice"));
-        }
-        self.need(".")?;
-        let var_idx = self.vars_len;
-        self.vars_len += 1;
-        self.vars_in_scope.insert(name.clone(), var_idx);
-        let body = self.parse_tree()?;
-        self.vars_in_scope.remove(&name);
-        self.vars_len -= 1;
-        Ok(self.alloc_term(at, TermKind::Lam { name, mark, body }))
     }
 
     fn parse_file(&mut self) -> Result<Option<u32>, String> {

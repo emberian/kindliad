@@ -122,6 +122,8 @@ pub struct JitCodeBuffer {
     ptr: NonNull<u8>,
     cap: usize,
     written: usize,
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    is_writable: bool,
 }
 
 unsafe impl Send for JitCodeBuffer {}
@@ -147,6 +149,8 @@ impl JitCodeBuffer {
             ptr: NonNull::new(raw.cast::<u8>()).unwrap(),
             cap,
             written: 0,
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            is_writable: true,
         })
     }
 
@@ -179,13 +183,27 @@ impl JitCodeBuffer {
 
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         unsafe {
-            if mprotect(self.ptr.as_ptr().cast::<c_void>(), self.cap, PROT_READ | PROT_WRITE) != 0 {
-                return Err(io::Error::last_os_error());
+            if !self.is_writable {
+                if mprotect(
+                    self.ptr.as_ptr().cast::<c_void>(),
+                    self.cap,
+                    PROT_READ | PROT_WRITE,
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                self.is_writable = true;
             }
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.as_ptr(), bytes.len());
-            if mprotect(self.ptr.as_ptr().cast::<c_void>(), self.cap, PROT_READ | PROT_EXEC) != 0 {
+            if mprotect(
+                self.ptr.as_ptr().cast::<c_void>(),
+                self.cap,
+                PROT_READ | PROT_EXEC,
+            ) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
+            self.is_writable = false;
             #[cfg(target_arch = "aarch64")]
             {
                 // Query architectural minimum cache line sizes from CTR_EL0.

@@ -1,5 +1,6 @@
 //! 1-pass `O(|code|)` linear lowering of NanoBend definitions into slot-based IR micro-ops
-//! shared by the `aarch64` and `x86_64` native template JIT backends (no inlining).
+//! shared by the `aarch64` and `x86_64` native template JIT backends, with reach-metered
+//! tail-dispatcher + single-expression helper specialization and fused `CmpBranch` emission.
 
 use crate::check::head_walk;
 use crate::types::{Book, CallTarget, LoadedFile, Op, TermKind, TypeNode, TypeTag, VarMark};
@@ -23,6 +24,30 @@ pub enum IrOp {
         slot: u32,
         branch_on_side: u8,
         else_label: u32,
+    },
+    /// Fused comparison + branch: jump to `target_label` if `(lhs op rhs) == branch_on_true`.
+    CmpBranchRR {
+        op: Op,
+        lhs: u32,
+        rhs: u32,
+        branch_on_true: bool,
+        target_label: u32,
+    },
+    /// Fused comparison + branch with right immediate: jump to `target_label` if `(lhs op imm) == branch_on_true`.
+    CmpBranchRI {
+        op: Op,
+        lhs: u32,
+        imm: u64,
+        branch_on_true: bool,
+        target_label: u32,
+    },
+    /// Fused comparison + branch with left immediate: jump to `target_label` if `(imm op rhs) == branch_on_true`.
+    CmpBranchIR {
+        op: Op,
+        imm: u64,
+        rhs: u32,
+        branch_on_true: bool,
+        target_label: u32,
     },
     /// Peel 1 sign off `slot` (`val_peel`), and if `check_box` (payload is `Sum`) and row == `UNIT`,
     /// unbox via `ROW2` or cell read.
@@ -135,15 +160,179 @@ struct LowerPath {
     todo: Vec<u32>,
     free_slots: Vec<u32>,
     top: u32,
+    vars_base: usize,
     vars_len: usize,
     itrs: u64,
+    caller_itrs: u64,
+    caller_bump_cells: u32,
+    expr_bump_cells: u32,
+    inline_stack: [u32; 4],
+    inline_depth: u8,
+    fun_id: u32,
     way: u32,
+}
+
+impl LowerPath {
+    #[inline]
+    fn has_active_fid(&self, fid: u32) -> bool {
+        let len = (self.inline_depth as usize) + 1;
+        self.inline_stack[..len].contains(&fid)
+    }
+}
+
+/// Count AST nodes in `root` up to `limit`, detecting `TermKind::Mat` and `TermKind::Cal`.
+fn count_terms_info(lf: &LoadedFile, root: u32, limit: usize) -> Option<(usize, bool, bool)> {
+    let mut stack = Vec::with_capacity(16);
+    if root != 0 {
+        stack.push(root);
+    }
+    let mut count = 0usize;
+    let mut has_mat = false;
+    let mut has_cal = false;
+    while let Some(t) = stack.pop() {
+        count += 1;
+        if count > limit {
+            return None;
+        }
+        match lf.terms[t as usize].kind {
+            TermKind::Var { .. } | TermKind::One | TermKind::Num { .. } => {}
+            TermKind::Inj { inner, .. } => stack.push(inner),
+            TermKind::Tup { a, b } | TermKind::Opr { a, b, .. } => {
+                stack.push(b);
+                stack.push(a);
+            }
+            TermKind::Cal { arg, .. } => {
+                has_cal = true;
+                if arg != 0 {
+                    stack.push(arg);
+                }
+            }
+            TermKind::Lam { body, .. } | TermKind::Uni { body } | TermKind::Get { body } => {
+                stack.push(body);
+            }
+            TermKind::Mat { neg, pos } => {
+                has_mat = true;
+                if pos != 0 {
+                    stack.push(pos);
+                }
+                if neg != 0 {
+                    stack.push(neg);
+                }
+            }
+        }
+    }
+    Some((count, has_mat, has_cal))
+}
+
+/// Check if `fdef.tree` only destructures unboxed `0` shape pairs, `Lam`, and `Uni` (zero `Mat`,
+/// zero heap-reading `Get`), returning `Some(body_term_id)` if so.
+fn single_expr_unboxed_body(lf: &LoadedFile, fdef_idx: usize) -> Option<u32> {
+    let fdef = &lf.funs[fdef_idx];
+    if fdef.arg_type == 0 {
+        return None;
+    }
+    let (at, _, _, _) = head_walk(&fdef.shape, &lf.terms, None)?;
+    let mut todo_is_val: Vec<bool> = at.into_iter().rev().map(|c| c != 0).collect();
+    let mut t = fdef.tree;
+    loop {
+        match lf.terms[t as usize].kind {
+            TermKind::Lam { mark, body, .. } => {
+                let is_val = todo_is_val.pop()?;
+                if mark == VarMark::Erase {
+                    let mut left = 1usize;
+                    let mut cur = is_val;
+                    while left > 0 {
+                        left -= 1;
+                        if !cur {
+                            left += 2;
+                        }
+                        if left > 0 {
+                            cur = todo_is_val.pop()?;
+                        }
+                    }
+                }
+                t = body;
+            }
+            TermKind::Uni { body } => {
+                let _ = todo_is_val.pop()?;
+                t = body;
+            }
+            TermKind::Get { body } => {
+                let is_val = todo_is_val.pop()?;
+                if is_val {
+                    return None;
+                }
+                t = body;
+            }
+            TermKind::Mat { .. } => return None,
+            _ => break,
+        }
+    }
+    if todo_is_val.is_empty() {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// Bounded `O(1)` check for whether an arm contains a call (`TermKind::Cal`) within `limit` nodes.
+fn arm_has_call(lf: &LoadedFile, arm: u32, limit: usize) -> bool {
+    if arm == 0 {
+        return false;
+    }
+    let mut stack = Vec::with_capacity(16);
+    stack.push(arm);
+    let mut visited = 0usize;
+    while let Some(t) = stack.pop() {
+        visited += 1;
+        if visited > limit {
+            return false;
+        }
+        match lf.terms[t as usize].kind {
+            TermKind::Cal { .. } => return true,
+            TermKind::Var { .. } | TermKind::One | TermKind::Num { .. } => {}
+            TermKind::Inj { inner, .. } => stack.push(inner),
+            TermKind::Tup { a, b } | TermKind::Opr { a, b, .. } => {
+                stack.push(b);
+                stack.push(a);
+            }
+            TermKind::Lam { body, .. } | TermKind::Uni { body } | TermKind::Get { body } => {
+                stack.push(body);
+            }
+            TermKind::Mat { neg, pos } => {
+                if pos != 0 {
+                    stack.push(pos);
+                }
+                if neg != 0 {
+                    stack.push(neg);
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn arm_discards_matched_slot(lf: &LoadedFile, arm: u32) -> bool {
+    arm == 0
+        || matches!(
+            lf.terms[arm as usize].kind,
+            TermKind::Uni { .. }
+                | TermKind::Lam {
+                    mark: VarMark::Erase,
+                    ..
+                }
+        )
 }
 
 struct FunLower<'a> {
     book: &'a Book,
     lf: &'a LoadedFile,
-    fun_id: u32,
+    fun_id_base: u32,
+    dispatcher_costs: &'a [Option<usize>],
+    single_expr_helpers: &'a [Option<(usize, u32)>],
+    inline_ops_rem: &'a mut usize,
+    inlined_terms: usize,
     ops: Vec<IrOp>,
     vars: Vec<LowerVar>,
     next_label: u32,
@@ -264,7 +453,7 @@ impl<'a> FunLower<'a> {
         }
         for i in 0..2 {
             if let TermKind::Var { var_idx } = self.lf.terms[terms_ab[i] as usize].kind {
-                let v = &mut self.vars[var_idx as usize];
+                let v = &mut self.vars[p.vars_base + var_idx as usize];
                 slots[i] = v.slot;
                 let is_last = if v.mark != VarMark::Any {
                     true
@@ -333,6 +522,202 @@ impl<'a> FunLower<'a> {
         dst
     }
 
+    #[inline]
+    fn can_spend_inline(&self, cost: usize) -> bool {
+        *self.inline_ops_rem >= cost && self.inlined_terms + cost <= 16_384
+    }
+
+    #[inline]
+    fn spend_inline(&mut self, cost: usize) {
+        *self.inline_ops_rem -= cost;
+        self.inlined_terms += cost;
+    }
+
+    #[inline]
+    fn flush_caller_boundary(&mut self, p: &mut LowerPath) {
+        if p.caller_itrs > 0 {
+            self.ops.push(IrOp::Pay {
+                work: p.caller_itrs,
+            });
+            p.caller_itrs = 0;
+        }
+        if p.caller_bump_cells > 0 {
+            self.ops.push(IrOp::BumpCells {
+                cells: p.caller_bump_cells,
+            });
+            p.caller_bump_cells = 0;
+        }
+    }
+
+    #[inline]
+    fn flush_expr_bump(&mut self, p: &mut LowerPath) {
+        if p.expr_bump_cells > 0 {
+            self.ops.push(IrOp::BumpCells {
+                cells: p.expr_bump_cells,
+            });
+            p.expr_bump_cells = 0;
+        }
+    }
+
+    fn is_pure_expr(&self, t: u32, max_depth: u32, allow_helper_call: bool) -> bool {
+        if max_depth == 0 {
+            return false;
+        }
+        let mut n = 0u32;
+        let mut m_id = t;
+        while n < 16 {
+            if let TermKind::Inj { inner, .. } = self.lf.terms[m_id as usize].kind {
+                n += 1;
+                m_id = inner;
+            } else {
+                break;
+            }
+        }
+        if n > 0 {
+            return matches!(self.lf.terms[m_id as usize].kind, TermKind::One);
+        }
+        match self.lf.terms[t as usize].kind {
+            TermKind::Var { .. } | TermKind::One | TermKind::Num { .. } => true,
+            TermKind::Opr { a, b, .. } => {
+                self.is_pure_expr(a, max_depth - 1, allow_helper_call)
+                    && self.is_pure_expr(b, max_depth - 1, allow_helper_call)
+            }
+            TermKind::Cal {
+                target: CallTarget::Local(fid),
+                arg,
+            } if allow_helper_call && arg != 0 && self.can_spend_inline(2048) => {
+                let Some((_, body_t)) = self.single_expr_helpers[fid as usize] else {
+                    return false;
+                };
+                if !self.is_pure_expr(body_t, max_depth - 1, false) {
+                    return false;
+                }
+                let shape = &self.lf.funs[fid as usize].shape;
+                let Some((at, of, _, _)) = head_walk(shape, &self.lf.terms, Some(arg)) else {
+                    return false;
+                };
+                at.iter().zip(of.iter()).all(|(&slot, &part)| {
+                    slot == 0 || self.is_pure_expr(part, max_depth - 1, allow_helper_call)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn is_pure_arm_body(&self, t: u32, p: &LowerPath) -> bool {
+        let allow_helper = p.inline_depth < 3;
+        if let TermKind::Cal { target, arg } = self.lf.terms[t as usize].kind {
+            if arg == 0 {
+                return true;
+            }
+            if let CallTarget::Local(fid) = target {
+                let shape = &self.lf.funs[fid as usize].shape;
+                if shape.pair_count() > 0 {
+                    if let Some((at, of, _, _)) = head_walk(shape, &self.lf.terms, Some(arg)) {
+                        return at.iter().zip(of.iter()).all(|(&slot, &part)| {
+                            slot == 0 || self.is_pure_expr(part, 16, allow_helper)
+                        });
+                    }
+                }
+            }
+            self.is_pure_expr(arg, 16, allow_helper)
+        } else {
+            self.is_pure_expr(t, 16, allow_helper)
+        }
+    }
+
+    /// Try to fuse a dead-slot `Opr{RR,RI,IR}` (`Op::Eql | Op::Lth`, `dst == s`) near the end of
+    /// `self.ops` directly with `MatBranch { slot: s, branch_on_side, else_label }` in `O(1)`.
+    fn try_fuse_cmp_branch(
+        &mut self,
+        s: u32,
+        branch_on_side: u8,
+        target_label: u32,
+        p: &LowerPath,
+    ) -> bool {
+        if s == 0 || self.ops.is_empty() {
+            return false;
+        }
+        let len = self.ops.len();
+        let min_k = len.saturating_sub(4);
+        let mut found_k = None;
+        for k in (min_k..len).rev() {
+            match self.ops[k] {
+                IrOp::OprRR { op, dst, .. }
+                | IrOp::OprRI { op, dst, .. }
+                | IrOp::OprIR { op, dst, .. }
+                    if op.is_cmp() && dst == s =>
+                {
+                    found_k = Some(k);
+                    break;
+                }
+                IrOp::Lit { dst, .. } | IrOp::One { dst, .. } if dst != s => {}
+                IrOp::Mov { dst, src } if dst != s && src != s => {}
+                IrOp::OprRR { dst, lhs, rhs, .. } if dst != s && lhs != s && rhs != s => {}
+                IrOp::OprRI { dst, lhs, .. } if dst != s && lhs != s => {}
+                IrOp::OprIR { dst, rhs, .. } if dst != s && rhs != s => {}
+                _ => break,
+            }
+        }
+        let Some(k) = found_k else {
+            return false;
+        };
+        if p.todo.contains(&s)
+            || self.vars[p.vars_base..p.vars_len]
+                .iter()
+                .any(|v| v.mark != VarMark::Erase && v.slot == s)
+        {
+            return false;
+        }
+        let (in_a, in_b) = match self.ops[k] {
+            IrOp::OprRR { lhs, rhs, .. } => (Some(lhs), Some(rhs)),
+            IrOp::OprRI { lhs, .. } => (Some(lhs), None),
+            IrOp::OprIR { rhs, .. } => (None, Some(rhs)),
+            _ => unreachable!(),
+        };
+        for op_after in &self.ops[k + 1..len] {
+            let written = match *op_after {
+                IrOp::Lit { dst, .. }
+                | IrOp::One { dst, .. }
+                | IrOp::Mov { dst, .. }
+                | IrOp::OprRR { dst, .. }
+                | IrOp::OprRI { dst, .. }
+                | IrOp::OprIR { dst, .. } => dst,
+                _ => return false,
+            };
+            if Some(written) == in_a || Some(written) == in_b {
+                return false;
+            }
+        }
+        let branch_on_true = branch_on_side != 0;
+        let fused = match self.ops.remove(k) {
+            IrOp::OprRR { op, lhs, rhs, .. } => IrOp::CmpBranchRR {
+                op,
+                lhs,
+                rhs,
+                branch_on_true,
+                target_label,
+            },
+            IrOp::OprRI { op, lhs, imm, .. } => IrOp::CmpBranchRI {
+                op,
+                lhs,
+                imm,
+                branch_on_true,
+                target_label,
+            },
+            IrOp::OprIR { op, imm, rhs, .. } => IrOp::CmpBranchIR {
+                op,
+                imm,
+                rhs,
+                branch_on_true,
+                target_label,
+            },
+            _ => unreachable!(),
+        };
+        self.ops.push(fused);
+        true
+    }
+
     fn lower_call(
         &mut self,
         target: CallTarget,
@@ -340,6 +725,192 @@ impl<'a> FunLower<'a> {
         p: &mut LowerPath,
         tail: bool,
     ) -> u32 {
+        // Reach-metered local specialization (Gap 26 safe: `O(reach_work)` per-file cap, DAG depth <= 3):
+        if p.inline_depth < 3 && arg != 0 {
+            if let CallTarget::Local(fid) = target {
+                if !p.has_active_fid(fid) {
+                    if tail {
+                        let tail_cost = self.dispatcher_costs[fid as usize]
+                            .or_else(|| self.single_expr_helpers[fid as usize].map(|(c, _)| c));
+                        if let Some(cost) = tail_cost {
+                            if self.can_spend_inline(cost) {
+                                let shape = &self.lf.funs[fid as usize].shape;
+                                if let Some((at, of, _pair_slots, pc)) =
+                                    head_walk(shape, &self.lf.terms, Some(arg))
+                                {
+                                    self.spend_inline(cost);
+                                    if self.book.spec_mode == crate::SpecMode::KindeliaC {
+                                        p.itrs += pc as u64;
+                                    }
+                                    let mut leaf_slots = vec![0u32; at.len()];
+                                    for i in 0..at.len() {
+                                        if at[i] != 0 {
+                                            leaf_slots[i] = self.lower_term(of[i], p);
+                                        }
+                                    }
+                                    if self.book.spec_mode == crate::SpecMode::Kindliad {
+                                        p.itrs += pc as u64;
+                                    }
+                                    let mut next_todo = Vec::with_capacity(at.len());
+                                    for i in (0..at.len()).rev() {
+                                        if at[i] == 0 {
+                                            next_todo.push(0);
+                                        } else {
+                                            next_todo.push(leaf_slots[i]);
+                                        }
+                                    }
+                                    let add_bump =
+                                        if self.book.spec_mode == crate::SpecMode::Kindliad {
+                                            pc as u32
+                                        } else {
+                                            0
+                                        };
+                                    let new_depth = p.inline_depth + 1;
+                                    let mut next_stack = p.inline_stack;
+                                    next_stack[new_depth as usize] = fid;
+                                    let p_inlined = LowerPath {
+                                        todo: next_todo,
+                                        free_slots: p.free_slots.clone(),
+                                        top: p.top,
+                                        vars_base: p.vars_len,
+                                        vars_len: p.vars_len,
+                                        itrs: 0,
+                                        caller_itrs: p.itrs,
+                                        caller_bump_cells: p.caller_bump_cells
+                                            + p.expr_bump_cells
+                                            + add_bump,
+                                        expr_bump_cells: 0,
+                                        inline_stack: next_stack,
+                                        inline_depth: new_depth,
+                                        fun_id: self.fun_id_base + fid,
+                                        way: 0,
+                                    };
+                                    p.itrs = 0;
+                                    p.caller_bump_cells = 0;
+                                    p.expr_bump_cells = 0;
+                                    self.lower_tree(self.lf.funs[fid as usize].tree, p_inlined);
+                                    return 1;
+                                }
+                            }
+                        }
+                    } else if let Some((cost, body_t)) = self.single_expr_helpers[fid as usize] {
+                        if self.can_spend_inline(cost) {
+                            let shape = &self.lf.funs[fid as usize].shape;
+                            if let Some((at, of, _pair_slots, pc)) =
+                                head_walk(shape, &self.lf.terms, Some(arg))
+                            {
+                                self.spend_inline(cost);
+                                if self.book.spec_mode == crate::SpecMode::KindeliaC {
+                                    p.itrs += (pc as u64) + 1;
+                                }
+                                let mut leaf_slots = vec![0u32; at.len()];
+                                for i in 0..at.len() {
+                                    if at[i] != 0 {
+                                        leaf_slots[i] = self.lower_term(of[i], p);
+                                    }
+                                }
+                                if self.book.spec_mode == crate::SpecMode::Kindliad {
+                                    p.itrs += (pc as u64) + 1;
+                                }
+                                let add_bump =
+                                    if self.book.spec_mode == crate::SpecMode::Kindliad {
+                                        pc as u32
+                                    } else {
+                                        0
+                                    };
+                                if self.is_pure_expr(body_t, 16, false) {
+                                    p.expr_bump_cells += add_bump;
+                                } else {
+                                    if p.itrs > 0 {
+                                        self.ops.push(IrOp::Pay { work: p.itrs });
+                                        p.itrs = 0;
+                                    }
+                                    let bump = p.expr_bump_cells + add_bump;
+                                    p.expr_bump_cells = 0;
+                                    if bump > 0 {
+                                        self.ops.push(IrOp::BumpCells { cells: bump });
+                                    }
+                                }
+                                let mut sub_todo = Vec::with_capacity(at.len());
+                                for i in (0..at.len()).rev() {
+                                    if at[i] == 0 {
+                                        sub_todo.push(0);
+                                    } else {
+                                        sub_todo.push(leaf_slots[i]);
+                                    }
+                                }
+                                let saved_vars_base = p.vars_base;
+                                let saved_vars_len = p.vars_len;
+                                let saved_depth = p.inline_depth;
+                                let saved_stack = p.inline_stack;
+                                p.vars_base = saved_vars_len;
+                                p.inline_depth += 1;
+                                p.inline_stack[p.inline_depth as usize] = fid;
+
+                                let mut cur = self.lf.funs[fid as usize].tree;
+                                loop {
+                                    match self.lf.terms[cur as usize].kind {
+                                        TermKind::Lam { mark, body, .. } => {
+                                            let s = sub_todo.pop().unwrap();
+                                            p.itrs += 1;
+                                            if mark == VarMark::Erase {
+                                                let mut left = 1usize;
+                                                let mut cur_s = s;
+                                                while left > 0 {
+                                                    left -= 1;
+                                                    if cur_s == 0 {
+                                                        left += 2;
+                                                    }
+                                                    if left > 0 {
+                                                        cur_s = sub_todo.pop().unwrap();
+                                                    }
+                                                }
+                                            }
+                                            self.vars.truncate(p.vars_len);
+                                            self.vars.push(LowerVar {
+                                                mark,
+                                                rem_uses: 0,
+                                                slot: s,
+                                            });
+                                            p.vars_len += 1;
+                                            cur = body;
+                                        }
+                                        TermKind::Uni { body } => {
+                                            let _ = sub_todo.pop().unwrap();
+                                            p.itrs += 1;
+                                            cur = body;
+                                        }
+                                        TermKind::Get { body } => {
+                                            let s = sub_todo.pop().unwrap();
+                                            debug_assert_eq!(s, 0);
+                                            p.itrs += 1;
+                                            cur = body;
+                                        }
+                                        _ => {
+                                            debug_assert_eq!(cur, body_t);
+                                            break;
+                                        }
+                                    }
+                                }
+                                self.vars.truncate(p.vars_len);
+                                for &(var_idx, uses) in &self.lf.body_uses[body_t as usize] {
+                                    self.vars[p.vars_base + var_idx as usize].rem_uses = uses;
+                                }
+                                let ret_s = self.lower_term(body_t, p);
+
+                                p.vars_base = saved_vars_base;
+                                p.vars_len = saved_vars_len;
+                                p.inline_depth = saved_depth;
+                                p.inline_stack = saved_stack;
+                                self.vars.truncate(saved_vars_len);
+                                return ret_s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mark_len = if tail { 0 } else { p.free_slots.len() };
         let up = if tail {
             0
@@ -442,14 +1013,25 @@ impl<'a> FunLower<'a> {
         self.note_slot(up + arity);
 
         if tail {
-            if self.book.spec_mode == crate::SpecMode::Kindliad && pair_count > 0 {
+            if pair_count > 0 && self.ops.len() >= 3 {
+                self.try_eliminate_tail_temp_mov(arity);
+            }
+            debug_assert_eq!(p.caller_itrs, 0);
+            let total_bump = p.caller_bump_cells
+                + p.expr_bump_cells
+                + if self.book.spec_mode == crate::SpecMode::Kindliad {
+                    pair_count as u32
+                } else {
+                    0
+                };
+            p.caller_bump_cells = 0;
+            p.expr_bump_cells = 0;
+            if total_bump > 0 {
                 if p.itrs > 0 {
                     self.ops.push(IrOp::Pay { work: p.itrs });
                     p.itrs = 0;
                 }
-                self.ops.push(IrOp::BumpCells {
-                    cells: pair_count as u32,
-                });
+                self.ops.push(IrOp::BumpCells { cells: total_bump });
             }
             self.ops.push(IrOp::TailCall {
                 target: ir_target,
@@ -463,10 +1045,15 @@ impl<'a> FunLower<'a> {
                 self.ops.push(IrOp::Pay { work: p.itrs });
                 p.itrs = 0;
             }
-            if self.book.spec_mode == crate::SpecMode::Kindliad && pair_count > 0 {
-                self.ops.push(IrOp::BumpCells {
-                    cells: pair_count as u32,
-                });
+            let total_bump = p.expr_bump_cells
+                + if self.book.spec_mode == crate::SpecMode::Kindliad {
+                    pair_count as u32
+                } else {
+                    0
+                };
+            p.expr_bump_cells = 0;
+            if total_bump > 0 {
+                self.ops.push(IrOp::BumpCells { cells: total_bump });
             }
             let ret_slot = up + 1;
             self.note_slot(ret_slot);
@@ -480,6 +1067,57 @@ impl<'a> FunLower<'a> {
             p.top = ret_slot + 1;
             ret_slot
         }
+    }
+
+    /// Eliminate anti-dependence temp `Mov { dst: d, src: t }` before an unboxed `TailCall`:
+    /// if `[op_a(dst = t), op_b(dst = b_dst), Mov { dst: d, src: t }]` has `t == 1 || t > arity`
+    /// (dead at `unboxed_entry`), `op_a` and `op_b` are pure and independent (`op_b` doesn't read
+    /// `t`, `op_a` doesn't read `b_dst`, `b_dst != d`, `b_dst != t`), commute to `[op_b, op_a(dst = d)]`.
+    fn try_eliminate_tail_temp_mov(&mut self, arity: u32) {
+        #[inline]
+        fn pure_dst_and_reads(op: &IrOp) -> Option<(u32, Option<u32>, Option<u32>)> {
+            match *op {
+                IrOp::Lit { dst, .. } | IrOp::One { dst, .. } => Some((dst, None, None)),
+                IrOp::OprRR { dst, lhs, rhs, .. } => Some((dst, Some(lhs), Some(rhs))),
+                IrOp::OprRI { dst, lhs, .. } => Some((dst, Some(lhs), None)),
+                IrOp::OprIR { dst, rhs, .. } => Some((dst, None, Some(rhs))),
+                _ => None,
+            }
+        }
+        let len = self.ops.len();
+        let IrOp::Mov { dst: d, src: t } = self.ops[len - 1] else {
+            return;
+        };
+        if !(t == 1 || t > arity) || d == t {
+            return;
+        }
+        let Some((a_dst, a_r1, a_r2)) = pure_dst_and_reads(&self.ops[len - 3]) else {
+            return;
+        };
+        let Some((b_dst, b_r1, b_r2)) = pure_dst_and_reads(&self.ops[len - 2]) else {
+            return;
+        };
+        if a_dst != t
+            || b_dst == d
+            || b_dst == t
+            || b_r1 == Some(t)
+            || b_r2 == Some(t)
+            || a_r1 == Some(b_dst)
+            || a_r2 == Some(b_dst)
+        {
+            return;
+        }
+        self.ops.pop(); // remove Mov
+        let mut op_a = self.ops.remove(len - 3);
+        match &mut op_a {
+            IrOp::Lit { dst, .. }
+            | IrOp::One { dst, .. }
+            | IrOp::OprRR { dst, .. }
+            | IrOp::OprRI { dst, .. }
+            | IrOp::OprIR { dst, .. } => *dst = d,
+            _ => unreachable!(),
+        }
+        self.ops.push(op_a);
     }
 
     fn lower_term(&mut self, t: u32, p: &mut LowerPath) -> u32 {
@@ -512,6 +1150,8 @@ impl<'a> FunLower<'a> {
                 p.itrs += 1;
                 let sa = self.lower_term(a, p);
                 let sb = self.lower_term(b, p);
+                debug_assert_eq!(p.caller_bump_cells, 0);
+                self.flush_expr_bump(p);
                 self.ops.push(IrOp::Tup {
                     lhs: sa,
                     rhs: sb,
@@ -520,7 +1160,7 @@ impl<'a> FunLower<'a> {
                 return sa;
             }
             TermKind::Var { var_idx } => {
-                let v = &mut self.vars[var_idx as usize];
+                let v = &mut self.vars[p.vars_base + var_idx as usize];
                 let vs = v.slot;
                 if v.mark == VarMark::Any {
                     v.rem_uses -= 1;
@@ -550,6 +1190,8 @@ impl<'a> FunLower<'a> {
             _ => unreachable!(),
         };
         if n > 0 {
+            debug_assert_eq!(p.caller_bump_cells, 0);
+            self.flush_expr_bump(p);
             let is_u64 = self.book.get_type(m_ty, self.body_types()).tag == TypeTag::U64;
             self.ops.push(IrOp::Inj {
                 slot: s,
@@ -599,6 +1241,7 @@ impl<'a> FunLower<'a> {
                     let s = p.todo.pop().unwrap();
                     p.itrs += 1;
                     if s != 0 {
+                        self.flush_caller_boundary(&mut p);
                         let sa = p.top;
                         let sb = p.top + 1;
                         p.top += 2;
@@ -617,24 +1260,47 @@ impl<'a> FunLower<'a> {
                 TermKind::Mat { neg, pos } => {
                     let s = p.todo.pop().unwrap();
                     p.itrs += 1;
-                    let arm_pos_label = self.alloc_label();
-                    // Branch on side == 1 to `arm_pos_label`, fall through to `-:` arm
-                    self.ops.push(IrOp::MatBranch {
-                        slot: s,
-                        branch_on_side: 1,
-                        else_label: arm_pos_label,
-                    });
-                    let arms = [(0u8, neg), (1u8, pos)];
+                    let fallthrough_pos = pos != 0
+                        && (neg == 0
+                            || (arm_has_call(self.lf, pos, 32)
+                                && !arm_has_call(self.lf, neg, 32)));
+                    let other_label = self.alloc_label();
+                    let (branch_on_side, arms) = if fallthrough_pos {
+                        (0u8, [(1u8, pos), (0u8, neg)])
+                    } else {
+                        (1u8, [(0u8, neg), (1u8, pos)])
+                    };
+                    let can_discard_slot = arm_discards_matched_slot(self.lf, neg)
+                        && arm_discards_matched_slot(self.lf, pos);
+                    if !(can_discard_slot
+                        && self.try_fuse_cmp_branch(s, branch_on_side, other_label, &p))
+                    {
+                        self.ops.push(IrOp::MatBranch {
+                            slot: s,
+                            branch_on_side,
+                            else_label: other_label,
+                        });
+                    }
                     for (idx, &(side, arm)) in arms.iter().enumerate() {
                         if idx == 1 {
-                            self.ops.push(IrOp::Label(arm_pos_label));
+                            self.ops.push(IrOp::Label(other_label));
                         }
                         if arm == 0 {
-                            self.ops.push(IrOp::Halt {
-                                fun_id: self.fun_id,
-                                side,
-                                work: p.itrs,
-                            });
+                            if p.caller_bump_cells > 0 {
+                                let mut p_halt = p.clone();
+                                self.flush_caller_boundary(&mut p_halt);
+                                self.ops.push(IrOp::Halt {
+                                    fun_id: p_halt.fun_id,
+                                    side,
+                                    work: p_halt.itrs,
+                                });
+                            } else {
+                                self.ops.push(IrOp::Halt {
+                                    fun_id: p.fun_id,
+                                    side,
+                                    work: p.caller_itrs + p.itrs,
+                                });
+                            }
                             continue;
                         }
                         let mut p_arm = p.clone();
@@ -650,15 +1316,17 @@ impl<'a> FunLower<'a> {
                         if !is_erase {
                             let ty_tag = self.book.get_type(arm_term.ty, self.body_types()).tag;
                             if ty_tag == TypeTag::U64 {
+                                self.flush_caller_boundary(&mut p_arm);
                                 self.ops.push(IrOp::MatOpenU64 { slot: s });
                             } else if matches!(
                                 arm_term.kind,
                                 TermKind::Lam { .. } | TermKind::Mat { .. }
                             ) {
-                                self.ops.push(IrOp::MatPeel {
-                                    slot: s,
-                                    check_box: ty_tag == TypeTag::Sum,
-                                });
+                                let check_box = ty_tag == TypeTag::Sum;
+                                if check_box {
+                                    self.flush_caller_boundary(&mut p_arm);
+                                }
+                                self.ops.push(IrOp::MatPeel { slot: s, check_box });
                             }
                         }
                         self.lower_tree(arm, p_arm);
@@ -669,10 +1337,20 @@ impl<'a> FunLower<'a> {
             }
         }
 
-        // Body expression: initialize `λ+x.` remaining use counts
+        // Body expression: either coalesce pure arm with deferred caller work or flush caller boundary
+        if p.inline_depth > 0 {
+            if self.is_pure_arm_body(t, &p) {
+                p.itrs += p.caller_itrs;
+                p.caller_itrs = 0;
+            } else {
+                self.flush_caller_boundary(&mut p);
+            }
+        }
+
+        // Initialize `λ+x.` remaining use counts (relative to `p.vars_base`)
         self.vars.truncate(p.vars_len);
         for &(var_idx, uses) in &self.lf.body_uses[t as usize] {
-            self.vars[var_idx as usize].rem_uses = uses;
+            self.vars[p.vars_base + var_idx as usize].rem_uses = uses;
         }
 
         match self.lf.terms[t as usize].kind {
@@ -682,23 +1360,38 @@ impl<'a> FunLower<'a> {
             _ => {
                 let before_len = self.ops.len();
                 let s = self.lower_term(t, &mut p);
+                let mut ret_one_rw = None;
                 if self.ops.len() > before_len {
                     if let Some(IrOp::One { dst, row_word }) = self.ops.last() {
                         if *dst == s {
-                            let rw = *row_word;
+                            ret_one_rw = Some(*row_word);
                             self.ops.pop();
-                            self.ops.push(IrOp::RetOne {
-                                row_word: rw,
-                                work: p.itrs,
-                            });
-                            return;
                         }
                     }
                 }
-                self.ops.push(IrOp::Ret {
-                    slot: s,
-                    work: p.itrs,
-                });
+                let total_ret_bump = p.caller_bump_cells + p.expr_bump_cells;
+                if total_ret_bump > 0 {
+                    if p.itrs > 0 {
+                        self.ops.push(IrOp::Pay { work: p.itrs });
+                        p.itrs = 0;
+                    }
+                    self.ops.push(IrOp::BumpCells {
+                        cells: total_ret_bump,
+                    });
+                    p.caller_bump_cells = 0;
+                    p.expr_bump_cells = 0;
+                }
+                if let Some(rw) = ret_one_rw {
+                    self.ops.push(IrOp::RetOne {
+                        row_word: rw,
+                        work: p.itrs,
+                    });
+                } else {
+                    self.ops.push(IrOp::Ret {
+                        slot: s,
+                        work: p.itrs,
+                    });
+                }
             }
         }
     }
@@ -706,14 +1399,45 @@ impl<'a> FunLower<'a> {
 
 /// Lower an entire `LoadedFile` into 1-pass linear IR (`O(|code|)`).
 pub fn lower_file(book: &Book, lf: &LoadedFile, fun_id_base: u32) -> IrFile {
+    let mut dispatcher_costs = Vec::with_capacity(lf.funs.len());
+    let mut single_expr_helpers = Vec::with_capacity(lf.funs.len());
+    for (idx, fdef) in lf.funs.iter().enumerate() {
+        if fdef.arg_type == 0 {
+            dispatcher_costs.push(None);
+            single_expr_helpers.push(None);
+            continue;
+        }
+        match count_terms_info(lf, fdef.tree, 64) {
+            Some((cnt, true, _)) => {
+                dispatcher_costs.push(Some(cnt));
+                single_expr_helpers.push(None);
+            }
+            Some((cnt, false, false)) if cnt <= 48 => {
+                dispatcher_costs.push(None);
+                single_expr_helpers.push(single_expr_unboxed_body(lf, idx).map(|b| (cnt, b)));
+            }
+            _ => {
+                dispatcher_costs.push(None);
+                single_expr_helpers.push(None);
+            }
+        }
+    }
+    // Reach-metered per-file inlining expansion budget (`SPEC.md` §13 Gap 26):
+    let mut inline_ops_rem: usize = 512usize.saturating_add(lf.byte_len.saturating_mul(4));
+
     let mut funs = Vec::with_capacity(lf.funs.len());
     for (idx, fdef) in lf.funs.iter().enumerate() {
         let (at, _of, pair_slots, pair_count) = head_walk(&fdef.shape, &lf.terms, None).unwrap();
         let n = 2 * pair_count;
+        let fun_id = fun_id_base + idx as u32;
         let mut fl = FunLower {
             book,
             lf,
-            fun_id: fun_id_base + idx as u32,
+            fun_id_base,
+            dispatcher_costs: &dispatcher_costs,
+            single_expr_helpers: &single_expr_helpers,
+            inline_ops_rem: &mut inline_ops_rem,
+            inlined_terms: 0,
             ops: Vec::new(),
             vars: Vec::new(),
             next_label: 0,
@@ -745,8 +1469,15 @@ pub fn lower_file(book: &Book, lf: &LoadedFile, fun_id_base: u32) -> IrFile {
             todo,
             free_slots,
             top: (n + 2) as u32,
+            vars_base: 0,
             vars_len: 0,
             itrs: 0,
+            caller_itrs: 0,
+            caller_bump_cells: 0,
+            expr_bump_cells: 0,
+            inline_stack: [idx as u32, 0, 0, 0],
+            inline_depth: 0,
+            fun_id,
             way: 0,
         };
         fl.lower_tree(fdef.tree, path);
@@ -791,10 +1522,11 @@ pub fn lower_file(book: &Book, lf: &LoadedFile, fun_id_base: u32) -> IrFile {
             "lower_file unpaid cell bound exceeded: max_alloc_ops={max_alloc_ops}, max_unpaid_cells={max_unpaid_cells}"
         );
         debug_assert!(
-            fl.max_slot as usize <= 2 * lf.terms.len() + 8,
-            "lower_file slot bound exceeded: max_slot={}, terms={}",
+            fl.max_slot as usize <= 2 * (lf.terms.len() + fl.inlined_terms) + 8,
+            "lower_file slot bound exceeded: max_slot={}, terms={}, inlined={}",
             fl.max_slot,
-            lf.terms.len()
+            lf.terms.len(),
+            fl.inlined_terms
         );
 
         funs.push(IrFun {

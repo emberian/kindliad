@@ -1,6 +1,6 @@
 //! Core AST, type graph, Book, and shape definitions for NanoBend (`SPEC.md` section 6).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use kindliad_sha3::SpecMode;
 
@@ -381,6 +381,9 @@ impl Book {
 
     /// Coinductive equi-recursive type equality (`Kindliad/NanoBend/TypeEq.lean` in
     /// [`SpecMode::Kindliad`]; nominal `vm.c` `type_one` in [`SpecMode::KindeliaC`]).
+    ///
+    /// Uses Hopcroft–Karp sparse union-find (`O(K α(K))` in reachable compound nodes `K`,
+    /// zero `O(|Book|)` allocation and zero `O(P·Q)` product-state blowup on coprime `μ`-cycles).
     pub fn type_one(&self, a: u32, b: u32, body_types: &[TypeNode]) -> bool {
         if a == b {
             return true;
@@ -397,9 +400,29 @@ impl Book {
             return false;
         }
 
-        let mut visited: HashSet<(u32, u32)> = HashSet::new();
-        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(8);
-        visited.insert((a.min(b), a.max(b)));
+        #[inline]
+        fn uf_find(parent: &mut HashMap<u32, u32>, x: u32) -> u32 {
+            let mut root = x;
+            while let Some(&p) = parent.get(&root) {
+                if p == root {
+                    break;
+                }
+                root = p;
+            }
+            let mut cur = x;
+            while cur != root {
+                let Some(&next) = parent.get(&cur) else {
+                    break;
+                };
+                parent.insert(cur, root);
+                cur = next;
+            }
+            root
+        }
+
+        let mut parent: HashMap<u32, u32> = HashMap::with_capacity(16);
+        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(16);
+        parent.insert(a.max(b), a.min(b));
         stack.push((na.a, nb.a));
         stack.push((na.b, nb.b));
 
@@ -415,10 +438,19 @@ impl Book {
             if !nu.tag.has_cells() {
                 continue;
             }
-            if visited.insert((u.min(v), u.max(v))) {
-                stack.push((nu.a, nv.a));
-                stack.push((nu.b, nv.b));
+            let ru = uf_find(&mut parent, u);
+            let rv = uf_find(&mut parent, v);
+            if ru == rv {
+                continue;
             }
+            let nru = self.get_type(ru, body_types);
+            let nrv = self.get_type(rv, body_types);
+            if nru.tag != nrv.tag || nru.tag == TypeTag::Nil {
+                return false;
+            }
+            parent.insert(ru.max(rv), ru.min(rv));
+            stack.push((nru.a, nrv.a));
+            stack.push((nru.b, nrv.b));
         }
         true
     }
