@@ -3,6 +3,7 @@ name = "kindliad-node"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Wire-compatible Kindelia consensus ledger, crit-bit state, durable storage, and eclipse-resistant node"
 
 [[bin]]

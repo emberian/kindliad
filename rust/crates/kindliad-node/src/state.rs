@@ -388,13 +388,21 @@ pub fn encode_nat(mut n: u64, out: &mut Vec<u8>) {
     out.push(0);
 }
 
-/// Prefix-free canonical binary encoding of a typed `Val` matching `Kindliad/State/Value.lean`
-/// `encodeVal` (`0` = `$`, `1 || u64_le` = `U64`, `2` = `-`, `3` = `+`, `4` = `(,)`).
-pub fn encode_val(heap: &Heap, book: &Book, v: Val, ty: u32, out: &mut Vec<u8>) {
+/// Prefix-free canonical binary encoding of a typed `Val` (supporting transient `body_types`)
+/// matching `Kindliad/State/Value.lean` `encodeVal`
+/// (`0` = `$`, `1 || u64_le` = `U64`, `2` = `-`, `3` = `+`, `4` = `(,)`).
+pub fn encode_val_with_body_types(
+    heap: &Heap,
+    book: &Book,
+    body_types: &[TypeNode],
+    v: Val,
+    ty: u32,
+    out: &mut Vec<u8>,
+) {
     let mut stack = vec![(v, ty)];
     while let Some((mut cur_v, mut cur_ty)) = stack.pop() {
         loop {
-            let t = book.get_type(cur_ty, &[]);
+            let t = book.get_type(cur_ty, body_types);
             match t.tag {
                 TypeTag::Top => {
                     out.push(0);
@@ -413,7 +421,7 @@ pub fn encode_val(heap: &Heap, book: &Book, v: Val, ty: u32, out: &mut Vec<u8>) 
                     out.push(if side == 0 { 2 } else { 3 });
                     cur_ty = if side != 0 { t.b } else { t.a };
                     cur_v = val_peel(cur_v);
-                    if book.get_type(cur_ty, &[]).tag == TypeTag::U64 {
+                    if book.get_type(cur_ty, body_types).tag == TypeTag::U64 {
                         cur_v = heap.read_cell_raw(cur_v)[0];
                     }
                 }
@@ -431,6 +439,13 @@ pub fn encode_val(heap: &Heap, book: &Book, v: Val, ty: u32, out: &mut Vec<u8>) 
             }
         }
     }
+}
+
+/// Prefix-free canonical binary encoding of a typed `Val` matching `Kindliad/State/Value.lean`
+/// `encodeVal` (`0` = `$`, `1 || u64_le` = `U64`, `2` = `-`, `3` = `+`, `4` = `(,)`).
+#[inline]
+pub fn encode_val(heap: &Heap, book: &Book, v: Val, ty: u32, out: &mut Vec<u8>) {
+    encode_val_with_body_types(heap, book, &[], v, ty, out);
 }
 
 /// Canonical injective `Entry` byte encoding matching `Kindliad/State/Book.lean` `encodeEntry`.

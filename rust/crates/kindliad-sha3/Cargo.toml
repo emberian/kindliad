@@ -3,6 +3,7 @@ name = "kindliad-sha3"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "SIMD-accelerated FIPS-202 SHA3-256, 32-chain parallel Winternitz WOTS, and PoW miner for kindliad"
 
 [dependencies]

@@ -25,10 +25,10 @@ pub use net::{
 };
 pub use state::{
     check_main_sig, data_val, def_init, def_main, effects_root, encode_entry, encode_nat,
-    encode_val, entry_digest, hash_val, map_none, state_get, state_put, state_root, state_set,
-    state_take, trie_empty_hash, trie_leaf_hash, trie_node_hash, type_body, val_see_hash, vm_init,
-    Entry, TxReceipt, VmTypes, WitnessedReceipt, EMPTY_CHAIN_TAG, GENESIS_SOURCE, RECEIPT_BYTES,
-    RECEIPT_DOMAIN_TAG, SIZE_USER,
+    encode_val, encode_val_with_body_types, entry_digest, hash_val, map_none, state_get, state_put,
+    state_root, state_set, state_take, trie_empty_hash, trie_leaf_hash, trie_node_hash, type_body,
+    val_see_hash, vm_init, Entry, TxReceipt, VmTypes, WitnessedReceipt, EMPTY_CHAIN_TAG,
+    GENESIS_SOURCE, RECEIPT_BYTES, RECEIPT_DOMAIN_TAG, SIZE_USER,
 };
 pub use storage::{full_fsync, BlockStore, WalletLatch};
 pub use wire::{

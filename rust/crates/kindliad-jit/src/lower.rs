@@ -349,16 +349,20 @@ impl<'a> FunLower<'a> {
             p.way = up;
         }
 
-        let unbox_plan = match target {
-            CallTarget::Local(fid) if arg != 0 => {
-                let shape = &self.lf.funs[fid as usize].shape;
-                if shape.pair_count() > 0 {
-                    head_walk(shape, &self.lf.terms, Some(arg))
-                } else {
-                    None
+        let unbox_plan = if self.book.spec_mode == crate::SpecMode::KindeliaC {
+            match target {
+                CallTarget::Local(fid) if arg != 0 => {
+                    let shape = &self.lf.funs[fid as usize].shape;
+                    if shape.pair_count() > 0 {
+                        head_walk(shape, &self.lf.terms, Some(arg))
+                    } else {
+                        None
+                    }
                 }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
 
         let (ir_target, pair_count, arity, mut src_slots): (IrTarget, usize, u32, Vec<u32>) =
@@ -677,7 +681,11 @@ impl<'a> FunLower<'a> {
 pub fn lower_file(book: &Book, lf: &LoadedFile, fun_id_base: u32) -> IrFile {
     let mut funs = Vec::with_capacity(lf.funs.len());
     for (idx, fdef) in lf.funs.iter().enumerate() {
-        let (at, _of, pair_slots, pair_count) = head_walk(&fdef.shape, &lf.terms, None).unwrap();
+        let (at, _of, pair_slots, pair_count) = if book.spec_mode == crate::SpecMode::KindeliaC {
+            head_walk(&fdef.shape, &lf.terms, None).unwrap()
+        } else {
+            (vec![1], Vec::new(), Vec::new(), 0)
+        };
         let n = 2 * pair_count;
         let mut fl = FunLower {
             book,

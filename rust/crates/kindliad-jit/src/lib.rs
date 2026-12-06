@@ -473,8 +473,8 @@ mod tests {
         assert!(heap_chk.flow_cap_words >= (1usize << 30) + 4096);
         drop(heap_chk);
 
-        // Allocate 3 real heap cells per iteration for 6,000,000 iterations = 18,000,000 cells (> 2^24 = 16,777,216)
-        // within a single BLOCK_WORK = 2^28 native JIT run!
+        // Allocate 8 real heap cells per iteration under SpecMode::Kindliad D6 (`iters * 8 + 3` = 48,000,003 cells,
+        // > 2^24 = 16,777,216) within a single BLOCK_WORK = 2^28 native JIT run!
         let alloc_src = r#"
             Sink = (U64 & U64) & (U64 & U64);
             step : (⊤ | ⊤) & U64 & U64 → U64 = λ! λ{
@@ -498,7 +498,7 @@ mod tests {
         match v {
             Verdict::Ok { value, .. } => {
                 assert_eq!(value, iters);
-                assert_eq!(heap.run_born, iters * 3);
+                assert_eq!(heap.run_born, iters * 8 + 3);
                 assert!(
                     heap.run_born > (1u64 << 24),
                     "expected > 2^24 cells allocated in single run, got {}",
@@ -810,5 +810,163 @@ mod tests {
         assert!(!book_k.type_one(bad_stream_k, stream2_k, &[]));
         assert!(!book_k.type_one(0, 999_999, &[]));
         assert!(book_k.type_one(0, 0, &[]));
+    }
+
+    #[test]
+    fn d6_semantic_value_provenance_kindliad_vs_kindelia_c() {
+        // 1. Same-file vs `@N` Book call parity in `SpecMode::Kindliad` (`DIVERGENCE.md` D6):
+        //    Calling local `g((x, 5))` MUST materialize the pair cell (`cells_born == 1`) and
+        //    charge identical work to calling `@0((x, 5))` across files, whereas `SpecMode::KindeliaC`
+        //    passes `(x, 5)` unborn (`cells_born == 0`) on same-file calls.
+        let book_fn_src = "g_book : U64 & U64 → U64 = λ! λa. λb. [a + b];\n";
+        let call_parity_src = "\
+            g : U64 & U64 → U64 = λ! λa. λb. [a + b];\n\
+            f_local : U64 → U64 = λx. g((x, 5));\n\
+            f_book  : U64 → U64 = λx. @0((x, 5));\n";
+
+        let mut book_k = Book::with_spec_mode(SpecMode::Kindliad);
+        assert_eq!(book_load(&mut book_k, book_fn_src).unwrap(), 1);
+        let body_k = body_load(&mut book_k, call_parity_src).unwrap();
+        let jit_k = CompiledJit::compile(&book_k, Some(&body_k), &[0]).unwrap();
+
+        let mut hi_loc_k = Heap::with_run_capacity(4096, 16384);
+        let mut hj_loc_k = Heap::with_run_capacity(4096, 16384);
+        let mut hi_bk_k = Heap::with_run_capacity(4096, 16384);
+        let mut hj_bk_k = Heap::with_run_capacity(4096, 16384);
+
+        let vi_loc_k = eval_function(&book_k, Some(&body_k), None, Some(1), Some(37), &mut hi_loc_k, 1000, 1000);
+        let vj_loc_k = jit_k.run(jit_k.body_entry_offset(1).unwrap(), 37, &mut hj_loc_k, 1000, 1000);
+        let vi_bk_k = eval_function(&book_k, Some(&body_k), None, Some(2), Some(37), &mut hi_bk_k, 1000, 1000);
+        let vj_bk_k = jit_k.run(jit_k.body_entry_offset(2).unwrap(), 37, &mut hj_bk_k, 1000, 1000);
+
+        assert_eq!(vi_loc_k, vj_loc_k);
+        assert_eq!(vi_bk_k, vj_bk_k);
+        assert_eq!(
+            vi_loc_k, vi_bk_k,
+            "SpecMode::Kindliad must give identical fuel_left for local g((x, 5)) vs @0((x, 5))"
+        );
+        assert!(matches!(vj_loc_k, Verdict::Ok { value: 42, .. }));
+        assert_eq!(hi_loc_k.run_born, 1);
+        assert_eq!(hj_loc_k.run_born, 1);
+        assert_eq!(hi_bk_k.run_born, 1);
+        assert_eq!(hj_bk_k.run_born, 1);
+
+        // Contrast with SpecMode::KindeliaC: local `g((x, 5))` has `run_born == 0`!
+        let mut book_c = Book::with_spec_mode(SpecMode::KindeliaC);
+        assert_eq!(book_load(&mut book_c, book_fn_src).unwrap(), 1);
+        let body_c = body_load(&mut book_c, call_parity_src).unwrap();
+        let jit_c = CompiledJit::compile(&book_c, Some(&body_c), &[0]).unwrap();
+        let mut hi_loc_c = Heap::with_run_capacity(4096, 16384);
+        let mut hj_loc_c = Heap::with_run_capacity(4096, 16384);
+        let vi_loc_c = eval_function(&book_c, Some(&body_c), None, Some(1), Some(37), &mut hi_loc_c, 1000, 1000);
+        let vj_loc_c = jit_c.run(jit_c.body_entry_offset(1).unwrap(), 37, &mut hj_loc_c, 1000, 1000);
+        assert_eq!(vi_loc_c, vj_loc_c);
+        assert_eq!(hi_loc_c.run_born, 0);
+        assert_eq!(hj_loc_c.run_born, 0);
+
+        // 2. Branch-local `λ!` lazy cell read on a kept pair (`128` work) vs erased branch (`0` kept work):
+        let lazy_src = "\
+            f : (⊤ | ⊤) & (U64 & U64) → U64 = λ! λ{\n\
+              -: λ-u. λ-p. 7;\n\
+              +: λ-u. λ! λa. λb. [a + b];\n\
+            };\n";
+        let mut lazy_book_k = Book::with_spec_mode(SpecMode::Kindliad);
+        let lazy_body_k = body_load(&mut lazy_book_k, lazy_src).unwrap();
+        let lazy_jit_k = CompiledJit::compile(&lazy_book_k, Some(&lazy_body_k), &[]).unwrap();
+        let (arm_b, x86_b) = jit::compile_both_arches_for_test(&lazy_book_k, &lazy_body_k);
+        assert!(!arm_b.is_empty() && !x86_b.is_empty());
+
+        let make_outer_with_kept_pair = |side: Val| -> (Heap, Val) {
+            let mut h = Heap::with_run_capacity(4096, 16384);
+            let idx = h.kept.len() as u64;
+            h.kept.push([10, 20]);
+            h.kept_refs.push((1u32 << 31) | 1);
+            h.kept_size.push(1);
+            let kept_p = runtime::encode_kept_cell(idx);
+            let outer = h.val_pair(side, kept_p);
+            (h, outer)
+        };
+
+        // In SpecMode::Kindliad, `-:` erases `p` without executing `λ!` -> 0 kept-read work (only 5 step work)!
+        let (mut hi_neg_k, arg_i_neg_k) = make_outer_with_kept_pair(2);
+        let (mut hj_neg_k, arg_j_neg_k) = make_outer_with_kept_pair(2);
+        let vi_neg_k = eval_function(&lazy_book_k, Some(&lazy_body_k), None, Some(0), Some(arg_i_neg_k), &mut hi_neg_k, 1000, 1000);
+        let vj_neg_k = lazy_jit_k.run(lazy_jit_k.body_entry_offset(0).unwrap(), arg_j_neg_k, &mut hj_neg_k, 1000, 1000);
+        assert_eq!(vi_neg_k, vj_neg_k);
+        assert_eq!(
+            vj_neg_k,
+            Verdict::Ok {
+                value: 7,
+                fuel_left: 995,
+                cold_left: 1000,
+            }
+        );
+
+        // In SpecMode::Kindliad, `+:` executes `λ!` on `p` -> charges 128 kept-read work + 7 step work = 135!
+        let (mut hi_pos_k, arg_i_pos_k) = make_outer_with_kept_pair(3);
+        let (mut hj_pos_k, arg_j_pos_k) = make_outer_with_kept_pair(3);
+        let vi_pos_k = eval_function(&lazy_book_k, Some(&lazy_body_k), None, Some(0), Some(arg_i_pos_k), &mut hi_pos_k, 1000, 1000);
+        let vj_pos_k = lazy_jit_k.run(lazy_jit_k.body_entry_offset(0).unwrap(), arg_j_pos_k, &mut hj_pos_k, 1000, 1000);
+        assert_eq!(vi_pos_k, vj_pos_k);
+        assert_eq!(
+            vj_pos_k,
+            Verdict::Ok {
+                value: 30,
+                fuel_left: 865,
+                cold_left: 1000,
+            }
+        );
+
+        // Contrast with SpecMode::KindeliaC: `head_walk` eagerly opens `kept_pair(10, 20)` at entry even on `-:`!
+        let mut lazy_book_c = Book::with_spec_mode(SpecMode::KindeliaC);
+        let lazy_body_c = body_load(&mut lazy_book_c, lazy_src).unwrap();
+        let lazy_jit_c = CompiledJit::compile(&lazy_book_c, Some(&lazy_body_c), &[]).unwrap();
+        let (mut hi_neg_c, arg_i_neg_c) = make_outer_with_kept_pair(2);
+        let (mut hj_neg_c, arg_j_neg_c) = make_outer_with_kept_pair(2);
+        let vi_neg_c = eval_function(&lazy_book_c, Some(&lazy_body_c), None, Some(0), Some(arg_i_neg_c), &mut hi_neg_c, 1000, 1000);
+        let vj_neg_c = lazy_jit_c.run(lazy_jit_c.body_entry_offset(0).unwrap(), arg_j_neg_c, &mut hj_neg_c, 1000, 1000);
+        assert_eq!(vi_neg_c, vj_neg_c);
+        assert_eq!(
+            vj_neg_c,
+            Verdict::Ok {
+                value: 7,
+                fuel_left: 867, // 1000 - 128 (eager kept read!) - 5 = 867
+                cold_left: 1000,
+            }
+        );
+
+        // 3. Sign-wrapped pair `-(10, 20)` matched directly by `λ{ -: λ! λa. λb. [a + b]; +: λ-x. 0 }` in SpecMode::Kindliad:
+        let sign_pair_src = "\
+            match_sp : ((U64 & U64) | ⊤) → U64 = λ{\n\
+              -: λ! λa. λb. [a + b];\n\
+              +: λ-x. 0;\n\
+            };\n\
+            main : U64 → U64 = λx. match_sp(-(x, 20));\n";
+        let (vi_sp, vj_sp) = run_both(sign_pair_src, 10, 1000);
+        assert_eq!(vi_sp, vj_sp);
+        assert_eq!(
+            vj_sp,
+            Verdict::Ok {
+                value: 30,
+                fuel_left: 991, // 4 in main (tail call) + 5 in match_sp = 9 work
+                cold_left: 1000,
+            }
+        );
+
+        // Also test >20 signs (`21` signs -> heap box cell!) over a pair in SpecMode::Kindliad:
+        let mut ty21 = String::from("(U64 & U64)");
+        let mut pat21 = String::from("λ! λa. λb. [a + b]");
+        let mut inj21 = String::from("(x, 20)");
+        for _ in 0..21 {
+            ty21 = format!("({ty21} | ⊤)");
+            pat21 = format!("λ{{ -: {pat21}; +: λ-z. 0; }}");
+            inj21 = format!("-{inj21}");
+        }
+        let deep_sp_src = format!(
+            "match21 : {ty21} → U64 = {pat21};\nmain : U64 → U64 = λx. match21({inj21});\n"
+        );
+        let (vi_d21, vj_d21) = run_both(&deep_sp_src, 10, 1000);
+        assert_eq!(vi_d21, vj_d21);
+        assert!(matches!(vj_d21, Verdict::Ok { value: 30, .. }));
     }
 }

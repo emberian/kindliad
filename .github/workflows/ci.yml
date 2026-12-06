@@ -1,0 +1,192 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lean-proofs:
+    name: Lean 4.36 Proofs, Axiom Audit & Oracle Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache elan and Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            .lake
+          key: lean-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json', 'Kindliad.lean', 'Kindliad/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
+            lean-${{ runner.os }}-
+
+      - name: Install elan toolchain
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build Lean 4 formalization and kindliad-eval executable
+        run: |
+          lake --version
+          lake build
+          lake build kindliad-eval
+          test -x .lake/build/bin/kindliad-eval
+
+      - name: Strict kernel axiom audit (#print axioms)
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          standard_theorems = [
+              "Kindliad.Spec.kindliad_vertical_stack",
+              "Kindliad.Spec.validBlockChain_supply_exact",
+              "Kindliad.Spec.nanoBendVmRuntime_supportsTransferBody",
+          ]
+          constructive_extractors = [
+              "Kindliad.Crypto.extractBreak",
+              "Kindliad.Crypto.extractBreakTwoSigs",
+              "Kindliad.State.Trie.root_collision_extractor",
+              "Kindliad.Ledger.inst_account_takeover_collision",
+              "Kindliad.Extensions.receiptChain_collision_extractor",
+              "Kindliad.Extensions.headerCheckpointSync_sound",
+          ]
+          all_decls = standard_theorems + constructive_extractors
+
+          lean_src = "import Kindliad\n" + "\n".join(f"#print axioms {d}" for d in all_decls) + "\n"
+          proc = subprocess.run(
+              ["lake", "env", "lean", "--stdin"],
+              input=lean_src,
+              text=True,
+              capture_output=True,
+          )
+          sys.stdout.write(proc.stdout)
+          if proc.stderr:
+              sys.stderr.write(proc.stderr)
+          if proc.returncode != 0:
+              sys.exit(proc.returncode)
+
+          dep_re = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]\s*$")
+          none_re = re.compile(r"^'([^']+)' does not depend on any axioms\s*$")
+          seen = {}
+          for line in proc.stdout.splitlines():
+              m_dep = dep_re.match(line.strip())
+              if m_dep:
+                  decl = m_dep.group(1)
+                  items = [x.strip() for x in m_dep.group(2).split(",") if x.strip()]
+                  seen[decl] = set(items)
+                  continue
+              m_none = none_re.match(line.strip())
+              if m_none:
+                  seen[m_none.group(1)] = set()
+
+          missing = [d for d in all_decls if d not in seen]
+          if missing:
+              raise SystemExit(f"Missing #print axioms output for: {missing}")
+
+          allowed_standard = {"propext", "Classical.choice", "Quot.sound"}
+          allowed_constructive = {"propext", "Quot.sound"}
+          forbidden_always = {"sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"}
+
+          for d in standard_theorems:
+              ax = seen[d]
+              bad = (ax - allowed_standard) | (ax & forbidden_always)
+              if bad:
+                  raise SystemExit(f"Disallowed axioms on {d}: {sorted(bad)} (full={sorted(ax)})")
+
+          for d in constructive_extractors:
+              ax = seen[d]
+              bad = (ax - allowed_constructive) | (ax & forbidden_always)
+              if bad:
+                  raise SystemExit(
+                      f"Constructive extractor {d} used disallowed axioms: {sorted(bad)} (full={sorted(ax)})"
+                  )
+
+          print(f"Axiom audit passed for all {len(all_decls)} declarations.")
+          PY
+
+      - name: Upload kindliad-eval binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: kindliad-eval-linux-x86_64
+          path: .lake/build/bin/kindliad-eval
+          if-no-files-found: error
+
+  rust-x86_64:
+    name: Rust Release Suite & Lean Differential (Linux x86_64 JIT + AVX2/AVX-512)
+    needs: lean-proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Download kindliad-eval oracle binary
+        uses: actions/download-artifact@v4
+        with:
+          name: kindliad-eval-linux-x86_64
+          path: .lake/build/bin
+
+      - name: Run Rust release tests and live Lean differential check (x86_64)
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          chmod +x .lake/build/bin/kindliad-eval
+          KINDLIAD_EVAL_BIN="$PWD/.lake/build/bin/kindliad-eval" \
+            cargo test --manifest-path rust/Cargo.toml --release -- --nocapture
+
+  rust-aarch64:
+    name: Rust Release Suite & Lean Differential (macOS Apple Silicon aarch64 JIT + FEAT_SHA3)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache elan and Lake build artifacts (macOS aarch64)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            .lake
+          key: lean-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json', 'Kindliad.lean', 'Kindliad/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
+            lean-${{ runner.os }}-
+
+      - name: Install elan and build kindliad-eval (macOS aarch64)
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/.elan/bin:$PATH"
+          lake build kindliad-eval
+          test -x .lake/build/bin/kindliad-eval
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Run Rust release tests and live Lean differential check (aarch64)
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          KINDLIAD_EVAL_BIN="$PWD/.lake/build/bin/kindliad-eval" \
+            cargo test --manifest-path rust/Cargo.toml --release -- --nocapture

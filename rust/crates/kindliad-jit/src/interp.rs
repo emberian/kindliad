@@ -164,7 +164,11 @@ pub fn eval_function(
         let btypes = get_body_types(frame.file);
         let fdef = &lf.funs[frame.fun_idx];
         let shape = &fdef.shape;
-        let (at, _of, pair_slots, pair_count) = head_walk(shape, &lf.terms, None).unwrap();
+        let (at, _of, pair_slots, pair_count) = if book.spec_mode == crate::SpecMode::KindeliaC {
+            head_walk(shape, &lf.terms, None).unwrap()
+        } else {
+            (vec![1], Vec::new(), Vec::new(), 0)
+        };
 
         // Slot storage for pattern matching (`1`-indexed slots like `nanobend.c`)
         let mut slots: Vec<Val> = vec![0; (2 * pair_count + 2).max(entry_vals.len() + 1)];
@@ -526,17 +530,22 @@ pub fn eval_function(
                             inner_ty: m.ty,
                         });
                     }
-                    // Check same-file `head_walk` shape unboxing!
-                    let unbox_plan = match target {
-                        CallTarget::Local(fid) if arg != 0 => {
-                            let target_shape = &lf.funs[fid as usize].shape;
-                            if target_shape.pair_count() > 0 {
-                                head_walk(target_shape, &lf.terms, Some(arg))
-                            } else {
-                                None
+                    // Check same-file `head_walk` shape unboxing (`SpecMode::KindeliaC` only;
+                    // `SpecMode::Kindliad` uses semantic value-provenance per `DIVERGENCE.md` D6).
+                    let unbox_plan = if book.spec_mode == crate::SpecMode::KindeliaC {
+                        match target {
+                            CallTarget::Local(fid) if arg != 0 => {
+                                let target_shape = &lf.funs[fid as usize].shape;
+                                if target_shape.pair_count() > 0 {
+                                    head_walk(target_shape, &lf.terms, Some(arg))
+                                } else {
+                                    None
+                                }
                             }
+                            _ => None,
                         }
-                        _ => None,
+                    } else {
+                        None
                     };
 
                     let (unboxed, pair_count, parts): (bool, usize, Vec<(usize, u32)>) =
