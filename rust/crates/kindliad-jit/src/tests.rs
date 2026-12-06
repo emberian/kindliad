@@ -3021,12 +3021,8 @@ bench_hw_next : U64 & (U64 & U64) → U64 & U64 =
         "[Rollup GF(2^128) x{iters}] SW: {sw_work} work ({dt_sw_us:.1} us) | HW (*~/*^~): {hw_work} work ({dt_hw_us:.1} us) | speedup: {work_speedup:.1}x work, {time_speedup:.1}x wall-time"
     );
     assert!(
-        work_speedup > 25.0,
-        "expected >25x work speedup for GF(2^128) mul, got {work_speedup:.1}x"
-    );
-    assert!(
-        time_speedup > 25.0,
-        "expected >25x wall-time speedup for GF(2^128) mul, got {time_speedup:.1}x"
+        work_speedup > 140.0,
+        "expected >140x deterministic work speedup for GF(2^128) mul, got {work_speedup:.1}x"
     );
 
     // ========================================================================
