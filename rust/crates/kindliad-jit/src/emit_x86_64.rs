@@ -797,11 +797,14 @@ impl X86Asm {
             }
             Op::Eql | Op::Lth => {
                 self.cmp_rr(x, y);
-                self.mov_imm64(RAX, 0);
                 let setcc = if op == Op::Eql { 0x94 } else { 0x92 };
                 self.b(0x0F);
                 self.b(setcc);
-                self.modrm_rr(0, RAX);
+                self.modrm_rr(0, RAX); // setcc al (does not touch x/y, reads flags from cmp_rr)
+                // movzx eax, al (zero-extends al -> rax)
+                self.b(0x0F);
+                self.b(0xB6);
+                self.modrm_rr(RAX, RAX);
                 self.add_imm(RAX, 2);
                 self.mov_rr(d, RAX);
             }

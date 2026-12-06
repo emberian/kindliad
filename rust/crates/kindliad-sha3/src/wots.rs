@@ -2,7 +2,9 @@
 //! 8-way transaction salt grinding (`SIGN_SUM = 4080`), and SIMD PoW mining.
 
 use crate::diff::{diff_limb3_upper_bound, diff_meets, Diff};
-use crate::scalar::{sha3_chain_scalar, SHA3_256_RATE};
+#[cfg(target_arch = "aarch64")]
+use crate::scalar::sha3_chain_scalar;
+use crate::scalar::SHA3_256_RATE;
 use crate::{
     hash_from, hash_numb, hash_sum, hash_with, keccak_f1600_8x, sha3_256, Hash, Sign, SIGN_SUM,
 };

@@ -21,10 +21,11 @@ pub fn has_avx2() -> bool {
     std::arch::is_x86_feature_detected!("avx2")
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn rotl_avx2<const R: i32>(x: __m256i) -> __m256i {
-    _mm256_or_si256(_mm256_slli_epi64::<R>(x), _mm256_srli_epi64::<{ 64 - R }>(x))
+macro_rules! rotl_avx2 {
+    ($x:expr, $r:literal) => {{
+        let v: __m256i = $x;
+        _mm256_or_si256(_mm256_slli_epi64::<$r>(v), _mm256_srli_epi64::<{ 64 - $r }>(v))
+    }};
 }
 
 /// 4-way AVX2 Keccak-f[1600] over `[[u64; 4]; 25]`.
@@ -57,37 +58,37 @@ pub unsafe fn keccak_f1600_4x_avx2(state: &mut [[u64; 4]; 25]) {
             a[24],
         );
 
-        let d0 = _mm256_xor_si256(c4, rotl_avx2::<1>(c1));
-        let d1 = _mm256_xor_si256(c0, rotl_avx2::<1>(c2));
-        let d2 = _mm256_xor_si256(c1, rotl_avx2::<1>(c3));
-        let d3 = _mm256_xor_si256(c2, rotl_avx2::<1>(c4));
-        let d4 = _mm256_xor_si256(c3, rotl_avx2::<1>(c0));
+        let d0 = _mm256_xor_si256(c4, rotl_avx2!(c1, 1));
+        let d1 = _mm256_xor_si256(c0, rotl_avx2!(c2, 1));
+        let d2 = _mm256_xor_si256(c1, rotl_avx2!(c3, 1));
+        let d3 = _mm256_xor_si256(c2, rotl_avx2!(c4, 1));
+        let d4 = _mm256_xor_si256(c3, rotl_avx2!(c0, 1));
 
         let b0 = _mm256_xor_si256(a[0], d0);
-        let b10 = rotl_avx2::<1>(_mm256_xor_si256(a[1], d1));
-        let b1 = rotl_avx2::<44>(_mm256_xor_si256(a[6], d1));
-        let b6 = rotl_avx2::<20>(_mm256_xor_si256(a[9], d4));
-        let b9 = rotl_avx2::<61>(_mm256_xor_si256(a[22], d2));
-        let b22 = rotl_avx2::<39>(_mm256_xor_si256(a[14], d4));
-        let b14 = rotl_avx2::<18>(_mm256_xor_si256(a[20], d0));
-        let b20 = rotl_avx2::<62>(_mm256_xor_si256(a[2], d2));
-        let b2 = rotl_avx2::<43>(_mm256_xor_si256(a[12], d2));
-        let b12 = rotl_avx2::<25>(_mm256_xor_si256(a[13], d3));
-        let b13 = rotl_avx2::<8>(_mm256_xor_si256(a[19], d4));
-        let b19 = rotl_avx2::<56>(_mm256_xor_si256(a[23], d3));
-        let b23 = rotl_avx2::<41>(_mm256_xor_si256(a[15], d0));
-        let b15 = rotl_avx2::<27>(_mm256_xor_si256(a[4], d4));
-        let b4 = rotl_avx2::<14>(_mm256_xor_si256(a[24], d4));
-        let b24 = rotl_avx2::<2>(_mm256_xor_si256(a[21], d1));
-        let b21 = rotl_avx2::<55>(_mm256_xor_si256(a[8], d3));
-        let b8 = rotl_avx2::<45>(_mm256_xor_si256(a[16], d1));
-        let b16 = rotl_avx2::<36>(_mm256_xor_si256(a[5], d0));
-        let b5 = rotl_avx2::<28>(_mm256_xor_si256(a[3], d3));
-        let b3 = rotl_avx2::<21>(_mm256_xor_si256(a[18], d3));
-        let b18 = rotl_avx2::<15>(_mm256_xor_si256(a[17], d2));
-        let b17 = rotl_avx2::<10>(_mm256_xor_si256(a[11], d1));
-        let b11 = rotl_avx2::<6>(_mm256_xor_si256(a[7], d2));
-        let b7 = rotl_avx2::<3>(_mm256_xor_si256(a[10], d0));
+        let b10 = rotl_avx2!(_mm256_xor_si256(a[1], d1), 1);
+        let b1 = rotl_avx2!(_mm256_xor_si256(a[6], d1), 44);
+        let b6 = rotl_avx2!(_mm256_xor_si256(a[9], d4), 20);
+        let b9 = rotl_avx2!(_mm256_xor_si256(a[22], d2), 61);
+        let b22 = rotl_avx2!(_mm256_xor_si256(a[14], d4), 39);
+        let b14 = rotl_avx2!(_mm256_xor_si256(a[20], d0), 18);
+        let b20 = rotl_avx2!(_mm256_xor_si256(a[2], d2), 62);
+        let b2 = rotl_avx2!(_mm256_xor_si256(a[12], d2), 43);
+        let b12 = rotl_avx2!(_mm256_xor_si256(a[13], d3), 25);
+        let b13 = rotl_avx2!(_mm256_xor_si256(a[19], d4), 8);
+        let b19 = rotl_avx2!(_mm256_xor_si256(a[23], d3), 56);
+        let b23 = rotl_avx2!(_mm256_xor_si256(a[15], d0), 41);
+        let b15 = rotl_avx2!(_mm256_xor_si256(a[4], d4), 27);
+        let b4 = rotl_avx2!(_mm256_xor_si256(a[24], d4), 14);
+        let b24 = rotl_avx2!(_mm256_xor_si256(a[21], d1), 2);
+        let b21 = rotl_avx2!(_mm256_xor_si256(a[8], d3), 55);
+        let b8 = rotl_avx2!(_mm256_xor_si256(a[16], d1), 45);
+        let b16 = rotl_avx2!(_mm256_xor_si256(a[5], d0), 36);
+        let b5 = rotl_avx2!(_mm256_xor_si256(a[3], d3), 28);
+        let b3 = rotl_avx2!(_mm256_xor_si256(a[18], d3), 21);
+        let b18 = rotl_avx2!(_mm256_xor_si256(a[17], d2), 15);
+        let b17 = rotl_avx2!(_mm256_xor_si256(a[11], d1), 10);
+        let b11 = rotl_avx2!(_mm256_xor_si256(a[7], d2), 6);
+        let b7 = rotl_avx2!(_mm256_xor_si256(a[10], d0), 3);
 
         let b = [
             b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18,

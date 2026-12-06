@@ -265,7 +265,7 @@ jobs:
 
   rust-aarch64:
     name: Rust Release Suite & Lean Differential (macOS Apple Silicon aarch64 JIT + FEAT_SHA3)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
