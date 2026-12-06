@@ -10,6 +10,7 @@ import Kindliad.NanoBend.Check
 import Kindliad.NanoBend.Eval
 import Kindliad.NanoBend.Proofs
 import Kindliad.Ledger.Action
+import Kindliad.NanoBend.Parse
 import Kindliad.Ledger.Apply
 import Kindliad.Ledger.Proofs
 import Kindliad.Chain.Difficulty
@@ -32,16 +33,15 @@ every consensus-layer interface with the concrete verified `Kindliad.*` modules:
    `spaceBounded` (`peakStack ≤ spent + 1 ∧ cellsBorn ≤ spent`), `alwaysSpaceBounded`
    (`peakStack ≤ w + 1 ∧ cellsBorn ≤ w` across **all** evaluation outcomes), `oneCost`, `oneArm`,
    and `charges`, paired with `free_floor` and `uncheckedLoader_fails_progress`.
-2. **Concrete `NanoBend` -> `Ledger.VmRuntime` Bridge (`nanoBendVmRuntime`)**: Connects
-   `Kindliad.NanoBend.evalPValFromFar` directly to `Kindliad.Ledger.VmRuntime` with `SPEC.md` §8
-   `checkBookInst` (`def_main` / `def_init` type signature check) and `WellFormedFrontend`.
-   General `Ledger` safety theorems (`kindliadLedger_*`) hold universally for every
-   `fe : SourceFrontend`, while `transferMainDef` is a concrete `checkDef = true` NanoBend AST
-   whose execution through `NanoBend.evalPValFromFar` and `Ledger.applyTxDetailed` is
-   machine-checked via the single-program witness `transferFrontend`
-   (`nanoBendVmRuntime_supportsTransferBody`, discharging `Ledger.neverStranded`); concrete UTF-8
-   NanoBend byte parsing (`Cli.cliSourceFrontend` vs. Rust `parser.rs`) is in the unverified TCB
-   and exercised end-to-end across `diff_against_lean`.
+2. **Concrete `NanoBend` -> `Ledger.VmRuntime` Bridge (`nanoBendVmRuntime` & `nanoBendFrontend`)**:
+   Connects `Kindliad.NanoBend.evalPValFromFar` and the pure fuel-total UTF-8 lexer, parser,
+   resolver, typechecker, and linearity checker (`Kindliad.NanoBend.Parse`) directly to
+   `Kindliad.Ledger.VmRuntime` with `SPEC.md` §8 `checkBookInst` (`def_main` / `def_init` type
+   signature check). General `Ledger` safety theorems (`kindliadLedger_*`) hold universally for
+   every `fe : SourceFrontend`, while `nanoBendFrontend` inhabits `WellFormedFrontend` and
+   `nanoBendVmRuntime_supportsTransferBody` proves `Ledger.SupportsTransferBody` (discharging
+   `Ledger.neverStranded`) end-to-end over the concrete 195-byte UTF-8 NanoBend source
+   `NanoBend.mkTransferSource recipient sendAmt`.
 3. **`Spec.Ledger` (`kindliadLedger`)**: Instantiated by `Kindliad.Ledger` over canonical rest
    states `{ s : LedgerState // LedgerInv s }`, discharging `lands`, `txConserves`, `blockMints`,
    `senderAuthorized`, `rotates` (one-step non-self rotation, paired with multi-step
@@ -257,18 +257,11 @@ end Lang
 /-! ## §2. Concrete `NanoBend` -> `Ledger.VmRuntime` & `Machine.NanoBendLang` Bridges -/
 
 /-- Extract the callable `Array NanoBend.Def` table from a `State.Book` (mapping nominal type
-entries to an uncallable placeholder `Def`). -/
-def bookDefs (b : State.Book) : Array NanoBend.Def :=
-  b.entries.map fun
-    | .fn d _ => d
-    | .ty _ _ => { arg := none, ret := .bot, tree := .lam .never (.body .one) }
+entries to the well-typed uncallable placeholder `λ-x : ⊥. $ : ⊤`). -/
+abbrev bookDefs : State.Book → Array NanoBend.Def := NanoBend.bookDefs
 
 /-- Extract the `NanoBend.TyTable` view of `b : State.Book` for `tyEq` checks. -/
-def bookTyTable (b : State.Book) : NanoBend.TyTable :=
-  b.entries.mapIdx fun idx entry =>
-    match entry with
-    | .ty t _ => .bookDef idx t
-    | .fn _ _ => .bookDef idx .bot
+abbrev bookTyTable : State.Book → NanoBend.TyTable := NanoBend.bookTyTable
 
 /-- Exact `SPEC.md` §8 L450-452 contract instantiation signature check (`def_main` & `def_init` in
 `clang/exec.c`): `init : @1 Data → S` and `main : S & (@0 Hash & (U64 & (U64 & @1 Data))) → IO S`
@@ -297,19 +290,43 @@ structure SourceFrontend where
   loadDefnFile : State.Book → ByteArray → Option (State.Book × Nat × Nat × Nat)
 
 /-- Soundness obligations on a byte-level `SourceFrontend`:
-1. Every parsed transaction body is well-typed (`checkDefs` + `checkDef`) under an extension of
-   `bookTyTable b`, with global `Book` call indices in range (`< defs.size`);
-2. Every `loadDefnFile` call appends to `b` via `State.Book.appendFile` (preserving all existing
+1. Every parsed transaction body has `b.size ≤ defs.size` and is well-typed (`checkDef` +
+   `checkTxBodyMainSig` + `checkDefAt` on every local definition `b.size ≤ i < defs.size`);
+2. On `State.Book.genesis`, every parsed transaction body produces a globally well-typed `defs`
+   array (`checkDefs tbl defs = true ∧ checkDef tbl defs mainDef = true`);
+3. Every `loadDefnFile` call appends to `b` via `State.Book.appendFile` (preserving all existing
    `Book` entries and reporting exact `(fnAdded, tyMarks)` counts for `defnCells`). -/
 structure WellFormedFrontend (fe : SourceFrontend) : Prop where
   parse_typed : ∀ b src defs mainDef deps,
     fe.parseTxBody b src = some (defs, mainDef, deps) →
+    b.size ≤ defs.size ∧
+    ∃ tbl,
+      NanoBend.checkDef tbl defs mainDef = true ∧
+      NanoBend.checkTxBodyMainSig tbl mainDef = true ∧
+      (∀ i (hi : i < defs.size), b.size ≤ i → NanoBend.checkDefAt tbl defs i defs[i] = true)
+  parse_genesis_typed : ∀ src defs mainDef deps,
+    fe.parseTxBody State.Book.genesis src = some (defs, mainDef, deps) →
     ∃ tbl, NanoBend.checkDefs tbl defs = true ∧ NanoBend.checkDef tbl defs mainDef = true
   load_appends : ∀ b src b' numCount fnAdded tyMarks,
     fe.loadDefnFile b src = some (b', numCount, fnAdded, tyMarks) →
-    ∃ newEntries,
-      b' = b.appendFile src.size tyMarks [] newEntries ∧
+    ∃ deps newEntries,
+      b' = b.appendFile (State.bytesUpToZero src).size tyMarks deps newEntries ∧
+      fnAdded = newEntries.length ∧
       b.entries.size ≤ b'.entries.size
+
+/-- Concrete pure UTF-8 NanoBend `SourceFrontend` (`Kindliad.NanoBend.Parse`). -/
+def nanoBendFrontend : SourceFrontend where
+  parseTxBody := NanoBend.parseTxBodyBytes
+  loadDefnFile := NanoBend.loadDefnBytes
+
+/-- `nanoBendFrontend` satisfies `WellFormedFrontend` for all `Book`s and byte inputs. -/
+theorem nanoBendFrontend_wellFormed : WellFormedFrontend nanoBendFrontend where
+  parse_typed := by
+    intro b src defs mainDef deps h
+    obtain ⟨hle, _, tbl, hmain, hsig, hloc⟩ := NanoBend.parseTxBodyBytes_typed h
+    exact ⟨hle, tbl, hmain, hsig, hloc⟩
+  parse_genesis_typed := fun _ _ _ _ h => NanoBend.parseTxBodyBytes_genesis_checkDefs h
+  load_appends := fun _ _ _ _ _ _ h => NanoBend.loadDefnBytes_appends h
 
 /-- Concrete `Ledger.VmRuntime` executing transaction bodies and contract `main` functions directly
 through the verified `Kindliad.NanoBend.evalPValFromFar` evaluator, threading per-Tx `FarState`,
@@ -368,14 +385,10 @@ def nanoBendVmRuntime (fe : SourceFrontend) : Ledger.VmRuntime where
         | noArm | outOfWork | typeErr | fuelExhausted =>
           simp [hraw] at h
 
-/-! ### Concrete Typechecked NanoBend `transferMainDef` Witness for `neverStranded` -/
+/-! ### Concrete UTF-8 NanoBend Transfer Source Witness for `neverStranded` -/
 
 /-- Closed NanoBend expression synthesizing any ground `NanoBend.Val`. -/
-def valToExp : NanoBend.Val → NanoBend.Exp
-  | .one => .one
-  | .num n => .num n
-  | .inj side inner => .inj side (valToExp inner)
-  | .tup a b => .tup (valToExp a) (valToExp b)
+abbrev valToExp : NanoBend.Val → NanoBend.Exp := NanoBend.valToExp
 
 private def valExpCost : NanoBend.Val → Nat
   | .one => 0
@@ -408,7 +421,7 @@ private theorem evalExpAux_valToExp (cfg : NanoBend.FarConfig) (defs : Array Nan
     have h1 : 1 ≤ st.workLeft := hw
     refine ⟨.num n, { st with workLeft := st.workLeft - 1, constFuel := defs.size },
       ?_, rfl, ?_, rfl, rfl⟩
-    · simp [valToExp, NanoBend.evalExpAux, NanoBend.chargeWork, h1]
+    · simp [valToExp, NanoBend.valToExp, NanoBend.evalExpAux, NanoBend.chargeWork, h1]
     · intro _ h; cases h
   | .inj side inner, fuel + 1, env, isTail, st, hf, hw => by
     simp only [valExpDepth] at hf
@@ -419,7 +432,7 @@ private theorem evalExpAux_valToExp (cfg : NanoBend.FarConfig) (defs : Array Nan
     let st2 : NanoBend.EvalState := { st1 with workLeft := st1.workLeft - 1, constFuel := defs.size }
     rcases hal : NanoBend.allocInj side pvi st2 with ⟨pvOut, st3⟩
     refine ⟨pvOut, st3, ?_, ?_, ?_, ?_, ?_⟩
-    · simp [valToExp, NanoBend.evalExpAux, hev, NanoBend.chargeWork, h1, st2, hal]
+    · simp [valToExp, NanoBend.valToExp, NanoBend.evalExpAux, hev, NanoBend.chargeWork, h1, st2, hal]
     · unfold NanoBend.allocInj at hal
       split at hal <;> cases hal <;> simp [State.PVal.toVal, hto]
     · intro s hv
@@ -448,7 +461,7 @@ private theorem evalExpAux_valToExp (cfg : NanoBend.FarConfig) (defs : Array Nan
     let st3 : NanoBend.EvalState := { st2 with workLeft := st2.workLeft - 1, constFuel := defs.size }
     rcases hal : NanoBend.allocTup pva pvb st3 with ⟨pvOut, st4⟩
     refine ⟨pvOut, st4, ?_, ?_, ?_, ?_, ?_⟩
-    · simp [valToExp, NanoBend.evalExpAux, heva, hevb, NanoBend.chargeWork, h1, st3, hal]
+    · simp [valToExp, NanoBend.valToExp, NanoBend.evalExpAux, heva, hevb, NanoBend.chargeWork, h1, st3, hal]
     · unfold NanoBend.allocTup at hal; cases hal; simp [State.PVal.toVal, htoa, htob]
     · intro _ h; cases h
     · unfold NanoBend.allocTup at hal; cases hal; dsimp [st3, valExpCost]; omega
@@ -493,21 +506,22 @@ private def mainCallTailPVal (fromA : Hash) (h : UInt64) (far : NanoBend.FarStat
   let (fromP, _) := Ledger.allocHashFresh fromA { far with cellsBorn := b + 2 }
   State.PVal.tup (.fresh (b + 5)) fromP p_c_ha
 
-private theorem evalFn_fourSteps (fnA fnB : NanoBend.Exp) (side : Bool) (fromA : Hash) (h : UInt64)
-    (f0 w : Nat) (far : NanoBend.FarState) (hw : 4 ≤ w) :
+private theorem evalFn_fourSteps (defs : Array NanoBend.Def) (fnA fnB : NanoBend.Exp) (side : Bool)
+    (fromA : Hash) (h : UInt64) (f0 w : Nat) (far : NanoBend.FarState) (hw : 4 ≤ w) :
     let callRes := Ledger.allocMainCallArg (.inj (.fresh 0) side .one) fromA 0 h Ledger.emptyDataPVal far
     let restP := mainCallTailPVal fromA h far
     let env2 : List NanoBend.EnvEntry :=
       [{ val := restP, use := .never, used := false },
        { val := .one, use := .never, used := false }]
     let st4 : NanoBend.EvalState :=
-      { NanoBend.EvalState.initFromFar 0 w callRes.2 with workLeft := w - 4, constFuel := 0 }
-    NanoBend.evalFnAux NanoBend.FarConfig.default .leftToRight #[] (((((f0 + 1) + 1) + 1) + 1) + 1) []
+      { NanoBend.EvalState.initFromFar defs.size w callRes.2 with
+        workLeft := w - 4, constFuel := defs.size }
+    NanoBend.evalFnAux NanoBend.FarConfig.default .leftToRight defs (((((f0 + 1) + 1) + 1) + 1) + 1) []
       [callRes.1]
       (.get (.mat (some (.lam .never (.lam .never (.body fnA))))
                   (some (.lam .never (.lam .never (.body fnB))))))
-      (NanoBend.EvalState.initFromFar 0 w callRes.2) =
-    (let (re, _, stOut) := NanoBend.evalExpAux NanoBend.FarConfig.default .leftToRight #[] f0 env2 true
+      (NanoBend.EvalState.initFromFar defs.size w callRes.2) =
+    (let (re, _, stOut) := NanoBend.evalExpAux NanoBend.FarConfig.default .leftToRight defs f0 env2 true
        (if side = true then fnB else fnA) st4
      (re, stOut)) := by
   have hw1 : 1 ≤ w := by omega
@@ -515,7 +529,7 @@ private theorem evalFn_fourSteps (fnA fnB : NanoBend.Exp) (side : Bool) (fromA :
   have hw3 : 1 ≤ w - 1 - 1 := by omega
   have hw4 : 1 ≤ w - 1 - 1 - 1 := by omega
   have hsub4 : w - 1 - 1 - 1 - 1 = w - 4 := by omega
-  have hsz0 : (#[] : Array NanoBend.Def).size = 0 := rfl
+  have h1pos : (1 : Nat) > 0 := Nat.zero_lt_one
   have hrd : ∀ st : NanoBend.EvalState, st.cellsBorn = far.cellsBorn + 7 →
       NanoBend.readFreshCell NanoBend.FarConfig.default (far.cellsBorn + 6) st = some st := by
     intro st hcb
@@ -525,71 +539,42 @@ private theorem evalFn_fourSteps (fnA fnB : NanoBend.Exp) (side : Bool) (fromA :
   cases side <;> (
     dsimp only [Ledger.allocMainCallArg, mainCallTailPVal]
     rw [NanoBend.evalFnAux.eq_def]
-    simp only [NanoBend.chargeWork, hsz0, NanoBend.EvalState.initFromFar, hw1, ↓reduceIte,
+    simp only [NanoBend.chargeWork, h1pos, NanoBend.EvalState.initFromFar, hw1, ↓reduceIte,
       NanoBend.chargeCellRead]
     rw [hrd _ rfl]
     dsimp only
     rw [NanoBend.evalFnAux.eq_def]
-    simp only [NanoBend.chargeWork, hsz0, hw2, Bool.false_eq_true, ↓reduceIte,
+    simp only [NanoBend.chargeWork, h1pos, hw2, Bool.false_eq_true, ↓reduceIte,
       NanoBend.startsWithErase, Bool.true_or]
     rw [NanoBend.evalFnAux.eq_def]
-    simp only [NanoBend.chargeWork, hsz0, hw3, ↓reduceIte]
+    simp only [NanoBend.chargeWork, h1pos, hw3, ↓reduceIte]
     rw [NanoBend.evalFnAux.eq_def]
-    simp only [NanoBend.chargeWork, hsz0, hw4, ↓reduceIte, hsub4]
-    rw [NanoBend.evalFnAux.eq_def]
-    rfl)
-
-private def tyNilData : NanoBend.Ty := .sum .top .bot
-private def tySendActn : NanoBend.Ty :=
-  .sum .bot (.sum .bot (.sum (.and State.genesisHashTy (.and .u64 tyNilData)) .bot))
-private def tyStat : NanoBend.Ty := .sum .top .top
-private def tyTransferIo : NanoBend.Ty :=
-  .sum (.and tyStat tyNilData) (.and tySendActn tyStat)
+    simp only [NanoBend.chargeWork, h1pos, hw4, ↓reduceIte, hsub4]
+    rw [NanoBend.evalFnAux.eq_def])
 
 /-- Concrete NanoBend `Fn` body for a 2-step transfer (`-$` -> `Exec(Send(recipient, sendAmt, []), +$)`;
 `+$` -> `Done(+$, [])`). -/
-def transferMainFn (recipient : Hash) (sendAmt : UInt64) : NanoBend.Fn :=
-  .get (
-    .mat
-      (some (.lam .never (.lam .never (.body
-        (.inj true (.tup (valToExp (Ledger.encodeActn (.send recipient sendAmt [])))
-                         (valToExp (.inj true .one))))))))
-      (some (.lam .never (.lam .never (.body
-        (.inj false (.tup (valToExp (.inj true .one))
-                          (valToExp (.inj false .one))))))))
-  )
+abbrev transferMainFn : Hash → UInt64 → NanoBend.Fn := NanoBend.transferMainFn
 
-/-- Concrete well-typed, path-linear NanoBend `Def` (`checkDef #[] #[] = true`) executing a standard
-2-step coin transfer through `NanoBend.evalPVal`. -/
-def transferMainDef (recipient : Hash) (sendAmt : UInt64) : NanoBend.Def where
-  arg := some (.and tyStat .top)
-  ret := tyTransferIo
-  tree := transferMainFn recipient sendAmt
+private theorem initialFuel_transferMain_ge (defs : Array NanoBend.Def)
+    (recipient : Hash) (sendAmt : UInt64) (w : Nat) :
+    17 ≤ NanoBend.initialFuel defs (transferMainFn recipient sendAmt) w := by
+  have hfnRk : NanoBend.fnRank (transferMainFn recipient sendAmt) = 15 := rfl
+  have hrk : 17 ≤ NanoBend.rankStepBound defs (transferMainFn recipient sendAmt) := by
+    unfold NanoBend.rankStepBound
+    dsimp only
+    rw [hfnRk]
+    exact Nat.add_le_add_right (Nat.le_max_right _ 15) 2
+  unfold NanoBend.initialFuel
+  dsimp only
+  omega
 
-/-- `transferMainDef` passes `NanoBend.checkDef` (bidirectional typing + path linearity) by `rfl`. -/
-theorem transferMainDef_checks (recipient : Hash) (sendAmt : UInt64) :
-    NanoBend.checkDef #[] #[] (transferMainDef recipient sendAmt) = true := rfl
-
-/-- Single-program `SourceFrontend` witness mapping the transfer transaction body directly to the
-concrete `checkDef = true` NanoBend AST `transferMainDef recipient sendAmt` (bypassing concrete
-UTF-8 byte parsing, which lives in the unverified TCB `Cli.cliSourceFrontend` / `parser.rs`). -/
-def transferFrontend (recipient : Hash) (sendAmt : UInt64) : SourceFrontend where
-  parseTxBody := fun _ _ => some (#[], transferMainDef recipient sendAmt, [])
-  loadDefnFile := fun _ _ => none
-
-theorem transferFrontend_wellFormed (recipient : Hash) (sendAmt : UInt64) :
-    WellFormedFrontend (transferFrontend recipient sendAmt) where
-  parse_typed := by
-    intro _ _ defs mainDef deps h
-    simp only [transferFrontend, Option.some.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl, rfl⟩ := h
-    exact ⟨#[], by decide +kernel, transferMainDef_checks recipient sendAmt⟩
-  load_appends := by intro _ _ _ _ _ _ h; cases h
-
-private theorem evalPValFromFar_transferMain_step1 (recipient fromA : Hash) (sendAmt h : UInt64)
+private theorem evalPValFromFar_transferMain_step1 (defs : Array NanoBend.Def) (statSlot : Nat)
+    (recipient fromA : Hash) (sendAmt h : UInt64)
     (w : Nat) (far : NanoBend.FarState) (hw : 32 ≤ w) :
     let callRes := Ledger.allocMainCallArg Ledger.bodyInitStatePVal fromA 0 h Ledger.emptyDataPVal far
-    let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
+    let rep := NanoBend.evalPValFromFar defs
+      (NanoBend.transferParsedDef statSlot recipient sendAmt) callRes.1 w callRes.2
     ∃ (pv : State.PVal),
       rep.rawOutcome = .val pv ∧
       rep.rawWorkLeft = w - 21 ∧
@@ -597,18 +582,18 @@ private theorem evalPValFromFar_transferMain_step1 (recipient fromA : Hash) (sen
       Ledger.decodeIoActn? pv = some (.exec (.send recipient sendAmt []) Ledger.afterSendStatPVal) := by
   dsimp only
   let callRes := Ledger.allocMainCallArg Ledger.bodyInitStatePVal fromA 0 h Ledger.emptyDataPVal far
-  have hrk : NanoBend.rankStepBound #[] (transferMainFn recipient sendAmt) = 17 := rfl
-  have hF : 17 ≤ NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w := by
-    simp [NanoBend.initialFuel, hrk]
-  obtain ⟨f2, hf2⟩ : ∃ f2, NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w =
+  have hF : 17 ≤ NanoBend.initialFuel defs (transferMainFn recipient sendAmt) w :=
+    initialFuel_transferMain_ge defs recipient sendAmt w
+  obtain ⟨f2, hf2⟩ : ∃ f2, NanoBend.initialFuel defs (transferMainFn recipient sendAmt) w =
       (((((((f2 + 1) + 1) + 1) + 1) + 1) + 1) + 1) :=
-    ⟨NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w - 7, by omega⟩
+    ⟨NanoBend.initialFuel defs (transferMainFn recipient sendAmt) w - 7, by omega⟩
   let restP := mainCallTailPVal fromA h far
   let env2 : List NanoBend.EnvEntry :=
     [{ val := restP, use := .never, used := false },
      { val := .one, use := .never, used := false }]
   let st4 : NanoBend.EvalState :=
-    { NanoBend.EvalState.initFromFar 0 w callRes.2 with workLeft := w - 4, constFuel := 0 }
+    { NanoBend.EvalState.initFromFar defs.size w callRes.2 with
+      workLeft := w - 4, constFuel := defs.size }
   let actnVal := Ledger.encodeActn (.send recipient sendAmt [])
   have hcA : valExpCost actnVal = 14 := rfl
   have hcS : valExpCost (.inj true .one) = 1 := rfl
@@ -617,24 +602,24 @@ private theorem evalPValFromFar_transferMain_step1 (recipient fromA : Hash) (sen
   have hactn_c : valExpCost actnVal ≤ st4.workLeft := by
     dsimp [st4, NanoBend.EvalState.initFromFar]; omega
   obtain ⟨pvActn, st5, hevA, htoA, _, hw5, hc5⟩ :=
-    evalExpAux_valToExp NanoBend.FarConfig.default #[] actnVal f2 env2 false st4 hactn_d hactn_c
+    evalExpAux_valToExp NanoBend.FarConfig.default defs actnVal f2 env2 false st4 hactn_d hactn_c
   have hd_stat : valExpDepth (.inj true .one) ≤ f2 := by
     have : valExpDepth (.inj true .one) = 2 := rfl; omega
   have hc_stat : valExpCost (.inj true .one) ≤ st5.workLeft := by
     dsimp [st4, NanoBend.EvalState.initFromFar] at hw5; omega
   obtain ⟨pvStat, st6, hevS, htoS, hfreshS, hw6, hc6⟩ :=
-    evalExpAux_valToExp NanoBend.FarConfig.default #[] (.inj true .one) f2 env2 false st5 hd_stat hc_stat
+    evalExpAux_valToExp NanoBend.FarConfig.default defs (.inj true .one) f2 env2 false st5 hd_stat hc_stat
   have hpvStat : pvStat = Ledger.afterSendStatPVal := hfreshS true rfl
   subst hpvStat
-  have hsz0 : (#[] : Array NanoBend.Def).size = 0 := rfl
-  unfold NanoBend.evalPValFromFar NanoBend.evalDefFromFar transferMainDef
+  have h1pos : (1 : Nat) > 0 := Nat.zero_lt_one
+  unfold NanoBend.evalPValFromFar NanoBend.evalDefFromFar NanoBend.transferParsedDef
   dsimp only
-  rw [hsz0, hf2]
-  have hstep4 := evalFn_fourSteps
+  rw [hf2]
+  have hstep4 := evalFn_fourSteps defs
     (.inj true (.tup (valToExp actnVal) (valToExp (.inj true .one))))
     (.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one))))
     false fromA h ((f2 + 1) + 1) w far (by omega)
-  dsimp only [Ledger.bodyInitStatePVal, transferMainFn, callRes] at hstep4 ⊢
+  dsimp only [Ledger.bodyInitStatePVal, transferMainFn, NanoBend.transferMainFn, callRes] at hstep4 ⊢
   rw [hstep4]
   have hcondF : (if false = true then
       NanoBend.Exp.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one)))
@@ -653,7 +638,7 @@ private theorem evalPValFromFar_transferMain_step1 (recipient fromA : Hash) (sen
   dsimp only
   rw [hevS]
   dsimp only
-  simp only [NanoBend.chargeWork, hsz0, hw7, ↓reduceIte, NanoBend.allocTup, hw9]
+  simp only [NanoBend.chargeWork, h1pos, hw7, ↓reduceIte, NanoBend.allocTup, hw9]
   unfold NanoBend.allocInj
   have hnc : NanoBend.injHasCell (.tup (.fresh st6.cellsBorn) pvActn Ledger.afterSendStatPVal) = false := rfl
   rw [hnc]
@@ -665,10 +650,12 @@ private theorem evalPValFromFar_transferMain_step1 (recipient fromA : Hash) (sen
     exact hc6.trans (hc5.trans hcl0)
   · simp [Ledger.decodeIoActn?, htoA, actnVal, Ledger.decodeActn?_encodeActn, Ledger.afterSendStatPVal]
 
-private theorem evalPValFromFar_transferMain_step2 (recipient fromA : Hash) (sendAmt h : UInt64)
+private theorem evalPValFromFar_transferMain_step2 (defs : Array NanoBend.Def) (statSlot : Nat)
+    (recipient fromA : Hash) (sendAmt h : UInt64)
     (w : Nat) (far : NanoBend.FarState) (hw : 32 ≤ w) :
     let callRes := Ledger.allocMainCallArg Ledger.afterSendStatPVal fromA 0 h Ledger.emptyDataPVal far
-    let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
+    let rep := NanoBend.evalPValFromFar defs
+      (NanoBend.transferParsedDef statSlot recipient sendAmt) callRes.1 w callRes.2
     ∃ (pv : State.PVal),
       rep.rawOutcome = .val pv ∧
       rep.rawWorkLeft = w - 8 ∧
@@ -676,18 +663,18 @@ private theorem evalPValFromFar_transferMain_step2 (recipient fromA : Hash) (sen
       Ledger.decodeIoActn? pv = some (.done Ledger.afterSendStatPVal []) := by
   dsimp only
   let callRes := Ledger.allocMainCallArg Ledger.afterSendStatPVal fromA 0 h Ledger.emptyDataPVal far
-  have hrk : NanoBend.rankStepBound #[] (transferMainFn recipient sendAmt) = 17 := rfl
-  have hF : 17 ≤ NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w := by
-    simp [NanoBend.initialFuel, hrk]
-  obtain ⟨f2, hf2⟩ : ∃ f2, NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w =
+  have hF : 17 ≤ NanoBend.initialFuel defs (transferMainFn recipient sendAmt) w :=
+    initialFuel_transferMain_ge defs recipient sendAmt w
+  obtain ⟨f2, hf2⟩ : ∃ f2, NanoBend.initialFuel defs (transferMainFn recipient sendAmt) w =
       (((((((f2 + 1) + 1) + 1) + 1) + 1) + 1) + 1) :=
-    ⟨NanoBend.initialFuel #[] (transferMainFn recipient sendAmt) w - 7, by omega⟩
+    ⟨NanoBend.initialFuel defs (transferMainFn recipient sendAmt) w - 7, by omega⟩
   let restP := mainCallTailPVal fromA h far
   let env2 : List NanoBend.EnvEntry :=
     [{ val := restP, use := .never, used := false },
      { val := .one, use := .never, used := false }]
   let st4 : NanoBend.EvalState :=
-    { NanoBend.EvalState.initFromFar 0 w callRes.2 with workLeft := w - 4, constFuel := 0 }
+    { NanoBend.EvalState.initFromFar defs.size w callRes.2 with
+      workLeft := w - 4, constFuel := defs.size }
   have hcS : valExpCost (.inj true .one) = 1 := rfl
   have hcN : valExpCost (.inj false .one) = 1 := rfl
   have hd_stat : valExpDepth (.inj true .one) ≤ f2 := by
@@ -695,7 +682,7 @@ private theorem evalPValFromFar_transferMain_step2 (recipient fromA : Hash) (sen
   have hc_stat : valExpCost (.inj true .one) ≤ st4.workLeft := by
     dsimp [st4, NanoBend.EvalState.initFromFar]; omega
   obtain ⟨pvStat, st5, hevS, htoS, hfreshS, hw5, hc5⟩ :=
-    evalExpAux_valToExp NanoBend.FarConfig.default #[] (.inj true .one) f2 env2 false st4 hd_stat hc_stat
+    evalExpAux_valToExp NanoBend.FarConfig.default defs (.inj true .one) f2 env2 false st4 hd_stat hc_stat
   have hpvStat : pvStat = Ledger.afterSendStatPVal := hfreshS true rfl
   subst hpvStat
   have hd_nil : valExpDepth (.inj false .one) ≤ f2 := by
@@ -703,16 +690,16 @@ private theorem evalPValFromFar_transferMain_step2 (recipient fromA : Hash) (sen
   have hc_nil : valExpCost (.inj false .one) ≤ st5.workLeft := by
     dsimp [st4, NanoBend.EvalState.initFromFar] at hw5; omega
   obtain ⟨pvNil, st6, hevN, htoN, _, hw6, hc6⟩ :=
-    evalExpAux_valToExp NanoBend.FarConfig.default #[] (.inj false .one) f2 env2 false st5 hd_nil hc_nil
-  have hsz0 : (#[] : Array NanoBend.Def).size = 0 := rfl
-  unfold NanoBend.evalPValFromFar NanoBend.evalDefFromFar transferMainDef
+    evalExpAux_valToExp NanoBend.FarConfig.default defs (.inj false .one) f2 env2 false st5 hd_nil hc_nil
+  have h1pos : (1 : Nat) > 0 := Nat.zero_lt_one
+  unfold NanoBend.evalPValFromFar NanoBend.evalDefFromFar NanoBend.transferParsedDef
   dsimp only
-  rw [hsz0, hf2]
-  have hstep4 := evalFn_fourSteps
+  rw [hf2]
+  have hstep4 := evalFn_fourSteps defs
     (.inj true (.tup (valToExp (Ledger.encodeActn (.send recipient sendAmt []))) (valToExp (.inj true .one))))
     (.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one))))
     true fromA h ((f2 + 1) + 1) w far (by omega)
-  dsimp only [Ledger.afterSendStatPVal, transferMainFn, callRes] at hstep4 ⊢
+  dsimp only [Ledger.afterSendStatPVal, transferMainFn, NanoBend.transferMainFn, callRes] at hstep4 ⊢
   rw [hstep4]
   have hcondT : (if true = true then
       NanoBend.Exp.inj false (.tup (valToExp (.inj true .one)) (valToExp (.inj false .one)))
@@ -732,7 +719,7 @@ private theorem evalPValFromFar_transferMain_step2 (recipient fromA : Hash) (sen
   dsimp only
   rw [hevN]
   dsimp only
-  simp only [NanoBend.chargeWork, hsz0, hw7, ↓reduceIte, NanoBend.allocTup, hw9]
+  simp only [NanoBend.chargeWork, h1pos, hw7, ↓reduceIte, NanoBend.allocTup, hw9]
   unfold NanoBend.allocInj
   have hnc : NanoBend.injHasCell
       (.tup (.fresh st6.cellsBorn) (.inj (.fresh 0) true .one) pvNil) = false := rfl
@@ -745,38 +732,53 @@ private theorem evalPValFromFar_transferMain_step2 (recipient fromA : Hash) (sen
     exact hc6.trans (hc5.trans hcl0)
   · simp [Ledger.decodeIoActn?, htoN, State.valToData?]
 
-/-- `nanoBendVmRuntime (transferFrontend recipient sendAmt)` satisfies `Ledger.SupportsTransferBody`
-via the single-program witness `transferFrontend` and the concrete `checkDef = true` NanoBend AST
-`transferMainDef`, machine-checking evaluator + `Ledger.applyTxDetailed` transfer liveness
-(`Ledger.neverStranded`) end-to-end through `Kindliad.NanoBend.evalPValFromFar` (`21` work on
-Step 1, `8` work on Step 2, `0` cold reads regardless of prior `FarState` history), while concrete
-UTF-8 NanoBend byte parsing (`Cli.cliSourceFrontend` vs. Rust `parser.rs`) remains in the
-unverified TCB and is exercised across `diff_against_lean`. -/
+/-- `nanoBendVmRuntime nanoBendFrontend` satisfies `Ledger.SupportsTransferBody` over the concrete
+195-byte UTF-8 NanoBend source `NanoBend.mkTransferSource recipient sendAmt`, machine-checking
+UTF-8 lexing, recursive-descent parsing, name resolution, bidirectional typing, path linearity,
+`main` signature checking, and 2-step `Kindliad.NanoBend.evalPValFromFar` execution (`21` work on
+Step 1, `8` work on Step 2, `0` cold reads regardless of prior `FarState` history) for every
+`b : State.Book` with `b.HasGenesis`, discharging `Ledger.neverStranded` with zero synthetic shims. -/
 theorem nanoBendVmRuntime_supportsTransferBody (recipient : Hash) (sendAmt : UInt64) :
-    Ledger.SupportsTransferBody (nanoBendVmRuntime (transferFrontend recipient sendAmt))
-      ByteArray.empty recipient sendAmt where
-  body_short := by decide
-  body_loads := fun _ _ => rfl
+    Ledger.SupportsTransferBody (nanoBendVmRuntime nanoBendFrontend)
+      (NanoBend.mkTransferSource recipient sendAmt) recipient sendAmt where
+  body_short := by
+    rw [NanoBend.mkTransferSource_size]
+    decide
+  body_loads := by
+    intro b hb
+    dsimp only [nanoBendVmRuntime, nanoBendFrontend]
+    rw [NanoBend.bytesUpToZero_mkTransferSource,
+        NanoBend.parseTxBodyBytes_mkTransferSource hb]
   step_send := by
-    intro b _ fromA h w far hw
+    intro b hb fromA h w far hw
+    let defs := bookDefs b ++ #[NanoBend.transferParsedDef b.size recipient sendAmt]
+    let mainD := NanoBend.transferParsedDef b.size recipient sendAmt
     obtain ⟨pv, hraw, hwl, hcl, hdec⟩ :=
-      evalPValFromFar_transferMain_step1 recipient fromA sendAmt h w far (by omega)
+      evalPValFromFar_transferMain_step1 defs b.size recipient fromA sendAmt h w far (by omega)
     let callRes := Ledger.allocMainCallArg Ledger.bodyInitStatePVal fromA 0 h Ledger.emptyDataPVal far
-    let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
+    let rep := NanoBend.evalPValFromFar defs mainD callRes.1 w callRes.2
     refine ⟨pv, w - 21, rep.far, by omega, Nat.sub_le _ _, hcl, hdec, ?_⟩
-    dsimp only [nanoBendVmRuntime, transferFrontend]
+    dsimp only [nanoBendVmRuntime, nanoBendFrontend]
+    rw [NanoBend.bytesUpToZero_mkTransferSource,
+        NanoBend.parseTxBodyBytes_mkTransferSource hb]
+    dsimp only [defs, mainD, bookDefs]
     change (match rep.rawOutcome with
       | .val pv => some (pv, rep.rawWorkLeft, rep.far)
       | _ => none) = some (pv, w - 21, rep.far)
     rw [hraw, hwl]
   step_done := by
-    intro b _ fromA h w far hw
+    intro b hb fromA h w far hw
+    let defs := bookDefs b ++ #[NanoBend.transferParsedDef b.size recipient sendAmt]
+    let mainD := NanoBend.transferParsedDef b.size recipient sendAmt
     obtain ⟨pv, hraw, hwl, hcl, hdec⟩ :=
-      evalPValFromFar_transferMain_step2 recipient fromA sendAmt h w far (by omega)
+      evalPValFromFar_transferMain_step2 defs b.size recipient fromA sendAmt h w far (by omega)
     let callRes := Ledger.allocMainCallArg Ledger.afterSendStatPVal fromA 0 h Ledger.emptyDataPVal far
-    let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
+    let rep := NanoBend.evalPValFromFar defs mainD callRes.1 w callRes.2
     refine ⟨pv, w - 8, rep.far, by omega, Nat.sub_le _ _, hcl, hdec, ?_⟩
-    dsimp only [nanoBendVmRuntime, transferFrontend]
+    dsimp only [nanoBendVmRuntime, nanoBendFrontend]
+    rw [NanoBend.bytesUpToZero_mkTransferSource,
+        NanoBend.parseTxBodyBytes_mkTransferSource hb]
+    dsimp only [defs, mainD, bookDefs]
     change (match rep.rawOutcome with
       | .val pv => some (pv, rep.rawWorkLeft, rep.far)
       | _ => none) = some (pv, w - 8, rep.far)
@@ -1355,15 +1357,12 @@ end ForkChoice
 /-! ## §5. End-to-End Vertical Assurance Summary (`kindliad_vertical_stack`) -/
 
 /-- Single bundled theorem witnessing that `kindliad`'s concrete Language (`kindliadLang`),
-NanoBend-backed Ledger (`kindliadLedger (nanoBendVmRuntime fe)`, universally quantified over every
-`fe : SourceFrontend`), Concrete NanoBend AST Transfer Liveness
-(`nanoBendVmRuntime_supportsTransferBody` via the single-program witness `transferFrontend` on the
-`checkDef = true` AST `transferMainDef`), Canonical Header & Full-Block Fork Choice
-(`kindliadForkChoice net` & `kindliadFullForkChoice (nanoBendVmRuntime fe) net`), and 1-second
-$\Delta$-synchronous PoW Backbone threshold simultaneously inhabit all top-level protocol claims.
-(Concrete UTF-8 NanoBend byte parsing—`Cli.cliSourceFrontend` vs. Rust `parser.rs`—is in the
-unverified TCB and exercised end-to-end across the 49 `EVAL` + 8 `TX` vectors of
-`diff_against_lean`.) -/
+Verified UTF-8 NanoBend Frontend (`nanoBendFrontend_wellFormed`), NanoBend-backed Ledger
+(`kindliadLedger (nanoBendVmRuntime fe)`), Concrete UTF-8 NanoBend Transfer Liveness
+(`nanoBendVmRuntime_supportsTransferBody` on `NanoBend.mkTransferSource recipient sendAmt`),
+Canonical Header & Full-Block Fork Choice (`kindliadForkChoice net` &
+`kindliadFullForkChoice (nanoBendVmRuntime fe) net`), and 1-second $\Delta$-synchronous PoW
+Backbone threshold simultaneously inhabit all top-level protocol claims. -/
 theorem kindliad_vertical_stack (fe : SourceFrontend) (net : Chain.NetParams)
     (recipient : Hash) (sendAmt : UInt64)
     (deltaNetMs verifyMs : Nat) (hbudget : deltaNetMs + verifyMs ≤ 150) :
@@ -1375,13 +1374,15 @@ theorem kindliad_vertical_stack (fe : SourceFrontend) (net : Chain.NetParams)
     Lang.Claim.oneCost Lang.kindliadLang ∧
     Lang.Claim.oneArm Lang.kindliadLang ∧
     Lang.Claim.charges Lang.kindliadLang ∧
+    WellFormedFrontend nanoBendFrontend ∧
     Ledger.Claim.lands (Ledger.kindliadLedger (nanoBendVmRuntime fe) net.start net.level) ∧
     Ledger.Claim.senderAuthorized (Ledger.kindliadLedger (nanoBendVmRuntime fe) net.start net.level) ∧
     Ledger.Claim.txConserves (Ledger.kindliadLedger (nanoBendVmRuntime fe) net.start net.level) ∧
     Ledger.Claim.blockMints (Ledger.kindliadLedger (nanoBendVmRuntime fe) net.start net.level) ∧
     Ledger.Claim.rotates (Ledger.kindliadLedger (nanoBendVmRuntime fe) net.start net.level) ∧
     Kindliad.Ledger.SupportsTransferBody
-      (nanoBendVmRuntime (transferFrontend recipient sendAmt)) ByteArray.empty recipient sendAmt ∧
+      (nanoBendVmRuntime nanoBendFrontend) (NanoBend.mkTransferSource recipient sendAmt)
+      recipient sendAmt ∧
     ForkChoice.Claim.mostWork (ForkChoice.kindliadForkChoice net) ∧
     ForkChoice.Claim.agree (ForkChoice.kindliadForkChoice net) ∧
     ForkChoice.Claim.stable (ForkChoice.kindliadForkChoice net) ∧
@@ -1400,6 +1401,7 @@ theorem kindliad_vertical_stack (fe : SourceFrontend) (net : Chain.NetParams)
    Lang.kindliadLang_oneCost,
    Lang.kindliadLang_oneArm,
    Lang.kindliadLang_charges,
+   nanoBendFrontend_wellFormed,
    Ledger.kindliadLedger_lands (nanoBendVmRuntime fe) net.start net.level,
    Ledger.kindliadLedger_senderAuthorized (nanoBendVmRuntime fe) net.start net.level,
    Ledger.kindliadLedger_txConserves (nanoBendVmRuntime fe) net.start net.level,
