@@ -161,14 +161,73 @@ entirely (`H2`).
    Commit `0c00c77` evicts duplicate ports on a single `/32` IP, explicitly leaving **64 distinct
    IPs in a single `/24` or `/16` cloud subnet** able to hold 100% of peer slots (`H4`), and uses a
    never-rotating secret for address tokens.
-5. **Monolithic Unverified C Attack Surface (`die()` Crashes & Global Mutable Tables):**
+5. **Monolithic Unverified C Attack Surface (`die()` / `machine_die()` Crashes & Global Mutable Tables):**
    Parsing untrusted P2P frames, equi-recursive union-find tables (`SAME`, `TYPES`), W^X JIT buffers,
-   and `mmap` stores in ~9,300 lines of global-state C means any bounds slip or resource exhaustion
-   calls `die()` / `SIGSEGV`—halting validator processes outright instead of returning deterministic
-   consensus verdicts (as reflected in the dozens of open C buffer/journal/state bug reports on
-   upstream `kindelia/kindelia`).
+   and `mmap` stores in ~9,300 lines of global-state C means any bounds slip or codegen invariant check
+   calls `die()` / `machine_die()` (e.g., `clang/nanobend.c:2105` `"a jump past its reach"` and
+   `clang/nanobend.c:3364` `"an instruction's code is too long"` in `de3402c`/`83e0592`)—terminating
+   validator processes outright with `exit(1)` instead of returning deterministic transaction failure
+   verdicts.
 6. **Header-Minimal Light-Client Blindness (`SPEC.md` §1 Principle 7 & §9):**
    Omitting all state and receipt commitments from the 112-byte header forces every light client,
    wallet, and bridge to replay every block from genesis to authenticate a balance—even though
    committing **parent block `h - 1`'s** `post_state_root` would add **zero** Merkle latency to
    block `h`'s mining critical path!
+
+---
+
+## 5. Post-Quantum Rollup, Verifiable-Compute & Surface-Language Design Traps
+
+Kindelia explicitly caps base-layer throughput at **12–14 payments/s** (`PAPER.md` §1.5, `1,024`-byte
+WOTS signatures inside `BLOCK_SIZE = 2^14 = 16,384` B blocks) on the premise that `2^28` work/s of
+on-chain `NanoBend` compute can verify higher-layer protocols and post-quantum rollups. Analyzing
+the frozen `SPEC.md` envelope against late-2026 post-quantum SNARKs exposes four compounding traps:
+
+1. **`16 KiB` Block Ceiling + Zero Binary Calldata (`2.50×` UTF-8 Expansion = `5.91 KiB` Raw/Block):**
+   `Tx` has **no raw binary calldata field**: `tx.body` is parsed strictly as UTF-8 `NanoBend` source
+   text (`SPEC.md` §7 L363). Encoding binary proof words as `(0x0123456789abcdef,...)` tuple literals
+   expands every `8`-byte `U64` into **`20` ASCII bytes (`2.50×`)**. Subtracting `1,128` B of header
+   and signature from `BLOCK_SIZE = 16,384` B leaves **`6,056` raw binary bytes (`5.91 KiB`) per
+   transaction / per 1-second block**—meaning **not a single post-quantum hash-based SNARK proof**
+   (`34–70 KiB` for high-blowup `WHIR`, `105–285 KiB` for `Ligerito` / `leanVM`, `~600 KiB` for
+   `Magnetar`) fits in one transaction or block! Worse, buffering proof words across transactions in
+   contract `stat : Data` charges an unrefundable `16` B of `tx.size` per `U64` cell (`2×` bloat),
+   forcing rollups into multi-transaction **Stateless Octopus Query-Streaming** (committing the
+   algebraic transcript + challenge seed in `~18` state cells in Tx 1, then streaming Merkle query
+   batches statelessly across `6–48` subsequent blocks). Adding a raw binary `data : Bytes` field to
+   `Tx` eliminates the `2.50×` text expansion immediately.
+2. **Two-Sided Algebraic Trap: Wrapping `U64` + `SHA3-256` Without Carryless Multiply (`clmul`):**
+   Freezing `SHA3-256` alongside carry-propagating wrapping `U64` (`+`, `*`, `*^`, `/`, `%`)—with
+   **no hardware carryless multiply (`PMULL` / `PCLMULQDQ`) opcode**—penalizes *both* halves of
+   every post-quantum proving stack:
+   - **Prime-field provers** (`Goldilocks` $2^{64}-2^{32}+1$, `KoalaBear` $2^{31}-2^{24}+1$) verify
+     cheaply on L1 via `NanoBend`'s 1-work `[x * y]` and `[x *^ y]` (`~60–90` work per 128-bit
+     extension multiplication; **`1.85M–5.8M` total L1 work** = `0.7%–2.2%` of a block for `WHIR`),
+     **yet suffer a `35×–114×` prover penalty on `SHA3-256`** (`~7.6K` Keccak/s on CPU vs. `869K`/s
+     in binary-field GKR) and a **`50×–400×` carry/limb lookup penalty** proving wrapping `U64`
+     arithmetic (including `/` and `%`, even though total Ki supply `< 2^51` never overflows a
+     64-bit prime field!).
+   - **Binary-tower provers** ($\mathbb{F}_{2^{64}} / \mathbb{F}_{2^{128}}$, e.g. `leanVM` GKR at
+     `869K` Keccak/s or `BinarySpartan` at `287K` Keccak/s) prove `Keccak-f[1600]` natively, **yet
+     hit an `11×–80×` L1 verification wall in `NanoBend`**: without `clmul`, even 4-way residue-class
+     bit-sliced `clmul` + `reverse_bits64` costs **`~1,000` work per $\mathbb{F}_{2^{128}}$
+     multiplication** (`~112M` work = **`41.7%` of an entire block** for one `leanVM` proof, forcing
+     an outer Goldilocks `WHIR` compression layer!). Adding two 1-work total opcodes (`*~` `clmul`
+     low, `*^~` `clmulHi`—`< 1 ns` in silicon, faster than `/`) cuts $\mathbb{F}_{2^{128}}$ L1
+     verification work by **`28×`**.
+3. **`SHA3-256`'s 136-Byte Sponge Rate Wastes 53% of Every 2-to-1 Merkle Node:**
+   Every internal node of a Merkle / `WHIR` / `FRI` / `Ligerito` tree hashes two 32-byte digests
+   (`64` B), yet `SHA3-256` runs a full 24-round, 200-byte `Keccak-f[1600]` (`38,400` AND gates) at
+   a `136`-byte rate—discarding `72` bytes (`53%`) of sponge capacity on every node (whereas 64-byte
+   `BLAKE3` uses `~14,000` ANDs at `3×` higher BinarySpartan throughput, or 12-round `TurboSHAKE`
+   halves rounds at a `168`-byte rate), while 1,000 L1-style 4,080-step WOTS signatures require
+   `4.08M` sequential Keccak permutations to aggregate in-circuit.
+4. **Unbuilt `Bend → NanoBend` Surface Pipeline & Bit-Tag Layout Fragility (`PAPER.md` §5 L484):**
+   `NanoBend` has no algebraic datatype declarations, named constructors, records, or `do`-notation:
+   contracts are hand-written over raw binary `-`/`+` sum bit-trees (`++-(addr, (coin, argm))`),
+   explicit `λ+`/`λ-` linearity annotations, and manually defunctionalized `IO S` state machines,
+   while `PAPER.md` (`L484`) notes that *"the Bend-to-NanoBend compilation pipeline [is] not built
+   yet."* Beyond human error risk, constructor tree topology directly alters consensus metering: a
+   right-nested $K$-variant sum (`+...+-$`) costs $O(K)$ match work and spills past NanoBend's
+   20-sign zero-cell packing threshold (`Value.lean`) at $K > 20$, whereas balanced binary tag trees
+   stay at $O(\log K)$ work and `0` tag cells up to $2^{20}$ variants.
