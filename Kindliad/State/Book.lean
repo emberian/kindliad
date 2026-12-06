@@ -356,6 +356,20 @@ def genesis : Book where
 
 def size (b : Book) : Nat := b.entries.size
 
+/-- Whether `b` holds the three Genesis nominal types `@0 Hash`, `@1 Data`, `@2 Actn` (`SPEC.md` §5). -/
+def HasGenesis (b : Book) : Prop :=
+  b.entries[0]? = some (.ty genesisHashTy 0) ∧
+  b.entries[1]? = some (.ty genesisDataTy 0) ∧
+  b.entries[2]? = some (.ty genesisActnTy 0)
+
+theorem HasGenesis.genesis : HasGenesis Book.genesis :=
+  ⟨rfl, rfl, rfl⟩
+
+theorem HasGenesis.size_ge_three {b : Book} (h : HasGenesis b) : 3 ≤ b.entries.size := by
+  obtain ⟨_, _, h2⟩ := h
+  obtain ⟨h2lt, _⟩ := Array.getElem?_eq_some_iff.mp h2
+  omega
+
 def mark (b : Book) : BookMark :=
   ⟨b.entries.size, b.files.size⟩
 
@@ -385,6 +399,20 @@ def appendFile (b : Book) (byteLen typeMarks : Nat) (termBookDeps : List Nat)
     }
     { entries := b.entries ++ mapped.toArray
       files := b.files.push f }
+
+theorem HasGenesis.appendFile {b : Book} (h : HasGenesis b)
+    (byteLen typeMarks : Nat) (deps : List Nat) (newEntries : List (Sum NanoBend.Ty NanoBend.Def)) :
+    HasGenesis (b.appendFile byteLen typeMarks deps newEntries) := by
+  unfold Book.appendFile
+  split
+  · exact h
+  · have hsz := h.size_ge_three
+    obtain ⟨h0, h1, h2⟩ := h
+    dsimp only [HasGenesis]
+    rw [Array.getElem?_append_left (by omega),
+        Array.getElem?_append_left (by omega),
+        Array.getElem?_append_left (by omega)]
+    exact ⟨h0, h1, h2⟩
 
 @[simp] theorem rollback_mark (b : Book) : b.rollback b.mark = b := by
   cases b with

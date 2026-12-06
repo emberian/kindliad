@@ -756,11 +756,11 @@ theorem nanoBendVmRuntime_supportsTransferBody (recipient : Hash) (sendAmt : UIn
     Ledger.SupportsTransferBody (nanoBendVmRuntime (transferFrontend recipient sendAmt))
       ByteArray.empty recipient sendAmt where
   body_short := by decide
-  body_loads := fun _ => rfl
+  body_loads := fun _ _ => rfl
   step_send := by
-    intro b fromA h w far hw
+    intro b _ fromA h w far hw
     obtain ⟨pv, hraw, hwl, hcl, hdec⟩ :=
-      evalPValFromFar_transferMain_step1 recipient fromA sendAmt h w far hw
+      evalPValFromFar_transferMain_step1 recipient fromA sendAmt h w far (by omega)
     let callRes := Ledger.allocMainCallArg Ledger.bodyInitStatePVal fromA 0 h Ledger.emptyDataPVal far
     let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
     refine ⟨pv, w - 21, rep.far, by omega, Nat.sub_le _ _, hcl, hdec, ?_⟩
@@ -770,9 +770,9 @@ theorem nanoBendVmRuntime_supportsTransferBody (recipient : Hash) (sendAmt : UIn
       | _ => none) = some (pv, w - 21, rep.far)
     rw [hraw, hwl]
   step_done := by
-    intro b fromA h w far hw
+    intro b _ fromA h w far hw
     obtain ⟨pv, hraw, hwl, hcl, hdec⟩ :=
-      evalPValFromFar_transferMain_step2 recipient fromA sendAmt h w far hw
+      evalPValFromFar_transferMain_step2 recipient fromA sendAmt h w far (by omega)
     let callRes := Ledger.allocMainCallArg Ledger.afterSendStatPVal fromA 0 h Ledger.emptyDataPVal far
     let rep := NanoBend.evalPValFromFar #[] (transferMainDef recipient sendAmt) callRes.1 w callRes.2
     refine ⟨pv, w - 8, rep.far, by omega, Nat.sub_le _ _, hcl, hdec, ?_⟩

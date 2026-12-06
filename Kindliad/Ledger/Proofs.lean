@@ -2669,15 +2669,15 @@ def afterSendStatPVal : State.PVal :=
 structure SupportsTransferBody (rt : VmRuntime) (transferBody : ByteArray)
     (recipient : Hash) (sendAmt : UInt64) : Prop where
   body_short : transferBody.size ≤ 256
-  body_loads : ∀ b, rt.checkTxBody b (State.bytesUpToZero transferBody) = some []
-  step_send  : ∀ b fromA h w far, 32 ≤ w →
+  body_loads : ∀ b, b.HasGenesis → rt.checkTxBody b (State.bytesUpToZero transferBody) = some []
+  step_send  : ∀ b, b.HasGenesis → ∀ fromA h w far, 64 ≤ w →
     let (arg, farIn) := allocMainCallArg bodyInitStatePVal fromA 0 h emptyDataPVal far
-    ∃ pvOut w' far', w - 32 ≤ w' ∧ w' ≤ w ∧ far'.coldLeft = far.coldLeft ∧
+    ∃ pvOut w' far', w - 64 ≤ w' ∧ w' ≤ w ∧ far'.coldLeft = far.coldLeft ∧
       decodeIoActn? pvOut = some (.exec (.send recipient sendAmt []) afterSendStatPVal) ∧
       rt.runTxBody b transferBody arg w farIn = some (pvOut, w', far')
-  step_done  : ∀ b fromA h w far, 32 ≤ w →
+  step_done  : ∀ b, b.HasGenesis → ∀ fromA h w far, 64 ≤ w →
     let (arg, farIn) := allocMainCallArg afterSendStatPVal fromA 0 h emptyDataPVal far
-    ∃ pvOut w' far', w - 32 ≤ w' ∧ w' ≤ w ∧ far'.coldLeft = far.coldLeft ∧
+    ∃ pvOut w' far', w - 64 ≤ w' ∧ w' ≤ w ∧ far'.coldLeft = far.coldLeft ∧
       decodeIoActn? pvOut = some (.done afterSendStatPVal []) ∧
       rt.runTxBody b transferBody arg w farIn = some (pvOut, w', far')
 
@@ -2719,14 +2719,14 @@ theorem standardTransferRuntime_supports (recipient : Hash) (sendAmt : UInt64) :
     SupportsTransferBody (standardTransferRuntime recipient sendAmt) ByteArray.empty
       recipient sendAmt where
   body_short := by decide
-  body_loads := fun _ => rfl
-  step_send := fun _ fromA h w far hw =>
+  body_loads := fun _ _ => rfl
+  step_send := fun _ _ fromA h w far hw =>
     ⟨encodeIoPVal (.exec (.send recipient sendAmt []) afterSendStatPVal), w - 16,
       (allocMainCallArg bodyInitStatePVal fromA 0 h emptyDataPVal far).2,
       by omega, Nat.sub_le _ _, rfl, decodeIoActn?_encodeIoPVal _,
       by have hw16 : 16 ≤ w := by omega
          simp [standardTransferRuntime, hw16, allocMainCallArg, bodyInitStatePVal]⟩
-  step_done := fun _ fromA h w far hw =>
+  step_done := fun _ _ fromA h w far hw =>
     ⟨encodeIoPVal (.done afterSendStatPVal []), w - 16,
       (allocMainCallArg afterSendStatPVal fromA 0 h emptyDataPVal far).2,
       by omega, Nat.sub_le _ _, rfl, decodeIoActn?_encodeIoPVal _,
@@ -2758,7 +2758,8 @@ transaction `tx` (`tx.work ≤ 2^28`, `tx.size ≤ 2^14` with just `14` cells of
 succeeds (`out.bodyOk = true`), rotates `fromAddr`'s key to `nextKey`, and transfers `sendAmt` to
 `recipient`! -/
 theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
-    {s : LedgerState} (hinv : LedgerInv s) (hsupply : sumCoin s < UInt64.size)
+    {s : LedgerState} (hinv : LedgerInv s) (hbook : s.book.HasGenesis)
+    (hsupply : sumCoin s < UInt64.size)
     {fromAddr : Hash} {secret : Hash} {coin : UInt64}
     (hfrom : s.map.get fromAddr = some (.account (Crypto.pubkeySha3 secret) coin))
     {fees sendAmt : UInt64} (hfees : fees ≤ coin) (hamt : sendAmt ≤ coin - fees)
@@ -2835,7 +2836,7 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     have : tx.body = transferBody := rfl
     rw [this]; omega
   have hchk : rt.checkTxBody s.book (State.bytesUpToZero tx.body) = some [] :=
-    hbody.body_loads s.book
+    hbody.body_loads s.book hbook
   have hreach0 : s.book.reachEntries [] [] = (0, []) := reachEntries_nil s.book
   let hU64 := UInt64.ofNat height
   let initSt : Step2State := {
@@ -2853,10 +2854,10 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     trace      := []
   }
   -- Call 1
-  have hw1_ge : 32 ≤ tx.work.toNat - 0 - (workCall + 0 * workNode) := by
+  have hw1_ge : 64 ≤ tx.work.toNat - 0 - (workCall + 0 * workNode) := by
     rw [htx_work_nat]; decide
   obtain ⟨pvSend, wAfter1, farAfter1, hwA1_lo, hwA1_hi, hcl1, hdec1_actn, hrun1⟩ :=
-    hbody.step_send s.book fromAddr hU64 (tx.work.toNat - 0 - (workCall + 0 * workNode)) initSt.far hw1_ge
+    hbody.step_send s.book hbook fromAddr hU64 (tx.work.toNat - 0 - (workCall + 0 * workNode)) initSt.far hw1_ge
   have hex_argmP1 : ∃ argmP : State.PVal,
       decodeIoStep? pvSend =
         some (.exec (.send recipient sendAmt [] argmP) afterSendStatPVal) := by
@@ -2886,7 +2887,7 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     rw [htf, htb]
     dsimp only [initSt, allocMainCallArg, allocHashFresh] at hrun1 ⊢
     rw [hrun1]
-  have hwA1_val_lo : 1047520 ≤ wAfter1 := by
+  have hwA1_val_lo : 1047488 ≤ wAfter1 := by
     rw [htx_work_nat] at hwA1_lo
     have : workCall = 1024 := rfl
     omega
@@ -3017,12 +3018,12 @@ theorem neverStranded {rt : VmRuntime} {start level : UInt64} (height : Nat)
     dsimp only [st1]
     simp only [workCall, workNode, workSend]
     omega
-  have hw2_ge : 32 ≤ st1.work - (workCall + st1.metNodes * workNode) := by
+  have hw2_ge : 64 ≤ st1.work - (workCall + st1.metNodes * workNode) := by
     dsimp only [st1]
     simp only [workCall, workNode, workSend]
     omega
   obtain ⟨pvDone, wAfter2, farAfter2, hwA2_lo, hwA2_hi, hcl2, hdec2_actn, hrun2⟩ :=
-    hbody.step_done s.book fromAddr hU64 (st1.work - (workCall + st1.metNodes * workNode)) st1.far hw2_ge
+    hbody.step_done s.book hbook fromAddr hU64 (st1.work - (workCall + st1.metNodes * workNode)) st1.far hw2_ge
   have hex_retrP2 : ∃ retrP : State.PVal,
       decodeIoStep? pvDone = some (.done afterSendStatPVal [] retrP) := by
     have hmap := (decodeIoStep?_map_toIoActn pvDone).trans hdec2_actn
