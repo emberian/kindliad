@@ -1,0 +1,5 @@
+name = "kindliad"
+defaultTargets = ["Kindliad"]
+
+[[lean_lib]]
+name = "Kindliad"

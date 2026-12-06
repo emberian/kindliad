@@ -1,0 +1,36 @@
+import Kindliad.Bytes
+import Kindliad.Crypto.Sha3
+import Kindliad.Crypto.Winternitz
+import Kindliad.State.Value
+import Kindliad.State.Trie
+import Kindliad.State.Book
+import Kindliad.NanoBend.Syntax
+import Kindliad.NanoBend.TypeEq
+import Kindliad.NanoBend.Check
+import Kindliad.NanoBend.Eval
+import Kindliad.NanoBend.Proofs
+import Kindliad.Ledger.Action
+import Kindliad.Ledger.Apply
+import Kindliad.Ledger.Proofs
+import Kindliad.Chain.Difficulty
+import Kindliad.Chain.ForkChoice
+import Kindliad.Chain.Backbone
+import Kindliad.Extensions.Receipt
+import Kindliad.Extensions.CoIntent
+import Kindliad.Machine.CostedIsa
+import Kindliad.Machine.JitSpec
+import Kindliad.Spec.Top
+
+/-!
+# Kindliad
+
+Root umbrella module importing every layer of `kindliad`'s Lean 4.36 formalization:
+- `Kindliad.Bytes` & `Kindliad.Crypto.{Sha3,Winternitz}`
+- `Kindliad.State.{Value,Trie,Book}`
+- `Kindliad.NanoBend.{Syntax,TypeEq,Check,Eval,Proofs}`
+- `Kindliad.Ledger.{Action,Apply,Proofs}`
+- `Kindliad.Chain.{Difficulty,ForkChoice,Backbone}`
+- `Kindliad.Extensions.{Receipt,CoIntent}`
+- `Kindliad.Machine.{CostedIsa,JitSpec}`
+- `Kindliad.Spec.Top`
+-/
