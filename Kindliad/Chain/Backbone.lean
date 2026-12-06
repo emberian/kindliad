@@ -25,11 +25,17 @@ instantiated at Kindelia's 1-second block target (`SPEC.md` §2, §9, §11, and 
    Models effective propagation + verification delay $\Delta_{\text{eff}} = \Delta_{\text{net}} + T_{\text{verify}}$
    under the tight Dembo et al. (CCS 2020) inequality $\beta (1 + \alpha \lambda \Delta_{\text{eff}}) < \alpha$:
    - `kindelia_1s_threshold_holds`: at $\alpha = 54\%$, $\beta = 46\%$, $\Delta_{\text{eff}} \le 150\text{ ms}$
-     (verified 1-pass JIT), the Nakamoto security inequality holds for all $\Delta_{\text{net}} + T_{\text{verify}} \le 150\text{ ms}$;
+     (1-pass native JIT), the Nakamoto security inequality holds for all $\Delta_{\text{net}} + T_{\text{verify}} \le 150\text{ ms}$;
    - `gap23_stall_breaks_46_threshold`: when $T_{\text{verify}} \ge 3400\text{ ms}$ (Kindelia `SPEC.md`
      Gap 23 unpriced I-cache block!), even a $25\%$ adversary ($\beta = 25\%, \alpha = 75\%$) — and a
      fortiori $46\%$ — violates $\beta (1 + \alpha \lambda \Delta_{\text{eff}}) < \alpha$ even at $\Delta_{\text{net}} = 0$!
 4. **Negative Floors**: `emptyExec_fails_growth` and `adversarialExec_fails_quality`.
+
+**Model Scope.** `DeltaTreeExec` (`§2–§7`) proves deterministic $\Delta$-synchronous Nakamoto
+Backbone combinatorics (`TypicalExecution → ChainGrowth / ChainQuality / CommonPrefix`) in the
+standard constant-difficulty height-chain model (`c.length`). Variable-difficulty ASERT cumulative-work
+(`cumWork`) fork-choice properties (`mostWork`, `agree`, `monotone`, `stable`) are proved separately
+in `Kindliad.Chain.ForkChoice` and lifted to full-block chains in `Kindliad.Spec.Top`.
 -/
 
 namespace Kindliad.Chain
