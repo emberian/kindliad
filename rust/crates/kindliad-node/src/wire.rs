@@ -1,8 +1,74 @@
 //! Exact wire codecs for Kindelia `Tx`, `Block`, `Head`, and `SPEC.md` section 10 UDP packets.
 
 use kindliad_sha3::{
-    grind_tx_salt, hash_sum, hash_with, sha3_256, sign_make, sign_open, Hash, Sign, SIGN_SUM,
+    grind_tx_salt, hash_from, hash_sum, hash_with, keccak_f1600_scalar, sha3_256, sign_make,
+    sign_open, Hash, Sign, SHA3_256_RATE, SIGN_SUM,
 };
+
+/// Zero-allocation stack FIPS-202 SHA3-256 streaming sponge.
+#[derive(Clone)]
+pub struct Sha3Hasher {
+    state: [u64; 25],
+    buf: [u8; SHA3_256_RATE],
+    pos: usize,
+}
+
+impl Default for Sha3Hasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha3Hasher {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            state: [0u64; 25],
+            buf: [0u8; SHA3_256_RATE],
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn absorb_block(state: &mut [u64; 25], block: &[u8]) {
+        for i in 0..17 {
+            state[i] ^= u64::from_le_bytes(block[8 * i..8 * i + 8].try_into().unwrap());
+        }
+        keccak_f1600_scalar(state);
+    }
+
+    #[inline]
+    pub fn update(&mut self, mut data: &[u8]) {
+        if self.pos > 0 {
+            let take = (SHA3_256_RATE - self.pos).min(data.len());
+            self.buf[self.pos..self.pos + take].copy_from_slice(&data[..take]);
+            self.pos += take;
+            data = &data[take..];
+            if self.pos == SHA3_256_RATE {
+                Self::absorb_block(&mut self.state, &self.buf);
+                self.pos = 0;
+            }
+        }
+        while data.len() >= SHA3_256_RATE {
+            Self::absorb_block(&mut self.state, &data[..SHA3_256_RATE]);
+            data = &data[SHA3_256_RATE..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.pos = data.len();
+        }
+    }
+
+    #[inline]
+    pub fn finalize(mut self) -> Hash {
+        self.buf[self.pos..].fill(0);
+        self.buf[self.pos] ^= 0x06;
+        self.buf[SHA3_256_RATE - 1] ^= 0x80;
+        Self::absorb_block(&mut self.state, &self.buf);
+        hash_from(&[self.state[0], self.state[1], self.state[2], self.state[3]])
+    }
+}
 
 /// Bytes of an empty-bodied transaction (`32 + 32 + 5*8 + 1024 = 1128`).
 pub const TX_BYTES: u64 = 1128;
@@ -58,6 +124,18 @@ impl Tx {
         TX_BYTES.saturating_add(self.body.len() as u64)
     }
 
+    #[inline]
+    fn update_head_hasher(&self, h: &mut Sha3Hasher) {
+        h.update(&self.from);
+        h.update(&self.next);
+        h.update(&self.fees.to_le_bytes());
+        h.update(&self.work.to_le_bytes());
+        h.update(&self.size.to_le_bytes());
+        h.update(&self.salt.to_le_bytes());
+        h.update(&(self.body.len() as u64).to_le_bytes());
+        h.update(&self.body);
+    }
+
     /// Encode all fields before `sign`.
     pub fn push_head(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.from);
@@ -79,8 +157,8 @@ impl Tx {
         out
     }
 
-    /// Decode a transaction from a reader slice, advancing `pos`.
-    pub fn decode_from(data: &[u8], pos: &mut usize) -> Option<(Self, Hash)> {
+    #[inline]
+    fn decode_from_inner(data: &[u8], pos: &mut usize, with_hash: bool) -> Option<(Self, Hash)> {
         if *pos > data.len() {
             return None;
         }
@@ -99,7 +177,11 @@ impl Tx {
         let mut sign = [0u8; 1024];
         sign.copy_from_slice(&data[body_end..tx_end]);
         *pos = tx_end;
-        let hash = sha3_256(&data[start..tx_end]);
+        let hash = if with_hash {
+            sha3_256(&data[start..tx_end])
+        } else {
+            [0u8; 32]
+        };
         Some((
             Self {
                 from,
@@ -115,6 +197,16 @@ impl Tx {
         ))
     }
 
+    /// Decode a transaction from a reader slice, advancing `pos`.
+    pub fn decode_from(data: &[u8], pos: &mut usize) -> Option<(Self, Hash)> {
+        Self::decode_from_inner(data, pos, true)
+    }
+
+    /// Decode a transaction from a reader slice without computing `sha3_256` over wire bytes.
+    pub fn decode_from_no_hash(data: &[u8], pos: &mut usize) -> Option<Self> {
+        Self::decode_from_inner(data, pos, false).map(|(tx, _)| tx)
+    }
+
     pub fn decode_exact(data: &[u8]) -> Option<(Self, Hash)> {
         let mut pos = 0;
         let res = Self::decode_from(data, &mut pos)?;
@@ -125,31 +217,33 @@ impl Tx {
         }
     }
 
-    /// Transaction name: `H(wire_bytes)`.
+    /// Transaction name: `H(wire_bytes)` (zero heap allocations).
     pub fn hash(&self) -> Hash {
-        sha3_256(&self.encode())
+        let mut h = Sha3Hasher::new();
+        self.update_head_hasher(&mut h);
+        h.update(&self.sign);
+        h.finalize()
     }
 
-    /// Network-bound signing digest: `H(start 8 | level 8 | head_before_sign)`.
+    /// Network-bound signing digest: `H(start 8 | level 8 | head_before_sign)` (zero heap allocations).
     pub fn digest(&self, start: u64, level: u32) -> Hash {
-        let mut buf = Vec::with_capacity(120usize.saturating_add(self.body.len()));
-        buf.extend_from_slice(&start.to_le_bytes());
-        buf.extend_from_slice(&(level as u64).to_le_bytes());
-        self.push_head(&mut buf);
-        sha3_256(&buf)
+        let mut h = Sha3Hasher::new();
+        h.update(&start.to_le_bytes());
+        h.update(&(level as u64).to_le_bytes());
+        self.update_head_hasher(&mut h);
+        h.finalize()
     }
 
     /// Grind `salt` (8-way SIMD) until `hash_sum(digest) == 4080`, then sign with `secret` (32-chain SIMD).
     pub fn sign_with(&mut self, start: u64, level: u32, secret: Hash) -> Hash {
-        let mut prefix = Vec::with_capacity(104);
-        prefix.extend_from_slice(&start.to_le_bytes());
-        prefix.extend_from_slice(&(level as u64).to_le_bytes());
-        prefix.extend_from_slice(&self.from);
-        prefix.extend_from_slice(&self.next);
-        prefix.extend_from_slice(&self.fees.to_le_bytes());
-        prefix.extend_from_slice(&self.work.to_le_bytes());
-        prefix.extend_from_slice(&self.size.to_le_bytes());
-        debug_assert_eq!(prefix.len(), 104);
+        let mut prefix = [0u8; 104];
+        prefix[0..8].copy_from_slice(&start.to_le_bytes());
+        prefix[8..16].copy_from_slice(&(level as u64).to_le_bytes());
+        prefix[16..48].copy_from_slice(&self.from);
+        prefix[48..80].copy_from_slice(&self.next);
+        prefix[80..88].copy_from_slice(&self.fees.to_le_bytes());
+        prefix[88..96].copy_from_slice(&self.work.to_le_bytes());
+        prefix[96..104].copy_from_slice(&self.size.to_le_bytes());
 
         let mut suffix = Vec::with_capacity(8usize.saturating_add(self.body.len()));
         suffix.extend_from_slice(&(self.body.len() as u64).to_le_bytes());
@@ -213,6 +307,42 @@ impl Head {
         })
     }
 
+    /// Extract `Head` directly from raw wire block bytes (`raw[0..80]` + `sha3_256(&raw[80..])`)
+    /// with zero heap allocations and zero `Tx` decoding, checking static wire length and `count`
+    /// bounds upfront so invalid-PoW/duplicate/orphan blocks never allocate `Vec<Tx>`.
+    pub fn from_raw_block(raw: &[u8]) -> Option<Self> {
+        if raw.len() < BLOCK_BYTES as usize || raw.len() > (BLOCK_BYTES + BLOCK_SIZE) as usize {
+            return None;
+        }
+        let count = u64::from_le_bytes(raw[80..88].try_into().ok()?);
+        if count > BLOCK_SIZE / TX_BYTES {
+            return None;
+        }
+        let count_usize = usize::try_from(count).ok()?;
+        let rem = raw.len() - 88;
+        if count_usize == 0 {
+            if rem != 0 {
+                return None;
+            }
+        } else if count_usize > rem / (TX_BYTES as usize) {
+            return None;
+        }
+        let mut prev = [0u8; 32];
+        let mut mine = [0u8; 32];
+        prev.copy_from_slice(&raw[0..32]);
+        let time = u64::from_le_bytes(raw[32..40].try_into().ok()?);
+        let nonc = u64::from_le_bytes(raw[40..48].try_into().ok()?);
+        mine.copy_from_slice(&raw[48..80]);
+        let pack = sha3_256(&raw[80..]);
+        Some(Self {
+            prev,
+            time,
+            nonc,
+            mine,
+            pack,
+        })
+    }
+
     /// `H(prev 32 | time 8 | mine 32 | pack 32)` (104 bytes).
     pub fn core_hash(&self) -> Hash {
         let mut seed = [0u8; HEAD_BYTES - 8];
@@ -255,8 +385,18 @@ impl Block {
         out
     }
 
-    /// Decode and validate structural limits (matching `block.c` `block_read`).
+    /// Decode and validate structural limits (matching `block.c` `block_read`) without hashing Txs.
     pub fn decode(data: &[u8]) -> Option<Self> {
+        Self::decode_inner(data, false).map(|(b, _)| b)
+    }
+
+    /// Decode and validate structural limits while simultaneously returning each transaction's
+    /// wire `sha3_256` hash directly from `data` (zero re-encoding).
+    pub fn decode_with_tx_hashes(data: &[u8]) -> Option<(Self, Vec<Hash>)> {
+        Self::decode_inner(data, true)
+    }
+
+    fn decode_inner(data: &[u8], with_hashes: bool) -> Option<(Self, Vec<Hash>)> {
         if data.len() < BLOCK_BYTES as usize || data.len() > (BLOCK_BYTES + BLOCK_SIZE) as usize {
             return None;
         }
@@ -274,34 +414,51 @@ impl Block {
         if count_usize > max_by_remaining {
             return None;
         }
-        let mut txns = Vec::with_capacity(count_usize.min(max_by_remaining));
+        let cap = count_usize.min(max_by_remaining);
+        let mut txns = Vec::with_capacity(cap);
+        let mut hashes = if with_hashes {
+            Vec::with_capacity(cap)
+        } else {
+            Vec::new()
+        };
         let mut sum_work = 0u64;
         let mut sum_size = 0u64;
         for _ in 0..count_usize {
-            let (tx, _) = Tx::decode_from(data, &mut pos)?;
+            let (tx, h) = Tx::decode_from_inner(data, &mut pos, with_hashes)?;
             if tx.work > BLOCK_WORK || tx.size > BLOCK_SIZE {
                 return None;
             }
             sum_work = sum_work.checked_add(tx.work)?;
             sum_size = sum_size.checked_add(tx.size)?;
             txns.push(tx);
+            if with_hashes {
+                hashes.push(h);
+            }
         }
         if pos != data.len() || sum_work > BLOCK_WORK || sum_size > BLOCK_SIZE {
             return None;
         }
-        Some(Self {
-            prev,
-            time,
-            nonc,
-            mine,
-            txns,
-        })
+        Some((
+            Self {
+                prev,
+                time,
+                nonc,
+                mine,
+                txns,
+            },
+            hashes,
+        ))
     }
 
-    /// Extract the 112-byte `Head` (`pack = H(count 8 | txns)`).
+    /// Extract the 112-byte `Head` (`pack = H(count 8 | txns)`, zero heap allocations).
     pub fn head(&self) -> Head {
-        let raw = self.encode();
-        let pack = sha3_256(&raw[80..]);
+        let mut h = Sha3Hasher::new();
+        h.update(&(self.txns.len() as u64).to_le_bytes());
+        for tx in &self.txns {
+            tx.update_head_hasher(&mut h);
+            h.update(&tx.sign);
+        }
+        let pack = h.finalize();
         Head {
             prev: self.prev,
             time: self.time,
@@ -377,8 +534,8 @@ impl NetMsg {
         matches!(self, NetMsg::Tx { .. })
     }
 
-    pub fn encode_payload(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    pub fn encode_payload_into(&self, out: &mut Vec<u8>) {
+        out.clear();
         match self {
             NetMsg::Hello {
                 start,
@@ -388,6 +545,7 @@ impl NetMsg {
                 ask,
                 who,
             } => {
+                out.reserve(48);
                 out.extend_from_slice(&start.to_le_bytes());
                 out.extend_from_slice(&level.to_le_bytes());
                 out.extend_from_slice(&mine.to_le_bytes());
@@ -397,12 +555,14 @@ impl NetMsg {
             }
             NetMsg::Tip { hash } => out.extend_from_slice(hash),
             NetMsg::Next { yours, hashes } | NetMsg::Get { yours, hashes } => {
+                out.reserve(8usize.saturating_add(hashes.len().saturating_mul(32)));
                 out.extend_from_slice(&yours.to_le_bytes());
                 for h in hashes {
                     out.extend_from_slice(h);
                 }
             }
             NetMsg::Heads { heads } => {
+                out.reserve(heads.len().saturating_mul(HEAD_BYTES));
                 for h in heads {
                     out.extend_from_slice(&h.encode());
                 }
@@ -415,7 +575,20 @@ impl NetMsg {
             }
             NetMsg::Block { raw } | NetMsg::Tx { raw } => out.extend_from_slice(raw),
         }
+    }
+
+    pub fn encode_payload(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_payload_into(&mut out);
         out
+    }
+
+    pub fn decode_payload_owned(kind: u8, data: Vec<u8>) -> Option<Self> {
+        match kind {
+            b'b' => Some(NetMsg::Block { raw: data }),
+            b't' => Some(NetMsg::Tx { raw: data }),
+            _ => Self::decode_payload(kind, &data),
+        }
     }
 
     pub fn decode_payload(kind: u8, data: &[u8]) -> Option<Self> {
@@ -624,10 +797,13 @@ impl PeerReassembler {
         if slot.have_mask == full_mask {
             let prefix_len = ((count as usize) - 1).checked_mul(CHUNK_MAX)?;
             let total_len = prefix_len.checked_add(slot.last_len)?;
-            let out = slot.data.get(..total_len)?.to_vec();
+            if total_len > slot.data.len() {
+                return None;
+            }
+            slot.data.truncate(total_len);
+            let out = std::mem::take(&mut slot.data);
             slot.count = 0;
             slot.seen_seq = 0;
-            slot.data = Vec::new();
             Some((kind, out))
         } else {
             None

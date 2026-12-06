@@ -6,14 +6,17 @@
 use std::collections::HashSet;
 
 use kindliad_jit::{
-    body_load_bytes, book_load_bytes, eval_function, Book, CompiledJit, Heap, IncrementalJit,
-    LoadedFile, Val, Verdict, FILE_MOST, REACH_BYTE, REACH_WORK, UNIT,
+    body_load_bytes, book_load_bytes, eval_function, val_peel, Book, CompiledJit, Heap,
+    IncrementalJit, LoadedFile, Val, Verdict, FILE_MOST, REACH_BYTE, REACH_WORK, UNIT,
 };
-use kindliad_sha3::{hash_numb, hash_with, sha3_256, Hash, SpecMode};
+use kindliad_sha3::{
+    hash_numb, hash_sum, hash_with, keccak_f1600_scalar, sign_open, Hash, SpecMode, SIGN_SUM,
+};
 
 use crate::state::{
-    check_main_sig, data_val, def_init, def_main, hash_val, state_get, state_put, state_root,
-    state_take, type_body, val_see_hash, Entry, TxReceipt, VmTypes,
+    check_main_sig, data_val, def_init, def_main, entry_digest_user, hash_val, state_get,
+    state_put, state_root, state_take, type_body, val_see_hash, Entry, MerkleArena, TxReceipt,
+    VmTypes, EMPTY_DATA,
 };
 use crate::wire::{block_reward, Block, Tx, BLOCK_SIZE, BLOCK_WORK};
 
@@ -73,9 +76,18 @@ struct ExecCtx<'a> {
     met: u64,
     code_cells: u64,
     calls: Vec<CallFrame>,
+    dirty_set: HashSet<Hash>,
+    dirty_addrs: Vec<Hash>,
 }
 
 impl<'a> ExecCtx<'a> {
+    #[inline]
+    fn mark_dirty(&mut self, addr: Hash) {
+        if self.dirty_set.insert(addr) {
+            self.dirty_addrs.push(addr);
+        }
+    }
+
     fn pay(&mut self, amount: u64) -> Result<(), String> {
         if self.work < amount {
             self.work = 0;
@@ -86,6 +98,12 @@ impl<'a> ExecCtx<'a> {
     }
 
     fn ensure_book_entry_reached(&mut self, entry_id: u32) -> Result<(), String> {
+        let Some(fi) = self.book.file_of_entry(entry_id) else {
+            return Ok(());
+        };
+        if self.reached_files.contains(&fi) {
+            return Ok(());
+        }
         let mut fuel = self.work;
         let newly = CompiledJit::reach_book_files(
             self.book,
@@ -204,28 +222,33 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
-    fn exec_data(&mut self, mut v: Val, price: u64) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        while self.heap.val_side(&mut v, self.vt.data, self.book, &[]) != 0 {
-            self.pay(price)?;
-            let (n, rest) = self.heap.val_open(v);
-            out.extend_from_slice(&n.to_le_bytes());
-            v = rest;
-        }
-        Ok(out)
-    }
-
-    fn exec_defn(&mut self, code: Val) -> ActnOutcome {
+    fn exec_defn(&mut self, mut v: Val) -> ActnOutcome {
         let was = self.book.mark();
         let from = was.defs as u64;
         if let Err(e) = self.pay(REACH_WORK) {
             return ActnOutcome::Fail(e);
         }
-        let bytes = match self.exec_data(code, 8 * REACH_BYTE) {
-            Ok(b) => b,
-            Err(e) => return ActnOutcome::Fail(e),
-        };
-        let numbers = (bytes.len() / 8) as u64;
+        // Cap materialized source bytes once a NUL terminator is seen or `bytes.len() >= FILE_MOST`
+        // (64 KiB instead of up to 4 MiB) while metering `8 * REACH_BYTE` and `numbers` identically.
+        let mut bytes = Vec::new();
+        let mut numbers = 0u64;
+        let mut stop_copy = false;
+        while (v & 1) != 0 {
+            v = val_peel(v);
+            if let Err(e) = self.pay(8 * REACH_BYTE) {
+                return ActnOutcome::Fail(e);
+            }
+            let (n, rest) = self.heap.val_open(v);
+            numbers += 1;
+            if !stop_copy {
+                let wb = n.to_le_bytes();
+                bytes.extend_from_slice(&wb);
+                if wb.contains(&0) || bytes.len() >= FILE_MOST {
+                    stop_copy = true;
+                }
+            }
+            v = rest;
+        }
         let res = book_load_bytes(self.book, &bytes);
         self.code_cells = self
             .code_cells
@@ -293,6 +316,7 @@ impl<'a> ExecCtx<'a> {
             },
             &mut self.met,
         );
+        self.mark_dirty(addr);
         let words = [
             hash_numb(addr, 0),
             hash_numb(addr, 1),
@@ -335,6 +359,7 @@ impl<'a> ExecCtx<'a> {
                 self_entry,
                 &mut self.met,
             );
+            self.mark_dirty(sender_addr);
         } else {
             let c = &mut self.calls[depth - 1];
             if c.coin < coin {
@@ -355,7 +380,8 @@ impl<'a> ExecCtx<'a> {
                     Entry::User { key: addr, coin },
                     &mut self.met,
                 );
-                ActnOutcome::Answer(data_val(self.heap, self.book, self.vt, &[]))
+                self.mark_dirty(addr);
+                ActnOutcome::Answer(EMPTY_DATA)
             }
             Entry::User { key, coin: old_c } => {
                 let Some(new_coin) = old_c.checked_add(coin) else {
@@ -373,7 +399,8 @@ impl<'a> ExecCtx<'a> {
                     },
                     &mut self.met,
                 );
-                ActnOutcome::Answer(data_val(self.heap, self.book, self.vt, &[]))
+                self.mark_dirty(addr);
+                ActnOutcome::Answer(EMPTY_DATA)
             }
             Entry::Cont { coin: old_c, .. } => {
                 let Some(new_coin) = old_c.checked_add(coin) else {
@@ -394,6 +421,7 @@ impl<'a> ExecCtx<'a> {
                 else {
                     unreachable!()
                 };
+                self.mark_dirty(addr);
                 let ret_type = self.book.defs[main as usize].ret_type;
                 self.calls.push(CallFrame {
                     self_addr: addr,
@@ -414,18 +442,29 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
-    fn exec_hash(&mut self, data: Val) -> ActnOutcome {
-        let bytes = match self.exec_data(data, WORK_HASH) {
-            Ok(b) => b,
-            Err(e) => return ActnOutcome::Fail(e),
-        };
-        let h = sha3_256(&bytes);
-        let words = [
-            hash_numb(h, 0),
-            hash_numb(h, 1),
-            hash_numb(h, 2),
-            hash_numb(h, 3),
-        ];
+    fn exec_hash(&mut self, mut v: Val) -> ActnOutcome {
+        // Stream 8-byte `Data` words directly into a stack Keccak-f[1600] sponge
+        // (`SHA3_256_RATE = 136 = 17 * 8`, zero heap allocations, zero byte copies).
+        let mut state = [0u64; 25];
+        let mut lane = 0usize;
+        while (v & 1) != 0 {
+            v = val_peel(v);
+            if let Err(e) = self.pay(WORK_HASH) {
+                return ActnOutcome::Fail(e);
+            }
+            let (n, rest) = self.heap.val_open(v);
+            state[lane] ^= n;
+            lane += 1;
+            if lane == 17 {
+                keccak_f1600_scalar(&mut state);
+                lane = 0;
+            }
+            v = rest;
+        }
+        state[lane] ^= 0x06u64;
+        state[16] ^= 0x80u64 << 56;
+        keccak_f1600_scalar(&mut state);
+        let words = [state[0], state[1], state[2], state[3]];
         ActnOutcome::Answer(data_val(self.heap, self.book, self.vt, &words))
     }
 
@@ -487,6 +526,7 @@ impl<'a> ExecCtx<'a> {
                     },
                     &mut self.met,
                 );
+                self.mark_dirty(done_c.self_addr);
                 retr
             };
             let top_idx = self.calls.len() - 1;
@@ -530,6 +570,45 @@ pub fn tx_apply_with_stats(
     height: u64,
     backend: ExecBackend,
 ) -> Result<(TxReceipt, JitCompileStats), String> {
+    let mut scratch_buf = Vec::new();
+    let mut scratch_stack = Vec::new();
+    tx_apply_internal(
+        book,
+        vt,
+        heap,
+        root,
+        tx,
+        None,
+        None,
+        None,
+        None,
+        &mut scratch_buf,
+        &mut scratch_stack,
+        start,
+        level,
+        height,
+        backend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tx_apply_internal(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    tx: &Tx,
+    precomputed_tx_hash: Option<Hash>,
+    preopened_key: Option<Hash>,
+    known_pre_root: Option<Hash>,
+    mut merkle: Option<(&mut MerkleArena, &mut u32)>,
+    scratch_buf: &mut Vec<u8>,
+    scratch_stack: &mut Vec<(Val, u32)>,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<(TxReceipt, JitCompileStats), String> {
     if tx.work > BLOCK_WORK {
         return Err("transaction work exceeds BLOCK_WORK".to_string());
     }
@@ -546,12 +625,13 @@ pub fn tx_apply_with_stats(
         return Err("transaction run heap capacity exceeded".to_string());
     }
 
-    let tx_hash = tx.hash();
-    let pre_root = state_root(heap, book, vt, *root);
-
     let mut dummy_met = 0u64;
     let from = state_get(heap, book, vt, *root, tx.from, &mut dummy_met);
-    let Entry::User { key: from_key, coin: from_coin } = from else {
+    let Entry::User {
+        key: from_key,
+        coin: from_coin,
+    } = from
+    else {
         return Err("the account cannot pay the fee".to_string());
     };
     if from_coin < tx.fees {
@@ -560,12 +640,28 @@ pub fn tx_apply_with_stats(
     if tx.size < tx.wire_bytes() {
         return Err("size is less than the bytes of the transaction".to_string());
     }
-    if !tx.verify_signed(start, level, from_key) {
+    let sig_valid = match preopened_key {
+        Some(opened) => opened == from_key,
+        None => tx.verify_signed(start, level, from_key),
+    };
+    if !sig_valid {
         return Err("the signature is not of the account's key".to_string());
     }
 
+    // Defer `tx_hash` and `pre_root` until AFTER Step-1 validation succeeds so invalid Txs
+    // never hash wire bytes or walk the state trie.
+    let tx_hash = precomputed_tx_hash.unwrap_or_else(|| tx.hash());
+    let pre_root = if let Some((ref arena, ref mroot)) = merkle {
+        arena.root_hash(**mroot)
+    } else if let Some(r) = known_pre_root {
+        r
+    } else {
+        state_root(heap, book, vt, *root)
+    };
+
     // Charge fee and rotate one-time key (unconditional once valid!)
     let mut paid = *root;
+    let paid_coin = from_coin - tx.fees;
     state_put(
         heap,
         book,
@@ -574,10 +670,13 @@ pub fn tx_apply_with_stats(
         tx.from,
         Entry::User {
             key: tx.next,
-            coin: from_coin - tx.fees,
+            coin: paid_coin,
         },
         &mut dummy_met,
     );
+    if let Some((ref mut arena, ref mut mroot)) = merkle {
+        **mroot = arena.upsert(**mroot, tx.from, entry_digest_user(tx.next, paid_coin));
+    }
     let cells_before = heap.val_keep(&mut paid, vt.map, book, &[]);
     heap.val_lose(*root);
     *root = paid;
@@ -590,6 +689,7 @@ pub fn tx_apply_with_stats(
     let mut next_root = paid;
     let mut body_err: Option<String> = None;
     let mut jit_stats = JitCompileStats::default();
+    let mut committed_dirty: Vec<Hash> = Vec::new();
 
     match body_load_bytes(book, &tx.body) {
         Err(e) => {
@@ -638,7 +738,7 @@ pub fn tx_apply_with_stats(
                                 book,
                                 &loaded_body.body_types,
                             );
-                            let init_argm = data_val(heap, book, vt, &[]);
+                            let init_argm = EMPTY_DATA;
 
                             let mut ctx = ExecCtx {
                                 book,
@@ -665,6 +765,8 @@ pub fn tx_apply_with_stats(
                                     coin: 0,
                                     stat: 0,
                                 }],
+                                dirty_set: HashSet::new(),
+                                dirty_addrs: Vec::new(),
                             };
 
                             let run_res = ctx
@@ -680,8 +782,9 @@ pub fn tx_apply_with_stats(
                                 book_file_compiles: ctx.jit.book_file_compile_count,
                                 total_code_bytes: ctx.jit.total_code_bytes,
                             };
-                            if let Err(e) = run_res {
-                                body_err = Some(e);
+                            match run_res {
+                                Ok(()) => committed_dirty = ctx.dirty_addrs,
+                                Err(e) => body_err = Some(e),
                             }
                         }
                     }
@@ -723,7 +826,28 @@ pub fn tx_apply_with_stats(
         work_left = cold_left;
     }
 
-    let post_root = state_root(heap, book, vt, *root);
+    let post_root = if let Some((arena, mroot)) = merkle {
+        if body_ok {
+            for addr in committed_dirty {
+                let entry = state_get(heap, book, vt, *root, addr, &mut dummy_met);
+                *mroot = arena.upsert_entry(
+                    *mroot,
+                    heap,
+                    book,
+                    addr,
+                    entry,
+                    scratch_buf,
+                    scratch_stack,
+                );
+            }
+        }
+        let h = arena.root_hash(*mroot);
+        debug_assert_eq!(h, state_root(heap, book, vt, *root));
+        h
+    } else {
+        state_root(heap, book, vt, *root)
+    };
+
     Ok((
         TxReceipt {
             tx_hash,
@@ -759,11 +883,64 @@ pub fn block_apply(
     height: u64,
     backend: ExecBackend,
 ) -> Result<Vec<TxReceipt>, String> {
+    block_apply_internal(book, vt, heap, root, None, block, None, start, level, height, backend)
+}
+
+/// Apply `block` while maintaining `Chain`'s incremental persistent `MerkleArena` root in `O(D log N)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn block_apply_merkle(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    merkle: &mut MerkleArena,
+    merkle_root: &mut u32,
+    block: &Block,
+    tx_hashes: Option<&[Hash]>,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<Vec<TxReceipt>, String> {
+    block_apply_internal(
+        book,
+        vt,
+        heap,
+        root,
+        Some((merkle, merkle_root)),
+        block,
+        tx_hashes,
+        start,
+        level,
+        height,
+        backend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_apply_internal(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    mut merkle: Option<(&mut MerkleArena, &mut u32)>,
+    block: &Block,
+    tx_hashes: Option<&[Hash]>,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<Vec<TxReceipt>, String> {
     let mut sum_work = 0u64;
     let mut sum_size = 0u64;
+    let mut total_fees = 0u64;
+    let mut digests = Vec::with_capacity(block.txns.len());
     for tx in &block.txns {
         if tx.work > BLOCK_WORK || tx.size > BLOCK_SIZE || tx.body.len() >= FILE_MOST {
             return Err("transaction exceeds block work or size limit".to_string());
+        }
+        if tx.size < tx.wire_bytes() {
+            return Err("size is less than the bytes of the transaction".to_string());
         }
         sum_work = sum_work
             .checked_add(tx.work)
@@ -773,29 +950,96 @@ pub fn block_apply(
             .checked_add(tx.size)
             .filter(|&s| s <= BLOCK_SIZE)
             .ok_or_else(|| "block total size exceeds BLOCK_SIZE".to_string())?;
+        total_fees = total_fees
+            .checked_add(tx.fees)
+            .ok_or_else(|| "block fee overflow".to_string())?;
+        let digest = tx.digest(start, level);
+        if hash_sum(digest) != SIGN_SUM {
+            return Err("the signature is not of the account's key".to_string());
+        }
+        digests.push(digest);
+    }
+
+    // Verify pure state-independent WOTS `sign_open` in parallel across cores when >= 4 Txs.
+    let mut opened_keys = vec![[0u8; 32]; block.txns.len()];
+    if block.txns.len() >= 4 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(block.txns.len());
+        let chunk_len = block.txns.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut tx_slice = block.txns.as_slice();
+            let mut dig_slice = digests.as_slice();
+            let mut out_slice = opened_keys.as_mut_slice();
+            while !tx_slice.is_empty() {
+                let take = chunk_len.min(tx_slice.len());
+                let (t_head, t_tail) = tx_slice.split_at(take);
+                let (d_head, d_tail) = dig_slice.split_at(take);
+                let (o_head, o_tail) = out_slice.split_at_mut(take);
+                tx_slice = t_tail;
+                dig_slice = d_tail;
+                out_slice = o_tail;
+                s.spawn(move || {
+                    for i in 0..t_head.len() {
+                        o_head[i] = sign_open(&t_head[i].sign, d_head[i]);
+                    }
+                });
+            }
+        });
+    } else {
+        for i in 0..block.txns.len() {
+            opened_keys[i] = sign_open(&block.txns[i].sign, digests[i]);
+        }
     }
 
     let mark = book.mark();
     let past = heap.val_hold(*root);
+    let saved_merkle = merkle
+        .as_ref()
+        .map(|(arena, mroot)| (**mroot, arena.mark()));
     let mut receipts = Vec::with_capacity(block.txns.len());
-    let mut total_fees = 0u64;
+    let mut cur_pre_root: Option<Hash> = None;
+    let mut scratch_buf = Vec::new();
+    let mut scratch_stack = Vec::new();
 
-    for tx in &block.txns {
-        match tx_apply(book, vt, heap, root, tx, start, level, height, backend) {
-            Ok(r) => {
-                let Some(next_fees) = total_fees.checked_add(tx.fees) else {
-                    heap.val_lose(*root);
-                    *root = past;
-                    book.undo(mark);
-                    return Err("block fee overflow".to_string());
-                };
-                total_fees = next_fees;
+    for (idx, tx) in block.txns.iter().enumerate() {
+        let tx_h = tx_hashes.and_then(|hs| hs.get(idx).copied());
+        let res = tx_apply_internal(
+            book,
+            vt,
+            heap,
+            root,
+            tx,
+            tx_h,
+            Some(opened_keys[idx]),
+            cur_pre_root,
+            merkle
+                .as_mut()
+                .map(|(arena, mroot)| (&mut **arena, &mut **mroot)),
+            &mut scratch_buf,
+            &mut scratch_stack,
+            start,
+            level,
+            height,
+            backend,
+        );
+        match res {
+            Ok((r, _)) => {
+                cur_pre_root = Some(r.post_state_root);
                 receipts.push(r);
             }
             Err(e) => {
                 heap.val_lose(*root);
                 *root = past;
                 book.undo(mark);
+                if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
+                    (merkle.as_mut(), saved_merkle)
+                {
+                    **mroot = old_mroot;
+                    arena.truncate(old_mark);
+                }
                 return Err(e);
             }
         }
@@ -807,6 +1051,11 @@ pub fn block_apply(
         heap.val_lose(*root);
         *root = past;
         book.undo(mark);
+        if let (Some((arena, mroot)), Some((old_mroot, old_mark))) = (merkle.as_mut(), saved_merkle)
+        {
+            **mroot = old_mroot;
+            arena.truncate(old_mark);
+        }
         return Err("miner reward overflow".to_string());
     };
     match &mut mine_entry {
@@ -821,6 +1070,12 @@ pub fn block_apply(
                 heap.val_lose(*root);
                 *root = past;
                 book.undo(mark);
+                if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
+                    (merkle.as_mut(), saved_merkle)
+                {
+                    **mroot = old_mroot;
+                    arena.truncate(old_mark);
+                }
                 return Err("miner coin overflow".to_string());
             };
             *coin = new_coin;
@@ -829,6 +1084,12 @@ pub fn block_apply(
             heap.val_lose(*root);
             *root = past;
             book.undo(mark);
+            if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
+                (merkle.as_mut(), saved_merkle)
+            {
+                **mroot = old_mroot;
+                arena.truncate(old_mark);
+            }
             return Err("miner contract is busy".to_string());
         }
     }
@@ -839,6 +1100,19 @@ pub fn block_apply(
     heap.val_lose(*root);
     heap.val_lose(past);
     *root = next;
+
+    if let Some((arena, mroot)) = merkle {
+        *mroot = arena.upsert_entry(
+            *mroot,
+            heap,
+            book,
+            block.mine,
+            mine_entry,
+            &mut scratch_buf,
+            &mut scratch_stack,
+        );
+        debug_assert_eq!(arena.root_hash(*mroot), state_root(heap, book, vt, *root));
+    }
 
     Ok(receipts)
 }

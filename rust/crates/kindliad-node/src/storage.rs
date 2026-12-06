@@ -2,18 +2,19 @@
 //! never trusting unverified cached signing keys on disk) and durable anti-clone [`WalletLatch`]
 //! (`O_NOFOLLOW`, `0600`, `flock(LOCK_EX | LOCK_NB)`, `st_dev || st_ino` inode seal).
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use kindliad_sha3::{sha3_256, Hash};
 
 use crate::chain::{AddResult, Chain};
-use crate::wire::{Block, Tx, BLOCK_BYTES, BLOCK_SIZE, TX_BYTES};
+use crate::wire::{Block, Sha3Hasher, Tx, BLOCK_BYTES, BLOCK_SIZE, TX_BYTES};
 
 const BLOCK_STORE_MAGIC: &[u8; 8] = b"KNDBLK01";
 const WALLET_LOCK_MAGIC: &[u8; 8] = b"KNDWLCK1";
-const WALLET_STATE_MAGIC: &[u8; 8] = b"KNDWSTT1";
+const WALLET_WAL_MAGIC: &[u8; 8] = b"KNDWWAL1";
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -141,6 +142,24 @@ fn read_os_random(dst: &mut [u8]) -> io::Result<()> {
     f.read_exact(dst)
 }
 
+fn write_all_vectored(file: &mut File, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        match file.write_vectored(bufs) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored record",
+                ));
+            }
+            Ok(n) => IoSlice::advance_slices(&mut bufs, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // 1. Crash-Safe Append-Only BlockStore (with Torn-Tail Recovery)
 // ============================================================================
@@ -153,11 +172,12 @@ fn read_os_random(dst: &mut [u8]) -> io::Result<()> {
 pub struct BlockStore {
     file: File,
     valid_len: u64,
+    at_valid_end: bool,
 }
 
 impl BlockStore {
-    /// Open or create a block store at `path`, scanning all intact records and truncating any
-    /// crash-torn trailing bytes. Returns `(store, recovered_raw_blocks, truncated_bytes)`.
+    /// Open or create a block store at `path`, scanning all intact records via a 1 MiB buffered
+    /// reader and truncating any crash-torn trailing bytes. Returns `(store, recovered_raw_blocks, truncated_bytes)`.
     pub fn open_and_recover(path: &Path) -> io::Result<(Self, Vec<Vec<u8>>, u64)> {
         let mut file = OpenOptions::new()
             .read(true)
@@ -173,13 +193,13 @@ impl BlockStore {
                 Self {
                     file,
                     valid_len: BLOCK_STORE_MAGIC.len() as u64,
+                    at_valid_end: true,
                 },
                 Vec::new(),
                 0,
             ));
         }
 
-        let mut magic = [0u8; 8];
         if total_len < 8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -187,7 +207,9 @@ impl BlockStore {
             ));
         }
         file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut magic)?;
+        let mut reader = BufReader::with_capacity(1 << 20, &mut file);
+        let mut magic = [0u8; 8];
+        reader.read_exact(&mut magic)?;
         if &magic != BLOCK_STORE_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -199,7 +221,7 @@ impl BlockStore {
         let mut blocks = Vec::new();
         while pos.checked_add(8).is_some_and(|end| end <= total_len) {
             let mut len_buf = [0u8; 8];
-            if file.read_exact(&mut len_buf).is_err() {
+            if reader.read_exact(&mut len_buf).is_err() {
                 break;
             }
             let blen = u64::from_le_bytes(len_buf);
@@ -221,11 +243,11 @@ impl BlockStore {
                 break;
             };
             let mut raw = vec![0u8; blen_usize];
-            if file.read_exact(&mut raw).is_err() {
+            if reader.read_exact(&mut raw).is_err() {
                 break;
             }
             let mut csum = [0u8; 8];
-            if file.read_exact(&mut csum).is_err() {
+            if reader.read_exact(&mut csum).is_err() {
                 break;
             }
             let expected = record_checksum(&raw);
@@ -235,6 +257,7 @@ impl BlockStore {
             blocks.push(raw);
             pos = record_end;
         }
+        drop(reader);
 
         let truncated = total_len.saturating_sub(pos);
         if truncated > 0 {
@@ -247,6 +270,7 @@ impl BlockStore {
             Self {
                 file,
                 valid_len: pos,
+                at_valid_end: true,
             },
             blocks,
             truncated,
@@ -260,21 +284,14 @@ impl BlockStore {
         let (store, raw_blocks, truncated) = Self::open_and_recover(path)?;
         let mut verified = 0usize;
         for raw in &raw_blocks {
-            let Some(blk) = Block::decode(raw) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stored block failed wire decode",
-                ));
-            };
-            let bhash = blk.hash();
-            let res = chain.add_block(raw, None);
+            let (res, place_opt) = chain.add_block_with_place(raw, None);
             if !matches!(res, AddResult::Took | AddResult::Have) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("stored block rejected by consensus header/PoW check ({res:?})"),
                 ));
             }
-            let Some(&place) = chain.index.get(&bhash) else {
+            let Some(place) = place_opt else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "stored block missing from chain index",
@@ -291,7 +308,7 @@ impl BlockStore {
         Ok((store, verified, truncated))
     }
 
-    /// Append one block record durably (`F_FULLFSYNC` / `fdatasync`).
+    /// Append one block record durably via vectored `writev` + `F_FULLFSYNC` / `fdatasync`.
     pub fn append_block(&mut self, raw: &[u8]) -> io::Result<()> {
         let raw_len_u64 = raw.len() as u64;
         let added = 16u64.checked_add(raw_len_u64).ok_or_else(|| {
@@ -300,13 +317,25 @@ impl BlockStore {
         let new_valid_len = self.valid_len.checked_add(added).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "block store offset overflow")
         })?;
+        if !self.at_valid_end {
+            self.file.seek(SeekFrom::Start(self.valid_len))?;
+            self.at_valid_end = true;
+        }
         let len_le = raw_len_u64.to_le_bytes();
         let csum = record_checksum(raw);
-        self.file.seek(SeekFrom::Start(self.valid_len))?;
-        self.file.write_all(&len_le)?;
-        self.file.write_all(raw)?;
-        self.file.write_all(&csum)?;
-        full_fsync(&self.file)?;
+        let mut bufs = [
+            IoSlice::new(&len_le),
+            IoSlice::new(raw),
+            IoSlice::new(&csum),
+        ];
+        if let Err(e) = write_all_vectored(&mut self.file, &mut bufs) {
+            self.at_valid_end = false;
+            return Err(e);
+        }
+        if let Err(e) = full_fsync(&self.file) {
+            self.at_valid_end = false;
+            return Err(e);
+        }
         self.valid_len = new_valid_len;
         Ok(())
     }
@@ -322,38 +351,58 @@ fn record_checksum(raw: &[u8]) -> [u8; 8] {
 }
 
 fn tx_log_checksum(idx: u64, raw: &[u8]) -> [u8; 8] {
-    let mut buf = Vec::with_capacity(8usize.saturating_add(raw.len()));
-    buf.extend_from_slice(&idx.to_le_bytes());
-    buf.extend_from_slice(raw);
-    let h = sha3_256(&buf);
-    h[..8].try_into().unwrap()
+    let mut h = Sha3Hasher::new();
+    h.update(&idx.to_le_bytes());
+    h.update(raw);
+    let dig = h.finalize();
+    dig[..8].try_into().unwrap()
+}
+
+fn derive_nth_secret(master_secret: Hash, start: u64, level: u32, n: u64) -> Hash {
+    let mut buf = [0u8; 56];
+    buf[0..32].copy_from_slice(&master_secret);
+    buf[32..40].copy_from_slice(&start.to_le_bytes());
+    buf[40..48].copy_from_slice(&(level as u64).to_le_bytes());
+    buf[48..56].copy_from_slice(&n.to_le_bytes());
+    sha3_256(&buf)
 }
 
 // ============================================================================
-// 2. Durable Anti-Clone One-Time-Key WalletLatch
+// 2. Durable Anti-Clone One-Time-Key WalletLatch (O(1) Append-Only WAL)
 // ============================================================================
 
-/// One-time-key wallet latch enforcing strict monotonic WOTS signing with anti-copy inode sealing.
+/// One-time-key wallet latch enforcing strict monotonic WOTS signing with anti-copy inode sealing
+/// and `O(1)` append-only write-ahead logging.
 ///
 /// Protection properties:
 /// 1. Sidecar `.lock` opened with `O_NOFOLLOW | O_NONBLOCK`, `0600`, exclusive `flock(LOCK_EX | LOCK_NB)`.
 /// 2. `.lock` header stores `WALLET_LOCK_MAGIC(8) || random_seal(8) || st_dev_le8 || st_ino_le8`.
-/// 3. State file binds the exact same `seal(8) || st_dev_le8 || st_ino_le8` and monotonic `next_index`.
+/// 3. WAL state file (`WALLET_WAL_MAGIC`) binds the exact same `seal(8) || st_dev_le8 || st_ino_le8`
+///    and `base_index`, followed by contiguous append-only `(idx, len, raw, csum)` records.
 /// 4. Copying wallet files to another path/inode (clone/backup restore) fails closed with
 ///    `InvalidData` so a copied wallet can NEVER silently double-sign a Winternitz one-time key!
-/// 5. Before returning any signed `Tx`, the incremented `next_index` and raw signed Tx are
-///    durably persisted with `full_fsync`.
+/// 5. Before returning any signed `Tx`, its `(n, signed_tx_bytes)` record is appended via vectored
+///    `writev` and durably flushed with `full_fsync` in `O(1)` (~1.15 KiB written per signature);
+///    crash-torn un-fsynced tail bytes (where zero signature bytes ever left `sign_next_tx`) are
+///    cleanly truncated on `open_existing`.
 pub struct WalletLatch {
     state_path: PathBuf,
     lock_path: PathBuf,
+    state_file: File,
     lock_file: File,
     seal: [u8; 8],
     inode: [u8; 16],
     master_secret: Hash,
+    address: Hash,
     start: u64,
     level: u32,
+    base_index: u64,
     next_index: u64,
+    valid_len: u64,
+    at_valid_end: bool,
     latched_log: Vec<(u64, Vec<u8>)>,
+    latched_index: HashMap<u64, usize>,
+    last_truncated_bytes: u64,
     poisoned: bool,
 }
 
@@ -375,6 +424,25 @@ fn verify_fd_matches_path(file: &File, path: &Path) -> io::Result<fs::Metadata> 
     }
     check_private_mode(&named)?;
     Ok(held)
+}
+
+fn encode_wallet_wal_header(
+    seal: [u8; 8],
+    inode: [u8; 16],
+    master_secret: Hash,
+    start: u64,
+    level: u32,
+    base_index: u64,
+) -> [u8; 88] {
+    let mut hdr = [0u8; 88];
+    hdr[0..8].copy_from_slice(WALLET_WAL_MAGIC);
+    hdr[8..16].copy_from_slice(&seal);
+    hdr[16..32].copy_from_slice(&inode);
+    hdr[32..64].copy_from_slice(&master_secret);
+    hdr[64..72].copy_from_slice(&start.to_le_bytes());
+    hdr[72..76].copy_from_slice(&level.to_le_bytes());
+    hdr[80..88].copy_from_slice(&base_index.to_le_bytes());
+    hdr
 }
 
 impl WalletLatch {
@@ -417,27 +485,45 @@ impl WalletLatch {
         lock_hdr[16..32].copy_from_slice(&inode);
         lock_file.write_all(&lock_hdr)?;
         full_fsync(&lock_file)?;
-        sync_parent_dir(&lock_path)?;
 
-        let mut latch = Self {
+        let mut state_file = no_follow_0600()?
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&state_path)?;
+        verify_fd_matches_path(&state_file, &state_path)?;
+        let hdr = encode_wallet_wal_header(seal, inode, master_secret, start, level, 0);
+        state_file.write_all(&hdr)?;
+        full_fsync(&state_file)?;
+        sync_parent_dir(&state_path)?;
+
+        let address = kindliad_sha3::sign_key(derive_nth_secret(master_secret, start, level, 0));
+
+        Ok(Self {
             state_path,
             lock_path,
+            state_file,
             lock_file,
             seal,
             inode,
             master_secret,
+            address,
             start,
             level,
+            base_index: 0,
             next_index: 0,
+            valid_len: 88,
+            at_valid_end: true,
             latched_log: Vec::new(),
+            latched_index: HashMap::new(),
+            last_truncated_bytes: 0,
             poisoned: false,
-        };
-        latch.persist_state()?;
-        Ok(latch)
+        })
     }
 
-    /// Re-open an existing durable wallet. Fails closed if the `.lock` inode or seal was copied
-    /// or altered.
+    /// Re-open an existing durable wallet, recovering all intact WAL records in `O(W)` and
+    /// truncating any crash-torn un-fsynced tail record. Fails closed if the `.lock` inode or
+    /// seal was copied or altered, or if mid-file corruption is detected.
     pub fn open_existing(state_path: impl Into<PathBuf>) -> io::Result<Self> {
         let state_path = state_path.into();
         let lock_path = lock_path_for(&state_path);
@@ -461,21 +547,23 @@ impl WalletLatch {
         }
         let seal: [u8; 8] = lock_hdr[8..16].try_into().unwrap();
 
-        let mut st_file = no_follow_0600()?.read(true).open(&state_path)?;
-        let st_meta = verify_fd_matches_path(&st_file, &state_path)?;
+        let mut state_file = no_follow_0600()?.read(true).write(true).open(&state_path)?;
+        let st_meta = verify_fd_matches_path(&state_file, &state_path)?;
         let total_len = st_meta.len();
-        if !(88..=64 * 1024 * 1024).contains(&total_len) {
+        if total_len < 88 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "corrupt wallet state length",
             ));
         }
-        let mut all = vec![0u8; total_len as usize];
-        st_file.read_exact(&mut all)?;
-        let buf = &all[..88];
-        if &buf[0..8] != WALLET_STATE_MAGIC
+        state_file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut state_file);
+        let mut buf = [0u8; 88];
+        reader.read_exact(&mut buf)?;
+        if &buf[0..8] != WALLET_WAL_MAGIC
             || buf[8..16] != seal
             || buf[16..32] != inode
+            || buf[76..80] != [0u8; 4]
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -486,78 +574,98 @@ impl WalletLatch {
         master_secret.copy_from_slice(&buf[32..64]);
         let start = u64::from_le_bytes(buf[64..72].try_into().unwrap());
         let level = u32::from_le_bytes(buf[72..76].try_into().unwrap());
-        let next_index = u64::from_le_bytes(buf[80..88].try_into().unwrap());
+        let base_index = u64::from_le_bytes(buf[80..88].try_into().unwrap());
 
         let mut latched_log: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut pos = 88usize;
-        while pos < all.len() {
-            let Some(min_end) = pos.checked_add(24) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated wallet signed-tx log record",
-                ));
+        let mut latched_index: HashMap<u64, usize> = HashMap::new();
+        let mut expected_idx = base_index;
+        let mut pos = 88u64;
+
+        while pos < total_len {
+            let Some(hdr_end) = pos.checked_add(16) else {
+                break;
             };
-            if min_end > all.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated wallet signed-tx log record",
-                ));
+            if hdr_end > total_len {
+                break;
             }
-            let mid = pos + 8;
-            let raw_start = pos + 16;
-            let idx = u64::from_le_bytes(all[pos..mid].try_into().unwrap());
-            let tlen = u64::from_le_bytes(all[mid..raw_start].try_into().unwrap());
+            let mut rec_hdr = [0u8; 16];
+            if reader.read_exact(&mut rec_hdr).is_err() {
+                break;
+            }
+            let idx = u64::from_le_bytes(rec_hdr[0..8].try_into().unwrap());
+            let tlen = u64::from_le_bytes(rec_hdr[8..16].try_into().unwrap());
+            let Some(rec_end) = hdr_end
+                .checked_add(tlen)
+                .and_then(|p| p.checked_add(8))
+            else {
+                break;
+            };
+            if tlen < TX_BYTES || tlen > BLOCK_SIZE || rec_end > total_len {
+                break;
+            }
             let Ok(tlen_usize) = usize::try_from(tlen) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid wallet signed-tx log length",
-                ));
+                break;
             };
-            let Some(raw_end) = raw_start.checked_add(tlen_usize) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid wallet signed-tx log length",
-                ));
-            };
-            let Some(rec_end) = raw_end.checked_add(8) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid wallet signed-tx log length",
-                ));
-            };
-            if tlen < TX_BYTES || tlen > BLOCK_SIZE || rec_end > all.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid wallet signed-tx log length",
-                ));
+            let mut raw = vec![0u8; tlen_usize];
+            if reader.read_exact(&mut raw).is_err() {
+                break;
             }
-            let raw = all[raw_start..raw_end].to_vec();
-            let csum: [u8; 8] = all[raw_end..rec_end].try_into().unwrap();
-            if csum != tx_log_checksum(idx, &raw)
+            let mut csum = [0u8; 8];
+            if reader.read_exact(&mut csum).is_err() {
+                break;
+            }
+            if idx != expected_idx
+                || csum != tx_log_checksum(idx, &raw)
                 || Tx::decode_exact(&raw).is_none()
-                || idx >= next_index
-                || latched_log.iter().any(|(seen, _)| *seen == idx)
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "corrupt or out-of-invariant wallet signed-tx log entry",
-                ));
+                break;
             }
+            let next_exp = expected_idx.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "wallet index overflow")
+            })?;
+            let slot = latched_log.len();
             latched_log.push((idx, raw));
+            latched_index.insert(idx, slot);
+            expected_idx = next_exp;
             pos = rec_end;
         }
+        drop(reader);
+
+        let trailing = total_len.saturating_sub(pos);
+        if trailing > 0 {
+            // A crash during a single `sign_next_tx` append can leave at most one torn record
+            // (`<= 24 + BLOCK_SIZE` bytes). Anything larger indicates mid-file corruption!
+            if trailing > 24 + BLOCK_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt mid-file wallet WAL record",
+                ));
+            }
+            state_file.set_len(pos)?;
+            full_fsync(&state_file)?;
+        }
+        state_file.seek(SeekFrom::Start(pos))?;
+
+        let address = kindliad_sha3::sign_key(derive_nth_secret(master_secret, start, level, 0));
 
         Ok(Self {
             state_path,
             lock_path,
+            state_file,
             lock_file,
             seal,
             inode,
             master_secret,
+            address,
             start,
             level,
-            next_index,
+            base_index,
+            next_index: expected_idx,
+            valid_len: pos,
+            at_valid_end: true,
             latched_log,
+            latched_index,
+            last_truncated_bytes: trailing,
             poisoned: false,
         })
     }
@@ -588,27 +696,45 @@ impl WalletLatch {
                 ));
             }
         }
+        verify_fd_matches_path(&self.state_file, &self.state_path)?;
         Ok(())
     }
 
-    fn persist_state(&mut self) -> io::Result<()> {
+    /// Bytes truncated by torn-tail recovery when this `WalletLatch` was opened (`0` if clean).
+    #[inline]
+    pub fn last_truncated_bytes(&self) -> u64 {
+        self.last_truncated_bytes
+    }
+
+    /// Compact finalized WAL history strictly below `confirmed_before_idx` (`<= next_index`).
+    pub fn compact_through(&mut self, confirmed_before_idx: u64) -> io::Result<()> {
+        self.verify_lock()?;
+        let new_base = confirmed_before_idx.min(self.next_index).max(self.base_index);
+        if new_base == self.base_index {
+            return Ok(());
+        }
+
         let mut tmp_name = self.state_path.as_os_str().to_os_string();
         tmp_name.push(".tmp");
         let tmp_path: PathBuf = tmp_name.into();
 
-        let mut out = Vec::with_capacity(
-            88usize.saturating_add(self.latched_log.len().saturating_mul(1200)),
-        );
-        let mut hdr = [0u8; 88];
-        hdr[0..8].copy_from_slice(WALLET_STATE_MAGIC);
-        hdr[8..16].copy_from_slice(&self.seal);
-        hdr[16..32].copy_from_slice(&self.inode);
-        hdr[32..64].copy_from_slice(&self.master_secret);
-        hdr[64..72].copy_from_slice(&self.start.to_le_bytes());
-        hdr[72..76].copy_from_slice(&self.level.to_le_bytes());
-        hdr[80..88].copy_from_slice(&self.next_index.to_le_bytes());
-        out.extend_from_slice(&hdr);
-        for (idx, raw) in &self.latched_log {
+        let retained: Vec<(u64, Vec<u8>)> = self
+            .latched_log
+            .iter()
+            .filter(|(idx, _)| *idx >= new_base)
+            .cloned()
+            .collect();
+        let mut out =
+            Vec::with_capacity(88usize.saturating_add(retained.len().saturating_mul(1200)));
+        out.extend_from_slice(&encode_wallet_wal_header(
+            self.seal,
+            self.inode,
+            self.master_secret,
+            self.start,
+            self.level,
+            new_base,
+        ));
+        for (idx, raw) in &retained {
             let csum = tx_log_checksum(*idx, raw);
             out.extend_from_slice(&idx.to_le_bytes());
             out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
@@ -617,31 +743,39 @@ impl WalletLatch {
         }
 
         let mut f = no_follow_0600()?
+            .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(&tmp_path)?;
         f.write_all(&out)?;
         full_fsync(&f)?;
-        drop(f);
         fs::rename(&tmp_path, &self.state_path)?;
         sync_parent_dir(&self.state_path)?;
+        f.seek(SeekFrom::Start(out.len() as u64))?;
+
+        self.state_file = f;
+        self.base_index = new_base;
+        self.valid_len = out.len() as u64;
+        self.at_valid_end = true;
+        self.latched_index.clear();
+        for (slot, (idx, _)) in retained.iter().enumerate() {
+            self.latched_index.insert(*idx, slot);
+        }
+        self.latched_log = retained;
         Ok(())
     }
 
     /// Derive the `n`-th one-time WOTS secret (`kindelia.c` `wallet_nth`: `H(wallet | start | level | n)`).
+    #[inline]
     pub fn nth_secret(&self, n: u64) -> Hash {
-        let mut buf = [0u8; 56];
-        buf[0..32].copy_from_slice(&self.master_secret);
-        buf[32..40].copy_from_slice(&self.start.to_le_bytes());
-        buf[40..48].copy_from_slice(&(self.level as u64).to_le_bytes());
-        buf[48..56].copy_from_slice(&n.to_le_bytes());
-        sha3_256(&buf)
+        derive_nth_secret(self.master_secret, self.start, self.level, n)
     }
 
-    /// Wallet's genesis account address: `sign_key(nth_secret(0))`.
+    /// Wallet's cached genesis account address (`sign_key(nth_secret(0))`, `O(1)` / 0 SHA3 calls).
+    #[inline]
     pub fn address(&self) -> Hash {
-        kindliad_sha3::sign_key(self.nth_secret(0))
+        self.address
     }
 
     #[inline]
@@ -649,13 +783,13 @@ impl WalletLatch {
         self.next_index
     }
 
-    /// Look up the durably persisted wire bytes of a previously signed transaction by index `idx`
+    /// `O(1)` lookup of the durably persisted wire bytes of a previously signed transaction by `idx`
     /// (`DurableWallet.latchedLog` / `rebroadcast` in `Kindliad/Crypto/Winternitz.lean`).
+    #[inline]
     pub fn latched_tx(&self, idx: u64) -> Option<&[u8]> {
-        self.latched_log
-            .iter()
-            .find(|(i, _)| *i == idx)
-            .map(|(_, raw)| raw.as_slice())
+        self.latched_index
+            .get(&idx)
+            .map(|&slot| self.latched_log[slot].1.as_slice())
     }
 
     /// All durably logged `(idx, signed_tx_wire_bytes)` entries available for crash-safe rebroadcast.
@@ -664,12 +798,8 @@ impl WalletLatch {
     }
 
     /// Atomically sign `tx` with one-time key `n`, rotate `tx.next` to key `n + 1`, and durably
-    /// persist BOTH `next_index = n + 1` and `(n, signed_tx_bytes)` via `full_fsync` + atomic
-    /// rename BEFORE releasing any signature bytes to the caller!
-    ///
-    /// - Crash before `rename`: disk retains `next_index = n`, zero signature bytes ever left.
-    /// - Crash after `rename` (pre-broadcast): `open_existing` recovers `(n, signed_tx_bytes)` in
-    ///   [`Self::pending_txs`] / [`Self::latched_tx`] so key `n` is rebroadcast without re-signing.
+    /// append `(n, signed_tx_bytes)` to the WAL via vectored `writev` + `full_fsync` in `O(1)`
+    /// BEFORE releasing any signature bytes to the caller!
     pub fn sign_next_tx(&mut self, tx: &mut Tx) -> io::Result<u64> {
         self.verify_lock()?;
         let n = self.next_index;
@@ -679,17 +809,51 @@ impl WalletLatch {
         let cur_secret = self.nth_secret(n);
         let next_secret = self.nth_secret(next_n);
         let mut staged = tx.clone();
-        staged.from = self.address();
+        staged.from = self.address;
         staged.next = kindliad_sha3::sign_key(next_secret);
         staged.sign_with(self.start, self.level, cur_secret);
         let raw = staged.encode();
 
-        self.next_index = next_n;
-        self.latched_log.push((n, raw));
-        if let Err(e) = self.persist_state() {
+        let rec_bytes = 24u64.checked_add(raw.len() as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "wallet WAL record size overflow")
+        })?;
+        let new_valid_len = self.valid_len.checked_add(rec_bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "wallet WAL offset overflow")
+        })?;
+
+        if !self.at_valid_end {
+            if let Err(e) = self.state_file.seek(SeekFrom::Start(self.valid_len)) {
+                self.poisoned = true;
+                return Err(e);
+            }
+            self.at_valid_end = true;
+        }
+
+        let idx_le = n.to_le_bytes();
+        let len_le = (raw.len() as u64).to_le_bytes();
+        let csum = tx_log_checksum(n, &raw);
+        let mut bufs = [
+            IoSlice::new(&idx_le),
+            IoSlice::new(&len_le),
+            IoSlice::new(&raw),
+            IoSlice::new(&csum),
+        ];
+        if let Err(e) = write_all_vectored(&mut self.state_file, &mut bufs) {
+            self.at_valid_end = false;
             self.poisoned = true;
             return Err(e);
         }
+        if let Err(e) = full_fsync(&self.state_file) {
+            self.at_valid_end = false;
+            self.poisoned = true;
+            return Err(e);
+        }
+
+        self.valid_len = new_valid_len;
+        self.next_index = next_n;
+        let slot = self.latched_log.len();
+        self.latched_log.push((n, raw));
+        self.latched_index.insert(n, slot);
 
         *tx = staged;
         Ok(n)

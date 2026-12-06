@@ -214,21 +214,35 @@ fn cmd_node(args: &[String]) -> i32 {
         chain.height()
     );
 
+    let mut last_decay = Instant::now();
     loop {
         let now = Instant::now();
+        if now.saturating_duration_since(last_decay) >= Duration::from_secs(10) {
+            endpoint.peers.decay_all();
+            last_decay = now;
+        }
         let unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(start);
         let mut progressed = false;
-        while endpoint
-            .poll_udp_once(&mut chain, Some(&mut store), now, unix_secs)
-            .unwrap_or(false)
-        {
-            progressed = true;
+        // Cap per-pass UDP drain so `now` clock refills and HTTP RPC never starve under UDP load.
+        for _ in 0..64 {
+            if endpoint
+                .poll_udp_once(&mut chain, Some(&mut store), now, unix_secs)
+                .unwrap_or(false)
+            {
+                progressed = true;
+            } else {
+                break;
+            }
         }
-        while endpoint.poll_rpc_once(&chain).unwrap_or(false) {
-            progressed = true;
+        for _ in 0..16 {
+            if endpoint.poll_rpc_once(&chain).unwrap_or(false) {
+                progressed = true;
+            } else {
+                break;
+            }
         }
         if !progressed {
             thread::sleep(Duration::from_millis(5));

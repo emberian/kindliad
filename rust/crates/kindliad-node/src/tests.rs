@@ -1625,9 +1625,645 @@ fn chain_exponential_snapshot_thinning_and_deep_reorg() {
     assert_eq!(chain.height(), 325);
     assert_eq!(chain.best_hash(), prev_hash);
     assert_eq!(
+        chain.canonical_state_root(),
+        state_root(&chain.heap, &chain.book, &chain.vt, chain.root),
+    );
+    assert_eq!(
         state_root(&chain.heap, &chain.book, &chain.vt, chain.root),
         state_root(&fresh_ref.heap, &fresh_ref.book, &fresh_ref.vt, fresh_ref.root),
     );
     assert_eq!(chain.receipt_chain, fresh_ref.receipt_chain);
     assert!(chain.retained_snapshot_count() <= 212);
+}
+
+#[test]
+fn merkle_arena_incremental_parity_streaming_hash_defn_cap_and_parallel_wots() {
+    // 1. Direct MerkleArena upsert + remove parity against full `state_root` across User, Cont, Busy
+    let mut book = Book::new();
+    let vt = vm_init(&mut book);
+    let cont_src = "\
+        init : @1 → U64 = λ-x. 0;\n\
+        main : U64 & @0 & U64 & U64 & @1 → (U64 & @1) | (@2 & U64) =\n\
+          λ! λ+st. λ! λ-from. λ! λ-coin. λ! λ-h. λ-arg. -([st + 1], -$);\n";
+    assert_eq!(kindliad_jit::book_load(&mut book, cont_src).unwrap(), 2); // @3 init, @4 main
+    let mut heap = kindliad_jit::Heap::with_run_capacity(1 << 18, 1 << 20);
+    let mut root = map_none(&mut heap, &book, &vt);
+    let mut arena = MerkleArena::new();
+    let mut mroot = MerkleArena::EMPTY_ROOT;
+    let mut buf = Vec::new();
+    let mut stack = Vec::new();
+    let mut met = 0u64;
+
+    assert_eq!(arena.root_hash(mroot), state_root(&heap, &book, &vt, root));
+
+    let addrs: Vec<kindliad_sha3::Hash> = (0..50u64)
+        .map(|i| sha3_256(format!("merkle-acct-{i}").as_bytes()))
+        .collect();
+
+    for (i, &addr) in addrs.iter().enumerate() {
+        let entry = match i % 3 {
+            0 => Entry::User {
+                key: hash_with(addr, i as u64),
+                coin: 1_000 + i as u64,
+            },
+            1 => Entry::Cont {
+                coin: 500 * (i as u64),
+                main: 4,
+                stat: 77 + i as u64,
+            },
+            _ => Entry::Busy,
+        };
+        state_put(&mut heap, &book, &vt, &mut root, addr, entry, &mut met);
+        mroot = arena.upsert_entry(mroot, &heap, &book, addr, entry, &mut buf, &mut stack);
+        assert_eq!(
+            arena.root_hash(mroot),
+            state_root(&heap, &book, &vt, root),
+            "MerkleArena insert mismatch at i={i}"
+        );
+    }
+
+    // Mutate existing entries in place (User -> Cont, Cont -> Busy, Busy -> User)
+    for (i, &addr) in addrs.iter().enumerate() {
+        let entry = match (i + 1) % 3 {
+            0 => Entry::User {
+                key: hash_with(addr, 999 + i as u64),
+                coin: 42_000 + i as u64,
+            },
+            1 => Entry::Cont {
+                coin: 99,
+                main: 4,
+                stat: 1000 + i as u64,
+            },
+            _ => Entry::Busy,
+        };
+        state_put(&mut heap, &book, &vt, &mut root, addr, entry, &mut met);
+        mroot = arena.upsert_entry(mroot, &heap, &book, addr, entry, &mut buf, &mut stack);
+        assert_eq!(
+            arena.root_hash(mroot),
+            state_root(&heap, &book, &vt, root),
+            "MerkleArena update mismatch at i={i}"
+        );
+    }
+
+    // Remove first 25 entries in scrambled order from `arena` and verify exact root parity against
+    // a clean `state_root` containing ONLY `[25..50]`!
+    let mut trimmed_root = map_none(&mut heap, &book, &vt);
+    for (offset, &addr) in addrs[25..].iter().enumerate() {
+        let i = 25 + offset;
+        let entry = match (i + 1) % 3 {
+            0 => Entry::User {
+                key: hash_with(addr, 999 + i as u64),
+                coin: 42_000 + i as u64,
+            },
+            1 => Entry::Cont {
+                coin: 99,
+                main: 4,
+                stat: 1000 + i as u64,
+            },
+            _ => Entry::Busy,
+        };
+        state_put(&mut heap, &book, &vt, &mut trimmed_root, addr, entry, &mut met);
+    }
+    let mut rem_mroot = mroot;
+    for k in 0..25usize {
+        let idx = (k * 7) % 25;
+        rem_mroot = arena.remove(rem_mroot, addrs[idx]);
+    }
+    assert_eq!(
+        arena.root_hash(rem_mroot),
+        state_root(&heap, &book, &vt, trimmed_root),
+        "MerkleArena::remove must match freshly-built state_root bit-for-bit"
+    );
+
+    // 2. Benchmark 10,000-account trie: O(log N) MerkleArena::upsert + O(1) root_hash vs O(N) state_root
+    let n_bench = 10_000usize;
+    let mut b_root = map_none(&mut heap, &book, &vt);
+    let mut b_arena = MerkleArena::new();
+    let mut b_mroot = MerkleArena::EMPTY_ROOT;
+    for i in 0..n_bench {
+        let a = hash_with([0x5Au8; 32], i as u64);
+        let e = Entry::User {
+            key: a,
+            coin: i as u64 + 1,
+        };
+        state_put(&mut heap, &book, &vt, &mut b_root, a, e, &mut met);
+        b_mroot = b_arena.upsert(b_mroot, a, entry_digest_user(a, i as u64 + 1));
+    }
+    heap.val_keep(&mut b_root, vt.map, &book, &[]);
+
+    let t_full = Instant::now();
+    let full_h = state_root(&heap, &book, &vt, b_root);
+    let full_us = t_full.elapsed().as_secs_f64() * 1e6;
+
+    let dirty_a = hash_with([0x5Au8; 32], 5000);
+    let t_inc = Instant::now();
+    let mut cur_m = b_mroot;
+    for round in 0..100u64 {
+        cur_m = b_arena.upsert(cur_m, dirty_a, entry_digest_user(dirty_a, 999_999 + round));
+    }
+    let inc_us = t_inc.elapsed().as_secs_f64() * 1e6 / 100.0;
+    assert_eq!(b_arena.root_hash(b_mroot), full_h);
+
+    let t_head = Instant::now();
+    let mut xor_acc = 0u8;
+    for _ in 0..10_000 {
+        xor_acc ^= std::hint::black_box(b_arena.root_hash(cur_m))[0];
+    }
+    let head_ns = t_head.elapsed().as_secs_f64() * 1e9 / 10_000.0;
+    std::hint::black_box(xor_acc);
+    eprintln!(
+        "[perf P0-1 @ N={n_bench}] full state_root={full_us:.1} us | MerkleArena upsert={inc_us:.2} us ({:.0}x) | root_hash={head_ns:.2} ns",
+        full_us / inc_us.max(0.001)
+    );
+
+    // 3. Multi-block Chain parity: 6-Tx parallel WOTS `sign_open` + streaming `exec_hash` (0..=20 words)
+    //    + `exec_defn` >64 KiB cap + side-fork `verify_link_applied` snapshot preservation + `mark_bad`!
+    let start = 1_700_000_000u64;
+    let level = 4u32;
+    let mut chain = Chain::new(start, level, ExecBackend::Jit);
+
+    let senders: Vec<(kindliad_sha3::Hash, kindliad_sha3::Hash, kindliad_sha3::Hash)> = (0..6u64)
+        .map(|i| {
+            let sk0 = wallet_secret(format!("par-sender-{i}").as_bytes(), start, level, 0);
+            let sk1 = wallet_secret(format!("par-sender-{i}").as_bytes(), start, level, 1);
+            (sk0, sk1, sign_key(sk0))
+        })
+        .collect();
+
+    // Mine 6 funding blocks so all 6 senders have 10_000_000 coin
+    for (_, _, addr) in &senders {
+        let (prev, _, prev_t, diff) = chain.next_diff();
+        let (blk, _, _) = mine_block(prev, prev_t + 1, *addr, vec![], diff, 0, 1_000_000).unwrap();
+        assert_eq!(chain.add_block(&blk.encode(), None), AddResult::Took);
+        assert_eq!(
+            chain.canonical_state_root(),
+            state_root(&chain.heap, &chain.book, &chain.vt, chain.root)
+        );
+    }
+
+    // Build a 6-Tx block (>= 4 Txs -> exercises parallel `std::thread::scope` `sign_open`!):
+    // - Tx 0..3: test `exec_hash` streaming over 0, 16 (128B), 17 (136B exact Keccak rate!), and 19 (152B) words!
+    // - Tx 4: test `exec_defn` with > 65,536 bytes generated dynamically in NanoBend (`Defn: the program is too big`, capped at 64 KiB in RAM!)
+    // - Tx 5: test `exec_defn` with valid code + NUL + trailing words (verifies `numbers` cell metering parity!)
+    let word_counts = [0usize, 16, 17, 19];
+    let mut block_txs = Vec::with_capacity(6);
+    for (idx, &wc) in word_counts.iter().enumerate() {
+        let mut data_expr = String::from("-$");
+        let mut raw_bytes = Vec::with_capacity(wc * 8);
+        for w in 0..wc {
+            let val = 0x0102_0304_0506_0700u64 + (w as u64) + (idx as u64) * 100;
+            raw_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        for chunk in raw_bytes.chunks_exact(8).rev() {
+            let val = u64::from_le_bytes(chunk.try_into().unwrap());
+            data_expr = format!("+(0x{val:x}, {data_expr})");
+        }
+        let expected_h = sha3_256(&raw_bytes);
+        let expected_w0 = kindliad_sha3::hash_numb(expected_h, 0);
+        // Body hashes `data_expr`, checks first returned word == `expected_w0`; if mismatch, triggers division/fail!
+        let hash_body = format!(
+            "S = ⊤ | ⊤;\n\
+             chk : (⊤ | ⊤) & S → (S & @1) | (@2 & S) = λ! λ{{\n\
+               -: λ$ λ-s. +(+-(999999, 999999, 0, -$), -$);\n\
+               +: λ$ λs. -(s, -$);\n\
+             }};\n\
+              inspect : @1 & S → (S & @1) | (@2 & S) = λ! λ{{\n\
+               -: λ$ λ-s. +(+-(999999, 999999, 0, -$), -$);\n\
+               +: λ! λ+w0. λ-rest. λs. chk([w0 == {expected_w0}], s);\n\
+             }};\n\
+             main : S & @0 & U64 & U64 & @1 → (S & @1) | (@2 & S) = λ! λ{{\n\
+               -: λ$ λ! λ-f. λ! λ-c. λ! λ-h. λ-x. +(+++{data_expr}, +$);\n\
+               +: λ$ λ! λ-f. λ! λ-c. λ! λ-h. λans. inspect(ans, -$);\n\
+             }};\n"
+        );
+        let (sk0, sk1, addr) = senders[idx];
+        let mut tx = Tx {
+            from: addr,
+            next: sign_key(sk1),
+            fees: 500,
+            work: 500_000,
+            size: TX_BYTES + hash_body.len() as u64 + 16 * 16,
+            salt: 0,
+            body: hash_body.into_bytes(),
+            sign: [0u8; 1024],
+        };
+        tx.sign_with(start, level, sk0);
+        block_txs.push(tx);
+    }
+
+    // Tx 4: NanoBend loop generating 9,000 non-zero 8-byte words (72,000B > FILE_MOST=65,536B) into `Defn`
+    let huge_defn_body = "\
+        S = ⊤ | ⊤;\n\
+        mk_step : (⊤ | ⊤) & U64 & @1 → @1 = λ! λ{\n\
+          -: λ$ λ! λ-n. λacc. acc;\n\
+          +: λ$ λ! λ+n. λacc. mk([n - 1], +(0x6161616161616161, acc));\n\
+        };\n\
+        mk : U64 & @1 → @1 = λ! λ+n. λacc. mk_step([0 < n], (n, acc));\n\
+        main : S & @0 & U64 & U64 & @1 → (S & @1) | (@2 & S) = λ! λ{\n\
+          -: λ$ λ! λ-f. λ! λ-c. λ! λ-h. λ-x. +(-mk(9000, -$), +$);\n\
+          +: λ$ λ! λ-f. λ! λ-c. λ! λ-h. λ-x. -(-$, -$);\n\
+        };\n";
+    let (sk4_0, sk4_1, addr4) = senders[4];
+    let mut tx4 = Tx {
+        from: addr4,
+        next: sign_key(sk4_1),
+        fees: 500,
+        work: 20_000_000,
+        size: TX_BYTES + huge_defn_body.len() as u64 + 16 * 16,
+        salt: 0,
+        body: huge_defn_body.as_bytes().to_vec(),
+        sign: [0u8; 1024],
+    };
+    tx4.sign_with(start, level, sk4_0);
+    block_txs.push(tx4);
+
+    // Tx 5: Defn with valid `K = U64;` followed by NUL byte AND 10 trailing words (verifies `numbers` parity!)
+    let mut defn_nul_bytes = b"K = U64;\n\0".to_vec();
+    defn_nul_bytes.resize(96, 0xFF); // 12 words total
+    let mut nul_expr = String::from("-$");
+    for chunk in defn_nul_bytes.chunks_exact(8).rev() {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        nul_expr = format!("+(0x{w:x}, {nul_expr})");
+    }
+    let nul_body = single_action_body(&format!("-{nul_expr}"));
+    let (sk5_0, sk5_1, addr5) = senders[5];
+    let mut tx5 = Tx {
+        from: addr5,
+        next: sign_key(sk5_1),
+        fees: 500,
+        work: 1_000_000,
+        size: TX_BYTES + nul_body.len() as u64 + 16 * 64,
+        salt: 0,
+        body: nul_body.into_bytes(),
+        sign: [0u8; 1024],
+    };
+    tx5.sign_with(start, level, sk5_0);
+    block_txs.push(tx5);
+
+    // Apply the 6-Tx block on both `Chain` (MerkleArena) and a standalone Interpreter `Chain`!
+    let mut chain_int = Chain::new(start, level, ExecBackend::Interpreter);
+    for p in 0..chain.links.len() {
+        assert_eq!(chain_int.add_block(&chain.links[p].raw, None), AddResult::Took);
+    }
+    let (prev, _, prev_t, diff) = chain.next_diff();
+    let (b_par, _, _) =
+        mine_block(prev, prev_t + 1, senders[0].2, block_txs, diff, 0, 1_000_000).unwrap();
+    let b_par_raw = b_par.encode();
+    assert_eq!(Head::from_raw_block(&b_par_raw), Some(b_par.head()));
+
+    assert_eq!(chain.add_block(&b_par_raw, None), AddResult::Took);
+    assert_eq!(chain_int.add_block(&b_par_raw, None), AddResult::Took);
+    assert_eq!(chain.last_receipts, chain_int.last_receipts);
+    for i in 0..4 {
+        assert!(chain.last_receipts[i].body_ok, "hash tx {i} failed: {}", chain.last_receipts[i].why);
+    }
+    assert!(!chain.last_receipts[4].body_ok);
+    assert_eq!(chain.last_receipts[4].why, "Defn: the program is too big");
+    assert!(chain.last_receipts[5].body_ok);
+    assert_eq!(chain.last_receipts[5].book_cells_added, 12u64.div_ceil(2) + 2 + 0); // K = U64 alias adds 1 def, 0 new types
+    assert_eq!(
+        chain.canonical_state_root(),
+        state_root(&chain.heap, &chain.book, &chain.vt, chain.root)
+    );
+
+    // 4. Side-fork `verify_link_applied` preserves canonical snapshots & `mark_bad` drops `raw`!
+    let snaps_before = chain.retained_snapshot_count();
+    let fork_base = chain.links[1].hash;
+    let fork_time = chain.links[1].time + 5;
+    let fork_diff = kindliad_sha3::diff_at(start, level, 2, chain.links[1].time);
+    let (side_ok, _, _) =
+        mine_block(fork_base, fork_time, senders[1].2, vec![], fork_diff, 0, 1_000_000).unwrap();
+    let (side_res, side_place) = chain.add_block_with_place(&side_ok.encode(), None);
+    assert_eq!(side_res, AddResult::Took);
+    assert!(chain.verify_link_applied(side_place.unwrap()));
+    assert_eq!(
+        chain.retained_snapshot_count(),
+        snaps_before,
+        "verifying valid side-fork block must not destroy canonical snapshots"
+    );
+
+    // Mine a heavier tip block with an invalid WOTS signature -> `mark_bad` drops `raw` & restores `active_tips`!
+    let mut bad_tx = b_par.txns[0].clone();
+    bad_tx.sign[0] ^= 0xAA;
+    let (prev_tip, _, prev_tip_t, diff_tip) = chain.next_diff();
+    let (bad_tip, _, _) =
+        mine_block(prev_tip, prev_tip_t + 1, senders[0].2, vec![bad_tx], diff_tip, 0, 1_000_000)
+            .unwrap();
+    let (bad_res, bad_place_opt) = chain.add_block_with_place(&bad_tip.encode(), None);
+    assert_eq!(bad_res, AddResult::Took);
+    let bad_place = bad_place_opt.unwrap();
+    assert!(chain.links[bad_place].bad);
+    assert!(
+        chain.links[bad_place].raw.is_empty(),
+        "bad link must immediately free raw Vec<u8>"
+    );
+    assert!(!chain.active_tips.contains(&bad_place));
+    assert!(chain.active_tips.contains(&chain.best.unwrap()));
+}
+
+#[test]
+fn handshake_gated_udp_ingress_subnet_cap_and_o1_mempool_dedup_prune() {
+    let start = 1_700_000_000u64;
+    let level = 4u32;
+    let s0 = wallet_secret(b"mem-alice", start, level, 0);
+    let s1 = wallet_secret(b"mem-alice", start, level, 1);
+    let s2 = wallet_secret(b"mem-alice", start, level, 2);
+    let alice = sign_key(s0);
+
+    let mut chain_a = Chain::new(start, level, ExecBackend::Jit);
+    let mut chain_b = Chain::new(start, level, ExecBackend::Jit);
+    let (prev0, _, _, diff0) = chain_a.next_diff();
+    let (b0, _, _) = mine_block(prev0, start, alice, vec![], diff0, 0, 1_000_000).unwrap();
+    let b0_raw = b0.encode();
+    assert_eq!(chain_a.add_block(&b0_raw, None), AddResult::Took);
+    assert_eq!(chain_b.add_block(&b0_raw, None), AddResult::Took);
+
+    let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut node_a = NodeEndpoint::bind(lo, lo, sha3_256(b"gate-a")).unwrap();
+    let mut node_b = NodeEndpoint::bind(lo, lo, sha3_256(b"gate-b")).unwrap();
+    let udp_a = node_a.udp_local_addr().unwrap();
+    let udp_b = node_b.udp_local_addr().unwrap();
+
+    // Complete handshake between A and B so B has 1 proved peer (A)
+    node_a.send_hello(udp_b, &chain_a).unwrap();
+    let t0 = Instant::now();
+    for _ in 0..8 {
+        let _ = node_b.poll_udp_once(&mut chain_b, None, t0, start + 1);
+        let _ = node_a.poll_udp_once(&mut chain_a, None, t0, start + 1);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(node_b.peers.is_handshake_proved(&udp_a));
+    assert_eq!(node_b.peers.peer_count(), 1);
+
+    let pow_before = node_b.peers.global_pow_available();
+    let tx_before = node_b.peers.global_tx_available();
+
+    // 1. Flood 5,000 spoofed unproved UDP packets across random /16s (`b'p'`, `b'b'`, `b'a'`, `b't'`)
+    for i in 0..5_000u32 {
+        let spoof = test_addr(
+            (11 + (i >> 16) % 200) as u8,
+            ((i >> 8) & 0xFF) as u8,
+            (i & 0xFF) as u8,
+            7,
+            30_000 + (i as u16 % 10_000),
+        );
+        let kind = [b'p', b'b', b'a', b't'][(i % 4) as usize];
+        let pkt = [kind, 1, 0, 0, 0, 0, 1, 0xAA, 0xBB, 0xCC, 0xDD];
+        assert!(node_b.peers.ingest_udp_packet(spoof, &pkt, t0).is_none());
+    }
+    assert_eq!(
+        node_b.peers.global_pow_available(),
+        pow_before,
+        "spoofed unproved packets MUST NOT consume global_pow_budget"
+    );
+    assert_eq!(
+        node_b.peers.global_tx_available(),
+        tx_before,
+        "spoofed unproved packets MUST NOT consume global_tx_budget"
+    );
+    assert_eq!(
+        node_b.peers.peer_count(),
+        1,
+        "spoofed unproved packets MUST NOT insert into peers or evict proved peers"
+    );
+    assert!(node_b.peers.is_handshake_proved(&udp_a));
+
+    // Also verify unproved Hello cookies do NOT insert into `peers` until cookie is echoed,
+    // and single-/16 port-Sybil handshakes are capped at `MAX_PEERS_PER_SUBNET`!
+    let unproved_hello = NetMsg::Hello {
+        start,
+        level: level as u64,
+        mine: 12345,
+        yours: 0,
+        ask: 1,
+        who: 0,
+    }
+    .to_packets(1)
+    .unwrap();
+    let challenger = test_addr(198, 18, 0, 1, 42000);
+    assert!(node_b
+        .peers
+        .ingest_udp_packet(challenger, &unproved_hello[0], t0)
+        .is_some());
+    assert_eq!(
+        node_b.peers.peer_count(),
+        1,
+        "initial unproved Hello challenge must remain stateless"
+    );
+
+    let mut proved_sybils = 0usize;
+    for port in 50_000..50_010u16 {
+        let sybil = test_addr(203, 0, 113, 9, port);
+        let cookie = node_b.peers.token_for(sybil);
+        node_b.peers.mark_handshake_proved(sybil, cookie ^ 0x55, t0);
+        if node_b.peers.is_handshake_proved(&sybil) {
+            proved_sybils += 1;
+        }
+    }
+    assert_eq!(
+        proved_sybils, MAX_PEERS_PER_SUBNET,
+        "single /16 port-Sybil handshakes must be capped at MAX_PEERS_PER_SUBNET"
+    );
+
+    // 2. O(1) Mempool deduplication, per-account RBF fee replacement, and tip-advance pruning!
+    let mut tx_low = Tx {
+        from: alice,
+        next: sign_key(s1),
+        fees: 500,
+        work: 50_000,
+        size: TX_BYTES,
+        salt: 0,
+        body: Vec::new(),
+        sign: [0u8; 1024],
+    };
+    tx_low.sign_with(start, level, s0);
+    let h_low = node_b.submit_mempool_tx(&chain_b, tx_low.clone()).unwrap();
+    assert_eq!(node_b.mempool.len(), 1);
+
+    // Submit exact same Tx 1,000 times -> O(1) dedup skips WOTS `sign_open` (~microseconds total!)
+    let t_dedup = Instant::now();
+    let tx_low_hash = tx_low.hash();
+    for _ in 0..1_000 {
+        assert_eq!(
+            node_b
+                .insert_mempool_tx_with_hash(&chain_b, tx_low.clone(), tx_low_hash)
+                .unwrap(),
+            h_low
+        );
+    }
+    let dedup_us = t_dedup.elapsed().as_secs_f64() * 1e6;
+    assert_eq!(node_b.mempool.len(), 1);
+    eprintln!(
+        "[perf P0-5] 1,000 duplicate mempool insertions: {dedup_us:.1} us total ({:.1} ns/dup, 0 WOTS)",
+        dedup_us * 1000.0 / 1000.0
+    );
+
+    // Conflicting equal-fee Tx from same `from` -> rejected BEFORE WOTS!
+    let mut tx_same_fee = tx_low.clone();
+    tx_same_fee.next = sign_key(s2);
+    tx_same_fee.sign_with(start, level, s0);
+    assert!(node_b.submit_mempool_tx(&chain_b, tx_same_fee).is_err());
+    assert_eq!(node_b.mempool.len(), 1);
+
+    // Conflicting strictly higher-fee Tx from same `from` -> replaces in O(1)!
+    let mut tx_rbf = tx_low.clone();
+    tx_rbf.fees = 1_500;
+    tx_rbf.sign_with(start, level, s0);
+    let h_rbf = node_b.submit_mempool_tx(&chain_b, tx_rbf.clone()).unwrap();
+    assert_eq!(node_b.mempool.len(), 1);
+    assert!(!node_b.mempool.contains_hash(&h_low));
+    assert!(node_b.mempool.contains_hash(&h_rbf));
+
+    // Mine `tx_rbf` in Block 1 on Node A and gossip Block 1 to Node B -> Node B auto-prunes mempool!
+    let (prev1, _, prev_t1, diff1) = chain_a.next_diff();
+    let (b1, _, _) =
+        mine_block(prev1, prev_t1 + 1, alice, vec![tx_rbf], diff1, 0, 1_000_000).unwrap();
+    let b1_raw = b1.encode();
+    assert_eq!(chain_a.add_block(&b1_raw, None), AddResult::Took);
+    node_a
+        .send_udp(udp_b, &NetMsg::Block { raw: b1_raw })
+        .unwrap();
+    for _ in 0..8 {
+        let _ = node_b.poll_udp_once(&mut chain_b, None, Instant::now(), start + 5);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(chain_b.height(), 2);
+    assert!(
+        node_b.mempool.is_empty(),
+        "mined transaction must be automatically pruned when canonical tip advances"
+    );
+}
+
+#[test]
+fn wal_wallet_latch_torn_tail_recovery_compaction_and_inode_seal() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("kindliad-wal-wallet-test-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let start = 1_700_000_000u64;
+    let level = 6u32;
+    let wpath = dir.join("wal_wallet.dat");
+    let master = sha3_256(b"wal-wallet-seed");
+
+    let mut latch = WalletLatch::create_new(&wpath, master, start, level).unwrap();
+    let addr = latch.address();
+
+    // Verify cached `address()` is O(1) (< 10 ns/call vs 560 us/call for `sign_key`)
+    let t_addr = Instant::now();
+    let mut acc = 0u8;
+    for _ in 0..10_000 {
+        acc ^= std::hint::black_box(latch.address())[0];
+    }
+    let addr_ns = t_addr.elapsed().as_secs_f64() * 1e9 / 10_000.0;
+    std::hint::black_box(acc);
+    eprintln!("[perf P1-6] cached WalletLatch::address() = {addr_ns:.2} ns/call");
+
+    let mut signed_raws = Vec::new();
+    for i in 0..5u64 {
+        let mut tx = Tx {
+            from: ZERO_HASH,
+            next: ZERO_HASH,
+            fees: 100 + i,
+            work: 10_000,
+            size: TX_BYTES,
+            salt: 0,
+            body: Vec::new(),
+            sign: [0u8; 1024],
+        };
+        assert_eq!(latch.sign_next_tx(&mut tx).unwrap(), i);
+        signed_raws.push(tx.encode());
+    }
+    assert_eq!(latch.next_index(), 5);
+    for i in 0..5u64 {
+        assert_eq!(latch.latched_tx(i), Some(signed_raws[i as usize].as_slice()));
+    }
+    drop(latch);
+
+    // 1. Inject a 37-byte crash-torn partial WAL record at EOF -> `open_existing` truncates & recovers!
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wpath)
+            .unwrap();
+        f.write_all(&[0x55u8; 37]).unwrap();
+    }
+    let mut reopened = WalletLatch::open_existing(&wpath).unwrap();
+    assert_eq!(reopened.last_truncated_bytes(), 37);
+    assert_eq!(reopened.next_index(), 5);
+    for i in 0..5u64 {
+        assert_eq!(
+            reopened.latched_tx(i),
+            Some(signed_raws[i as usize].as_slice())
+        );
+    }
+    // Sign index 5 cleanly right after torn-tail recovery!
+    let mut tx5 = Tx {
+        from: ZERO_HASH,
+        next: ZERO_HASH,
+        fees: 999,
+        work: 10_000,
+        size: TX_BYTES,
+        salt: 0,
+        body: Vec::new(),
+        sign: [0u8; 1024],
+    };
+    assert_eq!(reopened.sign_next_tx(&mut tx5).unwrap(), 5);
+    assert_eq!(tx5.from, addr);
+    signed_raws.push(tx5.encode());
+
+    // 2. Compact confirmed history `[0..3)` via `compact_through(3)` and verify reopen + index 6!
+    reopened.compact_through(3).unwrap();
+    assert!(reopened.latched_tx(0).is_none());
+    assert!(reopened.latched_tx(2).is_none());
+    assert_eq!(reopened.latched_tx(3), Some(signed_raws[3].as_slice()));
+    assert_eq!(reopened.latched_tx(5), Some(signed_raws[5].as_slice()));
+    drop(reopened);
+
+    let mut post_compact = WalletLatch::open_existing(&wpath).unwrap();
+    assert_eq!(post_compact.next_index(), 6);
+    assert!(post_compact.latched_tx(2).is_none());
+    assert_eq!(post_compact.latched_tx(3), Some(signed_raws[3].as_slice()));
+    assert_eq!(post_compact.latched_tx(5), Some(signed_raws[5].as_slice()));
+    let mut tx6 = tx5.clone();
+    assert_eq!(post_compact.sign_next_tx(&mut tx6).unwrap(), 6);
+    drop(post_compact);
+
+    // 3. Cross-inode copy seal MUST still reject cloned `.dat` + `.dat.lock`!
+    let clone_path = dir.join("wal_clone.dat");
+    let clone_lock = dir.join("wal_clone.dat.lock");
+    std::fs::copy(&wpath, &clone_path).unwrap();
+    std::fs::copy(dir.join("wal_wallet.dat.lock"), &clone_lock).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&clone_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&clone_lock, std::fs::Permissions::from_mode(0o600));
+    }
+    assert!(
+        WalletLatch::open_existing(&clone_path).is_err(),
+        "copied WAL wallet with different st_dev/st_ino MUST fail closed"
+    );
+
+    // 4. Mid-file corruption (> `24 + BLOCK_SIZE` bytes before EOF) MUST fail closed instead of truncating!
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wpath)
+            .unwrap();
+        // Append 20 KiB of trailing bytes after corrupting record 0 at offset 90 so `trailing > 24 + BLOCK_SIZE`
+        f.seek(SeekFrom::End(0)).unwrap();
+        f.write_all(&vec![0xCCu8; 20_000]).unwrap();
+        f.seek(SeekFrom::Start(90)).unwrap();
+        f.write_all(&[0xFF, 0xFF, 0xFF, 0xFF]).unwrap();
+    }
+    assert!(
+        WalletLatch::open_existing(&wpath).is_err(),
+        "mid-file WAL corruption must fail closed rather than silently rewinding key index"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

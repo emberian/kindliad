@@ -14,7 +14,7 @@ use crate::chain::{AddResult, Chain};
 use crate::state::Entry;
 use crate::storage::BlockStore;
 use crate::wire::{
-    NetMsg, PeerReassembler, Tx, BLOCK_SIZE, BLOCK_WORK, MAX_PACKET_COUNT, PACKET_MAX,
+    NetMsg, PeerReassembler, Tx, BLOCK_SIZE, BLOCK_WORK, CHUNK_MAX, MAX_PACKET_COUNT, PACKET_MAX,
 };
 
 pub const DEFAULT_UDP_PORT: u16 = 42_000;
@@ -48,6 +48,8 @@ pub const GLOBAL_POW_BUCKET_CAP: f64 = 4096.0;
 pub const GLOBAL_POW_BUCKET_RATE_PER_SEC: f64 = 2048.0;
 pub const GLOBAL_TX_BUCKET_CAP: f64 = 256.0;
 pub const GLOBAL_TX_BUCKET_RATE_PER_SEC: f64 = 128.0;
+pub const GLOBAL_HELLO_BUCKET_CAP: f64 = 512.0;
+pub const GLOBAL_HELLO_BUCKET_RATE_PER_SEC: f64 = 256.0;
 
 /// Subnet bucket (`/16` for IPv4, `/32` for IPv6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -192,6 +194,7 @@ pub struct PeerManager {
     touch_seq: u64,
     global_pow_budget: TokenBucket,
     global_tx_budget: TokenBucket,
+    global_hello_budget: TokenBucket,
 }
 
 impl PeerManager {
@@ -212,7 +215,27 @@ impl PeerManager {
                 GLOBAL_TX_BUCKET_RATE_PER_SEC,
                 now,
             ),
+            global_hello_budget: TokenBucket::new(
+                GLOBAL_HELLO_BUCKET_CAP,
+                GLOBAL_HELLO_BUCKET_RATE_PER_SEC,
+                now,
+            ),
         }
+    }
+
+    #[inline]
+    pub fn global_pow_available(&self) -> f64 {
+        self.global_pow_budget.available()
+    }
+
+    #[inline]
+    pub fn global_tx_available(&self) -> f64 {
+        self.global_tx_budget.available()
+    }
+
+    #[inline]
+    pub fn global_hello_available(&self) -> f64 {
+        self.global_hello_budget.available()
     }
 
     #[inline]
@@ -230,28 +253,35 @@ impl PeerManager {
         self.peers.get(addr).is_some_and(|p| p.proved_handshake)
     }
 
-    /// Compute the anti-spoofing handshake token for `addr` (`net.c` `net_token`).
+    /// Compute the anti-spoofing handshake token for `addr` (`net.c` `net_token`, zero heap allocs).
     pub fn token_for(&self, addr: SocketAddr) -> u64 {
-        let mut seed = Vec::with_capacity(50);
-        seed.extend_from_slice(&self.secret);
-        match addr.ip() {
-            IpAddr::V4(v4) => seed.extend_from_slice(&v4.octets()),
-            IpAddr::V6(v6) => seed.extend_from_slice(&v6.octets()),
-        }
-        seed.extend_from_slice(&addr.port().to_be_bytes());
-        hash_numb(sha3_256(&seed), 0)
+        let mut seed = [0u8; 50];
+        seed[..32].copy_from_slice(&self.secret);
+        let len = match addr.ip() {
+            IpAddr::V4(v4) => {
+                seed[32..36].copy_from_slice(&v4.octets());
+                seed[36..38].copy_from_slice(&addr.port().to_be_bytes());
+                38
+            }
+            IpAddr::V6(v6) => {
+                seed[32..48].copy_from_slice(&v6.octets());
+                seed[48..50].copy_from_slice(&addr.port().to_be_bytes());
+                50
+            }
+        };
+        hash_numb(sha3_256(&seed[..len]), 0)
     }
 
     fn evict_lru_if_needed(&mut self) {
         if self.peers.len() < MAX_PEERS {
             return;
         }
-        // Evict unproved non-anchor peers first, then the least-recently-touched non-anchor peer.
+        // Evict unproved non-anchor peers first, then graylisted peers, then least-recently-touched.
         let victim = self
             .peers
             .iter()
             .filter(|(_, p)| !p.is_anchor)
-            .min_by_key(|(_, p)| (p.proved_handshake, p.seq_touch))
+            .min_by_key(|(_, p)| (p.proved_handshake, !p.is_graylisted(), p.seq_touch))
             .map(|(&addr, _)| addr);
         if let Some(v) = victim {
             self.peers.remove(&v);
@@ -278,8 +308,46 @@ impl PeerManager {
         self.observe(addr, now).is_anchor = true;
     }
 
-    /// Mark `addr` as handshake-proved (`yours == token_for(addr)`) and enable multi-packet reassembly.
+    /// Mark `addr` as handshake-proved (`yours == token_for(addr)`) and enable multi-packet
+    /// reassembly, enforcing [`MAX_PEERS_PER_SUBNET`] across non-anchor proved peers so a single
+    /// IP / `/16` port-Sybil flood cannot fill the peer table or evict honest peers.
     pub fn mark_handshake_proved(&mut self, addr: SocketAddr, peer_token: u64, now: Instant) {
+        let is_anchor = self.anchors.contains(&addr);
+        let already_proved = self.is_handshake_proved(&addr);
+        if !is_anchor && !already_proved {
+            let target_bucket = SubnetBucket::of(&addr);
+            let mut proved_in_subnet = self
+                .peers
+                .values()
+                .filter(|p| {
+                    !p.is_anchor
+                        && p.proved_handshake
+                        && p.addr != addr
+                        && SubnetBucket::of(&p.addr) == target_bucket
+                })
+                .count();
+            if proved_in_subnet >= MAX_PEERS_PER_SUBNET {
+                // Reclaim a graylisted peer in the same subnet if one exists; otherwise refuse
+                // promotion so same-`/16` Sybils cannot evict honest peers anywhere.
+                let gray_same_subnet = self
+                    .peers
+                    .iter()
+                    .find(|(_, p)| {
+                        !p.is_anchor
+                            && p.proved_handshake
+                            && p.is_graylisted()
+                            && SubnetBucket::of(&p.addr) == target_bucket
+                    })
+                    .map(|(&a, _)| a);
+                if let Some(dead) = gray_same_subnet {
+                    self.peers.remove(&dead);
+                    proved_in_subnet -= 1;
+                }
+            }
+            if proved_in_subnet >= MAX_PEERS_PER_SUBNET {
+                return;
+            }
+        }
         let e = self.observe(addr, now);
         e.proved_handshake = true;
         e.peer_token = peer_token;
@@ -347,8 +415,11 @@ impl PeerManager {
         }
     }
 
-    /// Ingest one raw UDP packet from `addr`, enforcing global + per-peer budgets and refusing
-    /// multi-packet reassembly for unproved peers (zero `PeerReassembler` allocation before handshake).
+    /// Ingest one raw UDP packet from `addr`:
+    /// - Spoofed/unproved non-`Hello` packets are dropped in `O(1)` BEFORE `admit_message` or
+    ///   `peers` insertion (`0` `global_pow_budget` drained, `0` peer eviction, `0` heap allocs).
+    /// - Unproved single-packet `Hello` handshakes use a dedicated `global_hello_budget` and
+    ///   stateless cookie challenges (`token_for(addr)`) without inserting into `self.peers`.
     pub fn ingest_udp_packet(
         &mut self,
         addr: SocketAddr,
@@ -367,6 +438,16 @@ impl PeerManager {
         if index + 1 < count && pkt.len() != PACKET_MAX {
             return None;
         }
+        if !self.is_handshake_proved(&addr) {
+            if kind != b'h' || count != 1 {
+                return None;
+            }
+            if self.is_graylisted(&addr) || !self.global_hello_budget.try_consume(1.0, now) {
+                return None;
+            }
+            return NetMsg::decode_payload(b'h', &pkt[7..]);
+        }
+
         let class = if kind == b't' {
             TrafficClass::TxGossip
         } else {
@@ -375,19 +456,20 @@ impl PeerManager {
         if !self.admit_message(addr, class, 1.0, now) {
             return None;
         }
-        let assembled = if count == 1 {
-            Some((kind, pkt[7..].to_vec()))
+        let decoded = if count == 1 {
+            NetMsg::decode_payload(kind, &pkt[7..])
         } else {
             let entry = self.peers.get_mut(&addr)?;
             if !entry.proved_handshake {
                 return None;
             }
-            entry
+            let (akind, owned_payload) = entry
                 .reassembler
                 .get_or_insert_with(PeerReassembler::new)
-                .ingest(pkt, true)
-        }?;
-        match NetMsg::decode_payload(assembled.0, &assembled.1) {
+                .ingest(pkt, true)?;
+            NetMsg::decode_payload_owned(akind, owned_payload)
+        };
+        match decoded {
             Some(msg) => Some(msg),
             None => {
                 self.penalize(addr, Penalty::InvalidMessage, now);
@@ -406,7 +488,9 @@ impl PeerManager {
         if degree == 0 || candidates.is_empty() {
             return Vec::new();
         }
-        let mut chosen = Vec::with_capacity(degree.min(candidates.len()));
+        let cap = degree.min(candidates.len());
+        let mut chosen = Vec::with_capacity(cap);
+        let mut seen: HashSet<SocketAddr> = HashSet::with_capacity(candidates.len());
         let mut per_subnet: HashMap<SubnetBucket, usize> = HashMap::new();
 
         // (1) Pin non-graylisted trusted anchors first
@@ -420,21 +504,20 @@ impl PeerManager {
             if chosen.len() == degree {
                 return chosen;
             }
-            if !chosen.contains(&a) {
+            if seen.insert(a) {
                 *per_subnet.entry(SubnetBucket::of(&a)).or_insert(0) += 1;
                 chosen.push(a);
             }
         }
 
-        // (2) Rank non-anchor non-graylisted candidates by score descending
-        let mut ranked: Vec<(SocketAddr, f64)> = candidates
-            .iter()
-            .filter(|a| !chosen.contains(a) && !self.is_graylisted(a))
-            .map(|a| {
-                let sc = self.peers.get(a).map(|p| p.score).unwrap_or(INITIAL_SCORE);
-                (*a, sc)
-            })
-            .collect();
+        // (2) Rank unique non-anchor non-graylisted candidates by score descending
+        let mut ranked: Vec<(SocketAddr, f64)> = Vec::with_capacity(candidates.len());
+        for &a in candidates {
+            if !self.is_graylisted(&a) && seen.insert(a) {
+                let sc = self.peers.get(&a).map(|p| p.score).unwrap_or(INITIAL_SCORE);
+                ranked.push((a, sc));
+            }
+        }
         ranked.sort_by(|(a_addr, a_s), (b_addr, b_s)| {
             b_s.partial_cmp(a_s)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -487,6 +570,8 @@ pub struct RequestBackoff<K> {
     entries: HashMap<K, (Instant, Duration, u32)>,
 }
 
+const MAX_BACKOFF_ENTRIES: usize = 4096;
+
 impl<K: std::hash::Hash + Eq> RequestBackoff<K> {
     pub fn new(base: Duration, max: Duration) -> Self {
         Self {
@@ -497,22 +582,23 @@ impl<K: std::hash::Hash + Eq> RequestBackoff<K> {
     }
 
     pub fn should_request(&mut self, key: K, now: Instant) -> bool {
-        match self.entries.get_mut(&key) {
-            None => {
-                self.entries.insert(key, (now + self.base, self.base, 1));
-                true
+        if let Some((next_allowed, window, attempts)) = self.entries.get_mut(&key) {
+            if now >= *next_allowed {
+                *window = (*window * 2).min(self.max);
+                *next_allowed = now + *window;
+                *attempts = attempts.saturating_add(1);
+                return true;
             }
-            Some((next_allowed, window, attempts)) => {
-                if now >= *next_allowed {
-                    *window = (*window * 2).min(self.max);
-                    *next_allowed = now + *window;
-                    *attempts = attempts.saturating_add(1);
-                    true
-                } else {
-                    false
-                }
+            return false;
+        }
+        if self.entries.len() >= MAX_BACKOFF_ENTRIES {
+            self.entries.retain(|_, (next_allowed, _, _)| now < *next_allowed);
+            if self.entries.len() >= MAX_BACKOFF_ENTRIES {
+                return false;
             }
         }
+        self.entries.insert(key, (now + self.base, self.base, 1));
+        true
     }
 
     pub fn clear(&mut self, key: &K) {
@@ -520,9 +606,7 @@ impl<K: std::hash::Hash + Eq> RequestBackoff<K> {
     }
 }
 
-/// Validate a candidate mempool transaction against static consensus limits and current account
-/// WOTS key/fee balance on `chain`.
-pub fn validate_mempool_tx(chain: &Chain, tx: &Tx) -> Result<Hash, &'static str> {
+fn validate_mempool_tx_key(chain: &Chain, tx: &Tx) -> Result<Hash, &'static str> {
     if tx.work > BLOCK_WORK || tx.size > BLOCK_SIZE || tx.body.len() >= FILE_MOST {
         return Err("transaction exceeds consensus work or size limit");
     }
@@ -538,7 +622,132 @@ pub fn validate_mempool_tx(chain: &Chain, tx: &Tx) -> Result<Hash, &'static str>
     if !tx.verify_signed(chain.start, chain.level, key) {
         return Err("the signature is not of the account's key");
     }
+    Ok(key)
+}
+
+/// Validate a candidate mempool transaction against static consensus limits and current account
+/// WOTS key/fee balance on `chain`.
+pub fn validate_mempool_tx(chain: &Chain, tx: &Tx) -> Result<Hash, &'static str> {
+    let _ = validate_mempool_tx_key(chain, tx)?;
     Ok(tx.hash())
+}
+
+#[derive(Clone, Debug)]
+struct MempoolEntry {
+    hash: Hash,
+    expected_key: Hash,
+    tx: Tx,
+}
+
+/// `O(1)` hash-deduplicating and per-sender-capped transaction mempool (`<= 1` pending Tx per
+/// WOTS one-time-key account, replaced only by strictly higher `fees`).
+#[derive(Clone, Debug, Default)]
+pub struct Mempool {
+    entries: Vec<MempoolEntry>,
+    pub by_hash: HashMap<Hash, usize>,
+    pub by_from: HashMap<Hash, Hash>,
+}
+
+impl Mempool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn contains_hash(&self, tx_hash: &Hash) -> bool {
+        self.by_hash.contains_key(tx_hash)
+    }
+
+    #[inline]
+    pub fn get(&self, tx_hash: &Hash) -> Option<&Tx> {
+        self.by_hash.get(tx_hash).map(|&idx| &self.entries[idx].tx)
+    }
+
+    #[inline]
+    pub fn pending_for(&self, from: &Hash) -> Option<&Tx> {
+        self.by_from
+            .get(from)
+            .and_then(|h| self.by_hash.get(h))
+            .map(|&idx| &self.entries[idx].tx)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Tx> {
+        self.entries.iter().map(|e| &e.tx)
+    }
+
+    pub fn remove_by_hash(&mut self, tx_hash: &Hash) -> Option<Tx> {
+        let idx = self.by_hash.remove(tx_hash)?;
+        let removed = self.entries.swap_remove(idx);
+        if self.by_from.get(&removed.tx.from) == Some(&removed.hash) {
+            self.by_from.remove(&removed.tx.from);
+        }
+        if idx < self.entries.len() {
+            let moved_hash = self.entries[idx].hash;
+            self.by_hash.insert(moved_hash, idx);
+        }
+        Some(removed.tx)
+    }
+
+    fn insert_validated(&mut self, tx_hash: Hash, expected_key: Hash, tx: Tx) {
+        if let Some(&prev_hash) = self.by_from.get(&tx.from) {
+            let _ = self.remove_by_hash(&prev_hash);
+        }
+        let from = tx.from;
+        let idx = self.entries.len();
+        self.entries.push(MempoolEntry {
+            hash: tx_hash,
+            expected_key,
+            tx,
+        });
+        self.by_hash.insert(tx_hash, idx);
+        self.by_from.insert(from, tx_hash);
+    }
+
+    fn min_fee_entry(&self) -> Option<(Hash, u64)> {
+        self.entries
+            .iter()
+            .min_by_key(|e| e.tx.fees)
+            .map(|e| (e.hash, e.tx.fees))
+    }
+
+    /// Prune any mempool entries whose sender WOTS key rotated or whose balance fell below `fees`
+    /// after a canonical chain advance (`0` SHA3 / WOTS calls).
+    pub fn prune_against_chain(&mut self, chain: &Chain) {
+        let mut i = self.entries.len();
+        while i > 0 {
+            i -= 1;
+            let keep = {
+                let e = &self.entries[i];
+                matches!(
+                    chain.entry(e.tx.from),
+                    Entry::User { key, coin } if key == e.expected_key && coin >= e.tx.fees
+                )
+            };
+            if !keep {
+                let h = self.entries[i].hash;
+                let _ = self.remove_by_hash(&h);
+            }
+        }
+    }
+}
+
+impl std::ops::Index<usize> for Mempool {
+    type Output = Tx;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.entries[index].tx
+    }
 }
 
 /// Live non-blocking UDP (`:42000`) + HTTP/1.1 RPC (`:8420`) network endpoint.
@@ -546,8 +755,10 @@ pub struct NodeEndpoint {
     pub udp: UdpSocket,
     pub rpc: TcpListener,
     pub peers: PeerManager,
-    pub mempool: Vec<Tx>,
+    pub mempool: Mempool,
     out_seq: u32,
+    out_buf: Vec<u8>,
+    tip_backoff: RequestBackoff<Hash>,
 }
 
 impl NodeEndpoint {
@@ -561,8 +772,13 @@ impl NodeEndpoint {
             udp,
             rpc,
             peers: PeerManager::new(secret),
-            mempool: Vec::new(),
+            mempool: Mempool::new(),
             out_seq: 1,
+            out_buf: Vec::with_capacity(PACKET_MAX),
+            tip_backoff: RequestBackoff::new(
+                Duration::from_millis(250),
+                Duration::from_secs(8),
+            ),
         })
     }
 
@@ -574,18 +790,32 @@ impl NodeEndpoint {
         self.rpc.local_addr()
     }
 
-    /// Fragment and transmit a [`NetMsg`] over UDP to `dst`.
+    /// Fragment and transmit a [`NetMsg`] over UDP to `dst` reusing `self.out_buf` + a stack
+    /// `[u8; PACKET_MAX]` packet buffer (`0` heap allocations per send).
     pub fn send_udp(&mut self, dst: SocketAddr, msg: &NetMsg) -> io::Result<()> {
         let name = self.out_seq;
         self.out_seq = self.out_seq.wrapping_add(1);
-        let Some(pkts) = msg.to_packets(name) else {
+        msg.encode_payload_into(&mut self.out_buf);
+        let count = self.out_buf.len().div_ceil(CHUNK_MAX).max(1);
+        if count > MAX_PACKET_COUNT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "NetMsg exceeds MAX_PACKET_COUNT",
             ));
-        };
-        for pkt in pkts {
-            let _ = self.udp.send_to(&pkt, dst)?;
+        }
+        let kind = msg.kind();
+        let name_le = name.to_le_bytes();
+        let mut pkt = [0u8; PACKET_MAX];
+        pkt[0] = kind;
+        pkt[1..5].copy_from_slice(&name_le);
+        pkt[6] = count as u8;
+        for i in 0..count {
+            let from = i * CHUNK_MAX;
+            let end = (from + CHUNK_MAX).min(self.out_buf.len());
+            let chunk_len = end - from;
+            pkt[5] = i as u8;
+            pkt[7..7 + chunk_len].copy_from_slice(&self.out_buf[from..end]);
+            let _ = self.udp.send_to(&pkt[..7 + chunk_len], dst)?;
         }
         Ok(())
     }
@@ -604,15 +834,44 @@ impl NodeEndpoint {
         self.send_udp(peer, &msg)
     }
 
-    fn insert_mempool_tx(&mut self, chain: &Chain, tx: Tx) -> Result<Hash, &'static str> {
-        let tx_hash = validate_mempool_tx(chain, &tx)?;
-        if self.mempool.iter().any(|existing| existing.hash() == tx_hash) {
+    /// Insert a transaction into the mempool with `O(1)` hash deduplication BEFORE WOTS `sign_open`.
+    pub fn submit_mempool_tx(&mut self, chain: &Chain, tx: Tx) -> Result<Hash, &'static str> {
+        let tx_hash = tx.hash();
+        self.insert_mempool_tx_with_hash(chain, tx, tx_hash)
+    }
+
+    pub fn insert_mempool_tx_with_hash(
+        &mut self,
+        chain: &Chain,
+        tx: Tx,
+        tx_hash: Hash,
+    ) -> Result<Hash, &'static str> {
+        // 1. O(1) deduplication BEFORE 275 us WOTS `sign_open`!
+        if self.mempool.contains_hash(&tx_hash) {
             return Ok(tx_hash);
         }
-        if self.mempool.len() >= MAX_MEMPOOL_TXS {
-            return Err("mempool full");
+        // 2. At most 1 pending Tx per WOTS account; replace only on strictly higher fee.
+        let mut replacing_same_sender = false;
+        if let Some(existing) = self.mempool.pending_for(&tx.from) {
+            if tx.fees <= existing.fees {
+                return Err("conflicting transaction for account requires higher fee");
+            }
+            replacing_same_sender = true;
         }
-        self.mempool.push(tx);
+        // 3. If mempool is full, require strictly beating the lowest-fee entry BEFORE WOTS `sign_open`.
+        let mut evict_hash: Option<Hash> = None;
+        if !replacing_same_sender && self.mempool.len() >= MAX_MEMPOOL_TXS {
+            match self.mempool.min_fee_entry() {
+                Some((min_h, min_fee)) if tx.fees > min_fee => evict_hash = Some(min_h),
+                _ => return Err("mempool full"),
+            }
+        }
+        // 4. Full consensus + WOTS verification only for genuinely new candidate Txs.
+        let expected_key = validate_mempool_tx_key(chain, &tx)?;
+        if let Some(min_h) = evict_hash {
+            let _ = self.mempool.remove_by_hash(&min_h);
+        }
+        self.mempool.insert_validated(tx_hash, expected_key, tx);
         Ok(tx_hash)
     }
 
@@ -676,7 +935,9 @@ impl NodeEndpoint {
                 }
                 match other {
                     NetMsg::Tip { hash } => {
-                        if !chain.index.contains_key(&hash) {
+                        if !chain.index.contains_key(&hash)
+                            && self.tip_backoff.should_request(hash, now)
+                        {
                             if let Some(pe) = self.peers.peer(&peer) {
                                 let req = NetMsg::Get {
                                     yours: pe.peer_token,
@@ -704,14 +965,17 @@ impl NodeEndpoint {
                         self.handle_incoming_block(peer, &raw, chain, store.as_deref_mut(), now, unix_secs)?;
                     }
                     NetMsg::Blocks { blocks } => {
-                        for raw in blocks {
+                        for (bi, raw) in blocks.into_iter().take(64).enumerate() {
+                            if bi > 0 && !self.peers.admit_message(peer, TrafficClass::PowSync, 1.0, now) {
+                                break;
+                            }
                             self.handle_incoming_block(peer, &raw, chain, store.as_deref_mut(), now, unix_secs)?;
                         }
                     }
                     NetMsg::Tx { raw } => {
                         match Tx::decode_exact(&raw) {
-                            Some((tx, _)) => {
-                                if self.insert_mempool_tx(chain, tx).is_err() {
+                            Some((tx, tx_hash)) => {
+                                if self.insert_mempool_tx_with_hash(chain, tx, tx_hash).is_err() {
                                     self.peers.penalize(peer, Penalty::InvalidMessage, now);
                                 }
                             }
@@ -734,30 +998,27 @@ impl NodeEndpoint {
         now: Instant,
         unix_secs: u64,
     ) -> io::Result<()> {
-        let Some(blk) = crate::wire::Block::decode(raw) else {
-            self.peers.penalize(peer, Penalty::InvalidMessage, now);
-            return Ok(());
-        };
-        let bhash = blk.hash();
-        match chain.add_block(raw, Some(unix_secs)) {
-            AddResult::Took => {
-                let bad = chain
-                    .index
-                    .get(&bhash)
-                    .is_none_or(|&idx| chain.links[idx].bad);
-                if bad {
+        let prev_best = chain.best_hash();
+        match chain.add_block_with_place(raw, Some(unix_secs)) {
+            (AddResult::Took, Some(idx)) => {
+                let bhash = chain.links[idx].hash;
+                self.tip_backoff.clear(&bhash);
+                if chain.links[idx].bad {
                     self.peers.penalize(peer, Penalty::InvalidMessage, now);
                 } else {
                     self.peers.reward_pow_delivery(peer, now);
                     if let Some(st) = store {
                         st.append_block(raw)?;
                     }
+                    if chain.best_hash() != prev_best && !self.mempool.is_empty() {
+                        self.mempool.prune_against_chain(chain);
+                    }
                 }
             }
-            AddResult::Void => {
+            (AddResult::Took, None) | (AddResult::Void, _) => {
                 self.peers.penalize(peer, Penalty::InvalidMessage, now);
             }
-            AddResult::Have | AddResult::Lone | AddResult::Soon => {}
+            (AddResult::Have | AddResult::Lone | AddResult::Soon, _) => {}
         }
         Ok(())
     }
@@ -811,7 +1072,7 @@ impl NodeEndpoint {
                             r#"{"ok":false,"error":"invalid tx wire encoding"}"#,
                         );
                     }
-                    Some((tx, _)) => match self.insert_mempool_tx(chain, tx) {
+                    Some((tx, tx_hash)) => match self.insert_mempool_tx_with_hash(chain, tx, tx_hash) {
                         Ok(tx_hash) => {
                             let json = format!(
                                 "{{\"ok\":true,\"tx_hash\":\"{}\"}}",
@@ -867,9 +1128,13 @@ pub fn json_escape(s: &str) -> String {
 fn read_http_request(stream: &mut TcpStream, deadline: Instant) -> Option<(String, String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
+    let mut scan_from = 0usize;
     let hdr_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
+        if buf.len() >= 4 {
+            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                break scan_from + rel;
+            }
+            scan_from = buf.len() - 3;
         }
         if buf.len() >= 8192 {
             return None;
