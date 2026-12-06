@@ -68,7 +68,7 @@ struct ExecCtx<'a> {
     backend: ExecBackend,
     reached_files: HashSet<usize>,
     pending_book_files: Vec<usize>,
-    jit: IncrementalJit,
+    jit: &'a mut IncrementalJit,
     root: Val,
     height: u64,
     work: u64,
@@ -582,6 +582,7 @@ pub fn tx_apply_with_stats(
         None,
         None,
         None,
+        None,
         &mut scratch_buf,
         &mut scratch_stack,
         start,
@@ -602,6 +603,7 @@ fn tx_apply_internal(
     preopened_key: Option<Hash>,
     known_pre_root: Option<Hash>,
     mut merkle: Option<(&mut MerkleArena, &mut u32)>,
+    jit_cache: Option<&mut IncrementalJit>,
     scratch_buf: &mut Vec<u8>,
     scratch_stack: &mut Vec<(Val, u32)>,
     start: u64,
@@ -682,6 +684,17 @@ fn tx_apply_internal(
     *root = paid;
 
     let mark = book.mark();
+    let mut local_jit;
+    let jit_ref: &mut IncrementalJit = match jit_cache {
+        Some(j) => {
+            j.reset_for_next_tx();
+            j
+        }
+        None => {
+            local_jit = IncrementalJit::new();
+            &mut local_jit
+        }
+    };
 
     let mut work_left = tx.work;
     let mut cold_left = tx.work;
@@ -740,6 +753,8 @@ fn tx_apply_internal(
                             );
                             let init_argm = EMPTY_DATA;
 
+                            let prev_body_c = jit_ref.body_compile_count;
+                            let prev_book_c = jit_ref.book_file_compile_count;
                             let mut ctx = ExecCtx {
                                 book,
                                 vt,
@@ -749,7 +764,7 @@ fn tx_apply_internal(
                                 backend,
                                 reached_files,
                                 pending_book_files: reached_order,
-                                jit: IncrementalJit::new(),
+                                jit: jit_ref,
                                 root: paid,
                                 height,
                                 work: work_left,
@@ -778,8 +793,8 @@ fn tx_apply_internal(
                             code_cells = ctx.code_cells;
                             next_root = ctx.root;
                             jit_stats = JitCompileStats {
-                                body_compiles: ctx.jit.body_compile_count,
-                                book_file_compiles: ctx.jit.book_file_compile_count,
+                                body_compiles: ctx.jit.body_compile_count - prev_body_c,
+                                book_file_compiles: ctx.jit.book_file_compile_count - prev_book_c,
                                 total_code_bytes: ctx.jit.total_code_bytes,
                             };
                             match run_res {
@@ -820,11 +835,13 @@ fn tx_apply_internal(
 
     if !body_ok {
         book.undo(mark);
+        jit_ref.truncate_to_book_mark(mark);
         work_left = 0;
         code_cells = 0;
     } else if cold_left < work_left {
         work_left = cold_left;
     }
+    jit_ref.reset_for_next_tx();
 
     let post_root = if let Some((arena, mroot)) = merkle {
         if body_ok {
@@ -883,10 +900,24 @@ pub fn block_apply(
     height: u64,
     backend: ExecBackend,
 ) -> Result<Vec<TxReceipt>, String> {
-    block_apply_internal(book, vt, heap, root, None, block, None, start, level, height, backend)
+    block_apply_internal(
+        book,
+        vt,
+        heap,
+        root,
+        None,
+        None,
+        block,
+        None,
+        start,
+        level,
+        height,
+        backend,
+    )
 }
 
-/// Apply `block` while maintaining `Chain`'s incremental persistent `MerkleArena` root in `O(D log N)`.
+/// Apply `block` while maintaining `Chain`'s incremental persistent `MerkleArena` root in `O(D log N)`
+/// and reusing `Chain`'s persistent `IncrementalJit` cache across blocks/transactions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn block_apply_merkle(
     book: &mut Book,
@@ -895,6 +926,7 @@ pub(crate) fn block_apply_merkle(
     root: &mut Val,
     merkle: &mut MerkleArena,
     merkle_root: &mut u32,
+    jit_cache: &mut IncrementalJit,
     block: &Block,
     tx_hashes: Option<&[Hash]>,
     start: u64,
@@ -908,6 +940,7 @@ pub(crate) fn block_apply_merkle(
         heap,
         root,
         Some((merkle, merkle_root)),
+        Some(jit_cache),
         block,
         tx_hashes,
         start,
@@ -924,6 +957,7 @@ fn block_apply_internal(
     heap: &mut Heap,
     root: &mut Val,
     mut merkle: Option<(&mut MerkleArena, &mut u32)>,
+    jit_cache: Option<&mut IncrementalJit>,
     block: &Block,
     tx_hashes: Option<&[Hash]>,
     start: u64,
@@ -999,6 +1033,14 @@ fn block_apply_internal(
     let saved_merkle = merkle
         .as_ref()
         .map(|(arena, mroot)| (**mroot, arena.mark()));
+    let mut local_block_jit;
+    let jit_ref: &mut IncrementalJit = match jit_cache {
+        Some(j) => j,
+        None => {
+            local_block_jit = IncrementalJit::new();
+            &mut local_block_jit
+        }
+    };
     let mut receipts = Vec::with_capacity(block.txns.len());
     let mut cur_pre_root: Option<Hash> = None;
     let mut scratch_buf = Vec::new();
@@ -1018,6 +1060,7 @@ fn block_apply_internal(
             merkle
                 .as_mut()
                 .map(|(arena, mroot)| (&mut **arena, &mut **mroot)),
+            Some(jit_ref),
             &mut scratch_buf,
             &mut scratch_stack,
             start,
@@ -1034,6 +1077,7 @@ fn block_apply_internal(
                 heap.val_lose(*root);
                 *root = past;
                 book.undo(mark);
+                jit_ref.truncate_to_book_mark(mark);
                 if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
                     (merkle.as_mut(), saved_merkle)
                 {
@@ -1051,6 +1095,7 @@ fn block_apply_internal(
         heap.val_lose(*root);
         *root = past;
         book.undo(mark);
+        jit_ref.truncate_to_book_mark(mark);
         if let (Some((arena, mroot)), Some((old_mroot, old_mark))) = (merkle.as_mut(), saved_merkle)
         {
             **mroot = old_mroot;
@@ -1070,6 +1115,7 @@ fn block_apply_internal(
                 heap.val_lose(*root);
                 *root = past;
                 book.undo(mark);
+                jit_ref.truncate_to_book_mark(mark);
                 if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
                     (merkle.as_mut(), saved_merkle)
                 {
@@ -1084,6 +1130,7 @@ fn block_apply_internal(
             heap.val_lose(*root);
             *root = past;
             book.undo(mark);
+            jit_ref.truncate_to_book_mark(mark);
             if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
                 (merkle.as_mut(), saved_merkle)
             {

@@ -1041,16 +1041,20 @@ impl<'a> FunLower<'a> {
             p.itrs = 0;
             1
         } else {
-            if p.itrs > 0 {
-                self.ops.push(IrOp::Pay { work: p.itrs });
-                p.itrs = 0;
+            let total_pay = p.caller_itrs + p.itrs;
+            p.caller_itrs = 0;
+            p.itrs = 0;
+            if total_pay > 0 {
+                self.ops.push(IrOp::Pay { work: total_pay });
             }
-            let total_bump = p.expr_bump_cells
+            let total_bump = p.caller_bump_cells
+                + p.expr_bump_cells
                 + if self.book.spec_mode == crate::SpecMode::Kindliad {
                     pair_count as u32
                 } else {
                     0
                 };
+            p.caller_bump_cells = 0;
             p.expr_bump_cells = 0;
             if total_bump > 0 {
                 self.ops.push(IrOp::BumpCells { cells: total_bump });

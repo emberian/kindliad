@@ -4,7 +4,7 @@
 use core::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use kindliad_jit::{Book, BookMark, Heap, Val, DEFAULT_FLOW_WORDS};
+use kindliad_jit::{Book, BookMark, Heap, IncrementalJit, Val, DEFAULT_FLOW_WORDS};
 use kindliad_sha3::{
     accumulate_work, diff_at_with_mode, diff_meets, mine_pow, Diff, Hash, SpecMode, U256,
 };
@@ -77,6 +77,7 @@ pub struct Chain {
     pub root: Val,
     pub merkle: MerkleArena,
     pub merkle_root: u32,
+    pub jit_cache: IncrementalJit,
     pub origin_mark: BookMark,
     snapshots: HashMap<usize, Snapshot>,
     verified_side_links: HashSet<usize>,
@@ -119,6 +120,7 @@ impl Chain {
             root,
             merkle: MerkleArena::new(),
             merkle_root: MerkleArena::EMPTY_ROOT,
+            jit_cache: IncrementalJit::new(),
             origin_mark,
             snapshots: HashMap::new(),
             verified_side_links: HashSet::new(),
@@ -276,12 +278,14 @@ impl Chain {
                 self.root = map_none(&mut self.heap, &self.book, &self.vt);
                 self.merkle_root = MerkleArena::EMPTY_ROOT;
                 self.book.undo(self.origin_mark);
+                self.jit_cache.truncate_to_book_mark(self.origin_mark);
             }
             Some(p) => {
                 let snap = self.snapshots.get(&p).expect("target snapshot must exist");
                 self.root = self.heap.val_hold(snap.root);
                 self.merkle_root = snap.merkle_root;
                 self.book.undo(snap.mark);
+                self.jit_cache.truncate_to_book_mark(snap.mark);
             }
         }
         self.at = target;
@@ -305,6 +309,7 @@ impl Chain {
             &mut self.root,
             &mut self.merkle,
             &mut self.merkle_root,
+            &mut self.jit_cache,
             block,
             tx_hashes,
             self.start,
