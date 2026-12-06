@@ -44,6 +44,12 @@ pub const SIGN_SUM: u32 = 4080;
 /// Compute FIPS-202 SHA3-256 of `data`.
 #[inline]
 pub fn sha3_256(data: &[u8]) -> Hash {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if simd_aarch64::has_feat_sha3() {
+            return unsafe { simd_aarch64::sha3_256_sha3(data) };
+        }
+    }
     scalar::sha3_256_scalar(data)
 }
 

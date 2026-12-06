@@ -13,7 +13,7 @@ use core::arch::aarch64::{
 };
 use core::arch::global_asm;
 
-use crate::scalar::KECCAK_RC;
+use crate::scalar::{KECCAK_RC, SHA3_256_RATE};
 
 #[inline]
 pub fn has_feat_sha3() -> bool {
@@ -479,6 +479,200 @@ unsafe fn keccak_f1600_2x_strided_asm<const STRIDE: usize>(base_ptr: *mut u8) {
             options(nostack),
         );
     }
+}
+
+/// Zero-spill single-sponge Keccak-f[1600] executed in lane 0 of `v0..v24` using `FEAT_SHA3`.
+#[target_feature(enable = "neon,sha3")]
+pub unsafe fn keccak_f1600_1x_sha3(state: &mut [u64; 25]) {
+    let st_ptr = state.as_mut_ptr().cast::<u8>();
+    let rc_ptr = KECCAK_RC.as_ptr();
+    let rounds: usize = 24;
+    core::arch::asm!(
+        "ldr d0,  [{st}, #0]",
+        "ldr d1,  [{st}, #8]",
+        "ldr d2,  [{st}, #16]",
+        "ldr d3,  [{st}, #24]",
+        "ldr d4,  [{st}, #32]",
+        "ldr d5,  [{st}, #40]",
+        "ldr d6,  [{st}, #48]",
+        "ldr d7,  [{st}, #56]",
+        "ldr d8,  [{st}, #64]",
+        "ldr d9,  [{st}, #72]",
+        "ldr d10, [{st}, #80]",
+        "ldr d11, [{st}, #88]",
+        "ldr d12, [{st}, #96]",
+        "ldr d13, [{st}, #104]",
+        "ldr d14, [{st}, #112]",
+        "ldr d15, [{st}, #120]",
+        "ldr d16, [{st}, #128]",
+        "ldr d17, [{st}, #136]",
+        "ldr d18, [{st}, #144]",
+        "ldr d19, [{st}, #152]",
+        "ldr d20, [{st}, #160]",
+        "ldr d21, [{st}, #168]",
+        "ldr d22, [{st}, #176]",
+        "ldr d23, [{st}, #184]",
+        "ldr d24, [{st}, #192]",
+
+        "2:",
+        "eor3 v25.16b, v0.16b,  v5.16b,  v10.16b",
+        "eor3 v25.16b, v25.16b, v15.16b, v20.16b",
+        "eor3 v26.16b, v1.16b,  v6.16b,  v11.16b",
+        "eor3 v26.16b, v26.16b, v16.16b, v21.16b",
+        "eor3 v27.16b, v2.16b,  v7.16b,  v12.16b",
+        "eor3 v27.16b, v27.16b, v17.16b, v22.16b",
+        "eor3 v28.16b, v3.16b,  v8.16b,  v13.16b",
+        "eor3 v28.16b, v28.16b, v18.16b, v23.16b",
+        "eor3 v29.16b, v4.16b,  v9.16b,  v14.16b",
+        "eor3 v29.16b, v29.16b, v19.16b, v24.16b",
+
+        "rax1 v30.2d, v29.2d, v26.2d",
+        "rax1 v31.2d, v25.2d, v27.2d",
+        "rax1 v25.2d, v28.2d, v25.2d",
+        "rax1 v28.2d, v26.2d, v28.2d",
+        "rax1 v27.2d, v27.2d, v29.2d",
+
+        "eor  v0.16b, v0.16b, v30.16b",
+        "xar  v26.2d, v1.2d,  v31.2d, #63",
+        "xar  v1.2d,  v6.2d,  v31.2d, #20",
+        "xar  v6.2d,  v9.2d,  v25.2d, #44",
+        "xar  v9.2d,  v22.2d, v28.2d, #3",
+        "xar  v22.2d, v14.2d, v25.2d, #25",
+        "xar  v14.2d, v20.2d, v30.2d, #46",
+        "xar  v20.2d, v2.2d,  v28.2d, #2",
+        "xar  v2.2d,  v12.2d, v28.2d, #21",
+        "xar  v12.2d, v13.2d, v27.2d, #39",
+        "xar  v13.2d, v19.2d, v25.2d, #56",
+        "xar  v19.2d, v23.2d, v27.2d, #8",
+        "xar  v23.2d, v15.2d, v30.2d, #23",
+        "xar  v15.2d, v4.2d,  v25.2d, #37",
+        "xar  v4.2d,  v24.2d, v25.2d, #50",
+        "xar  v24.2d, v21.2d, v31.2d, #62",
+        "xar  v21.2d, v8.2d,  v27.2d, #9",
+        "xar  v8.2d,  v16.2d, v31.2d, #19",
+        "xar  v16.2d, v5.2d,  v30.2d, #28",
+        "xar  v5.2d,  v3.2d,  v27.2d, #36",
+        "xar  v3.2d,  v18.2d, v27.2d, #43",
+        "xar  v18.2d, v17.2d, v28.2d, #49",
+        "xar  v17.2d, v11.2d, v31.2d, #54",
+        "xar  v11.2d, v7.2d,  v28.2d, #58",
+        "xar  v7.2d,  v10.2d, v30.2d, #61",
+        "mov  v10.16b, v26.16b",
+
+        "mov  v25.16b, v0.16b",
+        "mov  v26.16b, v1.16b",
+        "bcax v0.16b,  v0.16b, v2.16b,  v1.16b",
+        "bcax v1.16b,  v1.16b, v3.16b,  v2.16b",
+        "bcax v2.16b,  v2.16b, v4.16b,  v3.16b",
+        "bcax v3.16b,  v3.16b, v25.16b, v4.16b",
+        "bcax v4.16b,  v4.16b, v26.16b, v25.16b",
+
+        "mov  v25.16b, v5.16b",
+        "mov  v26.16b, v6.16b",
+        "bcax v5.16b,  v5.16b, v7.16b,  v6.16b",
+        "bcax v6.16b,  v6.16b, v8.16b,  v7.16b",
+        "bcax v7.16b,  v7.16b, v9.16b,  v8.16b",
+        "bcax v8.16b,  v8.16b, v25.16b, v9.16b",
+        "bcax v9.16b,  v9.16b, v26.16b, v25.16b",
+
+        "mov  v25.16b, v10.16b",
+        "mov  v26.16b, v11.16b",
+        "bcax v10.16b, v10.16b, v12.16b, v11.16b",
+        "bcax v11.16b, v11.16b, v13.16b, v12.16b",
+        "bcax v12.16b, v12.16b, v14.16b, v13.16b",
+        "bcax v13.16b, v13.16b, v25.16b, v14.16b",
+        "bcax v14.16b, v14.16b, v26.16b, v25.16b",
+
+        "mov  v25.16b, v15.16b",
+        "mov  v26.16b, v16.16b",
+        "bcax v15.16b, v15.16b, v17.16b, v16.16b",
+        "bcax v16.16b, v16.16b, v18.16b, v17.16b",
+        "bcax v17.16b, v17.16b, v19.16b, v18.16b",
+        "bcax v18.16b, v18.16b, v25.16b, v19.16b",
+        "bcax v19.16b, v19.16b, v26.16b, v25.16b",
+
+        "mov  v25.16b, v20.16b",
+        "mov  v26.16b, v21.16b",
+        "bcax v20.16b, v20.16b, v22.16b, v21.16b",
+        "bcax v21.16b, v21.16b, v23.16b, v22.16b",
+        "bcax v22.16b, v22.16b, v24.16b, v23.16b",
+        "bcax v23.16b, v23.16b, v25.16b, v24.16b",
+        "bcax v24.16b, v24.16b, v26.16b, v25.16b",
+
+        "ldr d25, [{rc}], #8",
+        "eor v0.16b, v0.16b, v25.16b",
+
+        "subs {cnt}, {cnt}, #1",
+        "b.ne 2b",
+
+        "str d0,  [{st}, #0]",
+        "str d1,  [{st}, #8]",
+        "str d2,  [{st}, #16]",
+        "str d3,  [{st}, #24]",
+        "str d4,  [{st}, #32]",
+        "str d5,  [{st}, #40]",
+        "str d6,  [{st}, #48]",
+        "str d7,  [{st}, #56]",
+        "str d8,  [{st}, #64]",
+        "str d9,  [{st}, #72]",
+        "str d10, [{st}, #80]",
+        "str d11, [{st}, #88]",
+        "str d12, [{st}, #96]",
+        "str d13, [{st}, #104]",
+        "str d14, [{st}, #112]",
+        "str d15, [{st}, #120]",
+        "str d16, [{st}, #128]",
+        "str d17, [{st}, #136]",
+        "str d18, [{st}, #144]",
+        "str d19, [{st}, #152]",
+        "str d20, [{st}, #160]",
+        "str d21, [{st}, #168]",
+        "str d22, [{st}, #176]",
+        "str d23, [{st}, #184]",
+        "str d24, [{st}, #192]",
+
+        st = in(reg) st_ptr,
+        rc = inout(reg) rc_ptr => _,
+        cnt = inout(reg) rounds => _,
+        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+        out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+        out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+        out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+        out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+        out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+        out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+        out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+        options(nostack),
+    );
+}
+
+/// Hardware `FEAT_SHA3` FIPS-202 SHA3-256 over arbitrary byte slices.
+#[target_feature(enable = "neon,sha3")]
+pub unsafe fn sha3_256_sha3(data: &[u8]) -> [u8; 32] {
+    let mut state = [0u64; 25];
+    let mut chunks = data.chunks_exact(SHA3_256_RATE);
+    for chunk in &mut chunks {
+        for (i, w) in chunk.chunks_exact(8).enumerate() {
+            state[i] ^= u64::from_le_bytes(w.try_into().unwrap());
+        }
+        keccak_f1600_1x_sha3(&mut state);
+    }
+
+    let rem = chunks.remainder();
+    let mut last = [0u8; SHA3_256_RATE];
+    last[..rem.len()].copy_from_slice(rem);
+    last[rem.len()] ^= 0x06;
+    last[SHA3_256_RATE - 1] ^= 0x80;
+    for (i, w) in last.chunks_exact(8).enumerate() {
+        state[i] ^= u64::from_le_bytes(w.try_into().unwrap());
+    }
+    keccak_f1600_1x_sha3(&mut state);
+
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[8 * i..8 * i + 8].copy_from_slice(&state[i].to_le_bytes());
+    }
+    out
 }
 
 /// 4-way Keccak-f[1600] using hardware `FEAT_SHA3` (`veor3q_u64`, `vrax1q_u64`, `vxarq_u64`,
