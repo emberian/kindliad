@@ -90,7 +90,7 @@ impl<'a> TypeEq<'a> {
 
     #[inline]
     fn canonical(&mut self, mut t: u32) -> u32 {
-        if self.mode == SpecMode::Kindliad && self.type_own(t) {
+        if self.mode.is_kindliad_semantics() && self.type_own(t) {
             let u = self.book.get_type(t, self.body_types).unroll;
             if u != 0 {
                 t = u;
@@ -114,6 +114,13 @@ impl<'a> TypeEq<'a> {
                 return false;
             }
             if !ta.tag.has_cells() {
+                continue;
+            }
+            if self.mode == SpecMode::Rollup
+                && (self.book.is_rollup_sig_type(ca) || self.book.is_rollup_sig_type(cb))
+            {
+                stack.push((ta.b, tb.b));
+                stack.push((ta.a, tb.a));
                 continue;
             }
             if !(self.type_own(ca) && self.type_own(cb)) {

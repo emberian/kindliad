@@ -15,6 +15,7 @@ struct Parser<'a> {
     pos: usize,
     cur_line: u32,
     book: &'a mut Book,
+    mode: SpecMode,
     loose: bool,
     book_base: u32,
     types_from: u32,
@@ -42,7 +43,7 @@ struct LocalFunSlot {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a [u8], book: &'a mut Book, loose: bool) -> Self {
+    fn new(src: &'a [u8], book: &'a mut Book, mode: SpecMode, loose: bool) -> Self {
         let book_base = book.defs.len() as u32;
         let types_from = book.types.len() as u32;
         let mut terms = Vec::with_capacity(src.len().min(4096) + 1);
@@ -56,6 +57,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             cur_line: 1,
             book,
+            mode,
             loose,
             book_base,
             types_from,
@@ -360,6 +362,16 @@ impl<'a> Parser<'a> {
                 Some(Op::Sub)
             }
             b'*' => {
+                if self.mode == SpecMode::Rollup {
+                    if self.src.get(self.pos + 1..self.pos + 3) == Some(b"^~") {
+                        self.pos += 3;
+                        return Some(Op::Clh);
+                    }
+                    if self.src.get(self.pos + 1) == Some(&b'~') {
+                        self.pos += 2;
+                        return Some(Op::Clm);
+                    }
+                }
                 if self.src.get(self.pos + 1) == Some(&b'^') {
                     self.pos += 2;
                     Some(Op::Mlh)
@@ -404,6 +416,10 @@ impl<'a> Parser<'a> {
             b'=' if self.src.get(self.pos + 1) == Some(&b'=') => {
                 self.pos += 2;
                 Some(Op::Eql)
+            }
+            b'~' if self.mode == SpecMode::Rollup && self.src.get(self.pos + 1) == Some(&b'@') => {
+                self.pos += 2;
+                Some(Op::Rdb)
             }
             _ => None,
         }
@@ -908,7 +924,7 @@ pub fn book_load_bytes_with_mode(
     let byte_len = clean.len();
     let mark = book.mark();
     let res = (|| -> Result<LoadedFile, String> {
-        let mut p = Parser::new(clean, book, false);
+        let mut p = Parser::new(clean, book, mode, false);
         let last_fun = p.parse_file()?;
         // Verify all forward-referenced local calls were defined
         let mut funs = Vec::with_capacity(p.funs.len());
@@ -956,6 +972,7 @@ pub fn book_load_bytes_with_mode(
                     ret_type: 0,
                     file_idx,
                     fun_idx: 0,
+                    intrinsic: None,
                 });
             } else {
                 let fi = fun_idx.unwrap();
@@ -967,6 +984,7 @@ pub fn book_load_bytes_with_mode(
                     ret_type: fd.ret_type,
                     file_idx,
                     fun_idx: fi,
+                    intrinsic: None,
                 });
             }
         }
@@ -1031,7 +1049,7 @@ pub fn body_load_bytes_with_mode(
 ) -> Result<LoadedFile, String> {
     let clean = sanitize_source_bytes(raw)?;
     let byte_len = clean.len();
-    let mut p = Parser::new(clean, book, true);
+    let mut p = Parser::new(clean, book, mode, true);
     let last_fun = p.parse_file()?;
     let mut funs = Vec::with_capacity(p.funs.len());
     for f in &p.funs {

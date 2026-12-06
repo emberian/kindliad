@@ -48,3 +48,12 @@ with its reason and the corresponding Lean module.
 | **H5** | **Evaluated Cryptographic Option: 16B `KeccakAdrs` Chain Tweak** | Plain untweaked `H(link)` along all 32×255 steps of all $Q$ keys (`SPEC.md` §4). | Analyzed side-by-side in `Kindliad.Crypto.Winternitz`: a 16-byte `(pkPrefix, chainIdx, stepIdx)` tweak totals $48 < 136$ bytes (still **1 Keccak permutation/step**, 0 extra hashes!) and eliminates the $\log_2(8160 \cdot Q)$ multi-target degradation. Mainnet mode keeps plain §4 chains for wire compatibility; tweaked profile is proved alongside for V1 protocol review. | Gives concrete multi-target theorem bounds for both plain and tweaked chains. |
 
 At single-transaction mempool and RPC entry (`exec.rs` `tx_apply`), the Rust node additionally enforces per-Tx `tx.work ≤ BLOCK_WORK`, `tx.size ≤ BLOCK_SIZE`, and `tx.body.len() < FILE_MOST` upfront—matching consensus `BlockBudgetsOk` (`Kindliad.Ledger.Apply`) on every valid block while bounding single-Tx run-arena reservation before signature verification.
+
+---
+
+## 4. Opt-In Rollup Settlement Profile (`SpecMode::Rollup`, `--mode rollup`)
+
+While `SpecMode::Kindliad` preserves Kindelia V1's 112-byte header and UTF-8 transaction wire format, `--mode rollup` (`Kindliad/Rollup/{Carryless,Protocol}.lean`) activates an explicit rollup-settlement profile resolving the five verifiable-compute bottlenecks documented in `CONCERNS.md` §5:
+1. **Segregated `RollupEnvelope` wire format:** `DirectCall(@N)` (invoking deployed `Book` contracts without re-shipping source text), permanent binary `calldata ≤ 16 KiB` (`≤ 517 GB/yr` archival bound), and ephemeral prunable `witness ≤ 512 KiB` committed via `witness_root` (`pruneWitness_preserves_headerChain_and_permanentBytes`).
+2. **Pure VM carryless multiply, zero-copy reads, and `TurboSHAKE256` intrinsics:** 1-work `*~` (`clmul_lo`) and `*^~` (`clmul_hi`), bounds-checked `[buf ~@ idx]` (`calldata`/`witness` word reads at `0` heap cells), and pure `@3..@7` (`Digest50`, `sha3_64`, RFC 9861 12-round `tshake256_slice`, 1-permutation `tshake_node50`, and SIMD `octopus_verify50`).
+3. **Protocol-level `HashedTrie`, 8-leaf `XMSS-micro`, detached `FeeBump`, and 208-byte `RollupHead`:** Replaces raw address trie keys with `SHA3("KT" || addr)` (`walk = 9`), upgrades accounts to depth-3 8-leaf `XMSS-micro` roots (`0..7` zero-leak RBF retries + third-party `FeeBump`), and commits `(parent_state_root, effects_root, witness_root)` in the block header.

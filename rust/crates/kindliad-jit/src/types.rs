@@ -4,6 +4,51 @@ use std::collections::HashMap;
 
 use kindliad_sha3::SpecMode;
 
+/// Built-in Genesis Book entry IDs in [`SpecMode::Rollup`].
+pub const BOOK_HASH: u32 = 0;
+pub const BOOK_DATA: u32 = 1;
+pub const BOOK_ACTN: u32 = 2;
+pub const BOOK_DIGEST50: u32 = 3;
+pub const BOOK_SHA3_64: u32 = 4;
+pub const BOOK_TSHAKE256_SLICE: u32 = 5;
+pub const BOOK_TSHAKE_NODE50: u32 = 6;
+pub const BOOK_OCTOPUS_VERIFY50: u32 = 7;
+
+/// Genesis type aliases pre-loaded into every [`SpecMode::Rollup`] [`Book`] (`@0..@3`).
+pub const ROLLUP_GENESIS_SOURCE: &str = "\
+Hash = U64 & U64 & U64 & U64;\n\
+Data = μX. ⊤ | U64 & X;\n\
+Actn = Data | (U64 & U64 & U64 & Data) | (Hash & U64 & Data) | Data;\n\
+Digest50 = U64 & U64 & U64 & U64 & U64 & U64 & U64;\n";
+
+/// Built-in pure Rollup VM cryptographic & Merkle intrinsics registered at `@4..@7` in
+/// [`SpecMode::Rollup`] (zero `IO` `Actn` continuation bounce).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RollupIntrinsic {
+    /// `@4`: `sha3_64 : (@0 & @0) → @0` (`128` work + `3` pair cells).
+    Sha3_64 = 0,
+    /// `@5`: `tshake256_slice : (U64 & U64 & U64) → @3` (`64 * (byte_len / 136 + 1)` work + `6` pair cells).
+    Tshake256Slice = 1,
+    /// `@6`: `tshake_node50 : (@3 & @3) → @3` (`64` work + `6` pair cells).
+    TshakeNode50 = 2,
+    /// `@7`: `octopus_verify50 : (@3 & U64 & U64 & U64) → (⊤ | ⊤)` (`64 * (num_leaves + num_siblings)` work, `0` cells).
+    OctopusVerify50 = 3,
+}
+
+impl RollupIntrinsic {
+    #[inline]
+    pub const fn from_u64(v: u64) -> Option<Self> {
+        match v {
+            0 => Some(Self::Sha3_64),
+            1 => Some(Self::Tshake256Slice),
+            2 => Some(Self::TshakeNode50),
+            3 => Some(Self::OctopusVerify50),
+            _ => None,
+        }
+    }
+}
+
 /// High bit marking a type node that belongs to a transient Tx body rather than the Book.
 pub const BODY_TYPE_BIT: u32 = 1 << 30;
 
@@ -53,7 +98,10 @@ impl TypeNode {
     };
 }
 
-/// All 13 total `U64` binary operations in exact `nanobend.c` parse/opcode order.
+/// Total `U64` binary operations:
+/// - `0..=12`: the 13 core NanoBend operations in exact `nanobend.c` parse/opcode order.
+/// - `13..=15`: [`SpecMode::Rollup`]-only 1-work native carryless multiply (`*~`, `*^~`) and
+///   zero-copy `(calldata, witness)` word read (`~@`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Op {
@@ -70,10 +118,46 @@ pub enum Op {
     Shr = 10,
     Eql = 11,
     Lth = 12,
+    /// Low 64 bits of carryless polynomial product over `GF(2)[X]` (`*~`, `SpecMode::Rollup`).
+    Clm = 13,
+    /// High 64 bits of carryless polynomial product over `GF(2)[X]` (`*^~`, `SpecMode::Rollup`).
+    Clh = 14,
+    /// Zero-copy immutable `(calldata, witness)` buffer read (`~@`, `SpecMode::Rollup`).
+    Rdb = 15,
+}
+
+/// Exact 128-bit carryless polynomial product over `GF(2)[X]`: `(lo, hi)`.
+#[inline]
+pub const fn clmul_128(a: u64, b: u64) -> (u64, u64) {
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    let mut i = 0u32;
+    while i < 64 {
+        if ((a >> i) & 1) != 0 {
+            lo ^= b << i;
+            if i > 0 {
+                hi ^= b >> (64 - i);
+            }
+        }
+        i += 1;
+    }
+    (lo, hi)
+}
+
+/// Low 64 bits of carryless polynomial product over `GF(2)[X]` (`*~`).
+#[inline]
+pub const fn clmul_lo(a: u64, b: u64) -> u64 {
+    clmul_128(a, b).0
+}
+
+/// High 64 bits of carryless polynomial product over `GF(2)[X]` (`*^~`, bit 63 always `0`).
+#[inline]
+pub const fn clmul_hi(a: u64, b: u64) -> u64 {
+    clmul_128(a, b).1
 }
 
 impl Op {
-    /// Ordered table for parsing (`*^` MUST precede `*`).
+    /// Core 13-op table (`*^` precedes `*`).
     pub const ALL: [(Op, &'static str); 13] = [
         (Op::Add, "+"),
         (Op::Sub, "-"),
@@ -90,12 +174,37 @@ impl Op {
         (Op::Lth, "<"),
     ];
 
+    /// Full 16-op table for [`SpecMode::Rollup`] (`*^~` precedes `*^`, `*~` precedes `*`).
+    pub const ALL_ROLLUP: [(Op, &'static str); 16] = [
+        (Op::Add, "+"),
+        (Op::Sub, "-"),
+        (Op::Clh, "*^~"),
+        (Op::Mlh, "*^"),
+        (Op::Clm, "*~"),
+        (Op::Mul, "*"),
+        (Op::Div, "/"),
+        (Op::Mod, "%"),
+        (Op::And, "&"),
+        (Op::Ior, "|"),
+        (Op::Xor, "^"),
+        (Op::Shl, "<<"),
+        (Op::Shr, ">>"),
+        (Op::Eql, "=="),
+        (Op::Lth, "<"),
+        (Op::Rdb, "~@"),
+    ];
+
     #[inline]
-    pub fn is_cmp(self) -> bool {
+    pub const fn is_cmp(self) -> bool {
         matches!(self, Op::Eql | Op::Lth)
     }
 
-    /// Total `U64` evaluation matching `SPEC.md` section 6.
+    #[inline]
+    pub const fn is_rollup_only(self) -> bool {
+        matches!(self, Op::Clm | Op::Clh | Op::Rdb)
+    }
+
+    /// Total `U64` evaluation matching `SPEC.md` section 6 (with empty input slices for `Op::Rdb`).
     /// Comparisons return `3` (`+$`) when true and `2` (`-$`) when false.
     #[inline]
     pub fn eval(self, a: u64, b: u64) -> u64 {
@@ -149,6 +258,18 @@ impl Op {
                     2
                 }
             }
+            Op::Clm => clmul_lo(a, b),
+            Op::Clh => clmul_hi(a, b),
+            Op::Rdb => 0,
+        }
+    }
+
+    /// Total `U64` evaluation with active immutable `(calldata, witness)` input slices.
+    #[inline]
+    pub fn eval_with_inputs(self, a: u64, b: u64, inputs: crate::runtime::RunInputSlices<'_>) -> u64 {
+        match self {
+            Op::Rdb => inputs.read_word(a, b),
+            _ => self.eval(a, b),
         }
     }
 }
@@ -260,7 +381,7 @@ impl LoadedFile {
     }
 }
 
-/// One entry in the permanent Book (`Alias` or `Def`).
+/// One entry in the permanent Book (`Alias`, `Def`, or Rollup built-in intrinsic).
 #[derive(Clone, Debug)]
 pub struct BookDef {
     pub name: String,
@@ -270,10 +391,12 @@ pub struct BookDef {
     pub arg_type: u32,
     /// For a function or constant: non-zero return type; for an alias: 0.
     pub ret_type: u32,
-    /// File index in `Book.files`.
+    /// File index in `Book.files` (`u32::MAX` for built-in Rollup intrinsics).
     pub file_idx: u32,
     /// Function index in `Book.files[file_idx].parsed.funs` (meaningful when `alias_type == 0`).
     pub fun_idx: u32,
+    /// Built-in Rollup intrinsic implementation (`None` for all normal NanoBend definitions).
+    pub intrinsic: Option<RollupIntrinsic>,
 }
 
 /// One kept file in the Book.
@@ -307,6 +430,9 @@ pub struct Book {
     pub open_pair: u32,
     /// Active consensus specification profile (`SpecMode::Kindliad` by default).
     pub spec_mode: SpecMode,
+    /// `[lo, hi)` range of anonymous structural signature wrapper types created for `@4..@7`
+    /// intrinsics in [`SpecMode::Rollup`] (`(0, 0)` in `Kindliad`/`KindeliaC`).
+    pub rollup_sig_types: (u32, u32),
 }
 
 impl Default for Book {
@@ -321,7 +447,16 @@ impl Book {
         Self::with_spec_mode(SpecMode::Kindliad)
     }
 
-    /// Create a fresh empty Book configured with explicit `spec_mode`.
+    /// Alias for [`Book::with_spec_mode`].
+    pub fn new_with_mode(spec_mode: SpecMode) -> Self {
+        Self::with_spec_mode(spec_mode)
+    }
+
+    /// Create a fresh Book configured with explicit `spec_mode`.
+    ///
+    /// In [`SpecMode::Rollup`], automatically registers Genesis types `@0 Hash`, `@1 Data`,
+    /// `@2 Actn`, `@3 Digest50`, and built-in pure intrinsics `@4 sha3_64`, `@5 tshake256_slice`,
+    /// `@6 tshake_node50`, and `@7 octopus_verify50`.
     pub fn with_spec_mode(spec_mode: SpecMode) -> Self {
         let types = vec![
             TypeNode::NIL,
@@ -332,14 +467,80 @@ impl Book {
                 unroll: 0,
             },
         ];
-        Self {
+        let mut book = Self {
             types,
             u64_type: 1,
             defs: Vec::new(),
             files: Vec::new(),
             open_pair: 0,
             spec_mode,
+            rollup_sig_types: (0, 0),
+        };
+        if spec_mode == SpecMode::Rollup {
+            book.register_rollup_genesis();
         }
+        book
+    }
+
+    fn register_rollup_genesis(&mut self) {
+        crate::parser::book_load_with_mode(self, ROLLUP_GENESIS_SOURCE, SpecMode::Rollup)
+            .expect("Rollup genesis types must load cleanly");
+        debug_assert_eq!(self.defs.len(), 4);
+        let ty_hash = self.defs[BOOK_HASH as usize].alias_type;
+        let ty_digest50 = self.defs[BOOK_DIGEST50 as usize].alias_type;
+        let ty_u64 = self.u64_type;
+
+        let sig_start = self.types.len() as u32;
+        let arg4 = self.type_new(TypeTag::And, ty_hash, ty_hash);
+        let u64_pair = self.type_new(TypeTag::And, ty_u64, ty_u64);
+        let arg5 = self.type_new(TypeTag::And, ty_u64, u64_pair);
+        let arg6 = self.type_new(TypeTag::And, ty_digest50, ty_digest50);
+        let arg7 = self.type_new(TypeTag::And, ty_digest50, arg5);
+        let top_ty = self.type_new(TypeTag::Top, 0, 0);
+        let ret7 = self.type_new(TypeTag::Sum, top_ty, top_ty);
+        self.rollup_sig_types = (sig_start, self.types.len() as u32);
+
+        self.defs.push(BookDef {
+            name: "sha3_64".to_string(),
+            alias_type: 0,
+            arg_type: arg4,
+            ret_type: ty_hash,
+            file_idx: u32::MAX,
+            fun_idx: 0,
+            intrinsic: Some(RollupIntrinsic::Sha3_64),
+        });
+        self.defs.push(BookDef {
+            name: "tshake256_slice".to_string(),
+            alias_type: 0,
+            arg_type: arg5,
+            ret_type: ty_digest50,
+            file_idx: u32::MAX,
+            fun_idx: 0,
+            intrinsic: Some(RollupIntrinsic::Tshake256Slice),
+        });
+        self.defs.push(BookDef {
+            name: "tshake_node50".to_string(),
+            alias_type: 0,
+            arg_type: arg6,
+            ret_type: ty_digest50,
+            file_idx: u32::MAX,
+            fun_idx: 0,
+            intrinsic: Some(RollupIntrinsic::TshakeNode50),
+        });
+        self.defs.push(BookDef {
+            name: "octopus_verify50".to_string(),
+            alias_type: 0,
+            arg_type: arg7,
+            ret_type: ret7,
+            file_idx: u32::MAX,
+            fun_idx: 0,
+            intrinsic: Some(RollupIntrinsic::OctopusVerify50),
+        });
+    }
+
+    #[inline]
+    pub fn is_rollup_sig_type(&self, id: u32) -> bool {
+        (id & BODY_TYPE_BIT) == 0 && id >= self.rollup_sig_types.0 && id < self.rollup_sig_types.1
     }
 
     #[inline]
@@ -381,10 +582,10 @@ impl Book {
     }
 
     /// Unroll an intra-file `μ` wrapper (`node.unroll != 0`) belonging to `file_idx` in
-    /// [`SpecMode::Kindliad`], returning the underlying target type ID.
+    /// [`SpecMode::Kindliad`] / [`SpecMode::Rollup`], returning the underlying target type ID.
     #[inline]
     pub fn unroll_in_file(&self, mut t: u32, file_idx: u32) -> u32 {
-        if self.spec_mode == SpecMode::Kindliad && (t & BODY_TYPE_BIT) == 0 {
+        if self.spec_mode.is_kindliad_semantics() && (t & BODY_TYPE_BIT) == 0 {
             if let Some(f) = self.files.get(file_idx as usize) {
                 for _ in 0..16 {
                     if t >= f.types_start && t < f.types_end {
@@ -427,7 +628,7 @@ impl Book {
             }
         };
         let canon = |mut t: u32| -> u32 {
-            if self.spec_mode == SpecMode::Kindliad {
+            if self.spec_mode.is_kindliad_semantics() {
                 for _ in 0..16 {
                     if !is_own(t) {
                         break;
@@ -530,9 +731,12 @@ impl Book {
         self.type_one_in_scope(a, b, body_types, None, !body_types.is_empty())
     }
 
-    /// Find the `BookFile` index containing Book entry `entry_id`.
+    /// Find the `BookFile` index containing Book entry `entry_id` (`None` for Rollup built-in intrinsics).
     pub fn file_of_entry(&self, entry_id: u32) -> Option<usize> {
         let def = self.defs.get(entry_id as usize)?;
+        if def.intrinsic.is_some() {
+            return None;
+        }
         Some(def.file_idx as usize)
     }
 

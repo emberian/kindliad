@@ -2405,7 +2405,7 @@ fn merkle_arena_gc_compact_sampled_audit_and_canonical_fail_tags() {
     let miner = sign_key(s0);
 
     let dir = std::env::temp_dir().join(format!(
-        "kindliad_opus3_audit_{}_{}",
+        "kindliad_gc_compact_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2474,7 +2474,7 @@ fn merkle_arena_gc_compact_sampled_audit_and_canonical_fail_tags() {
 }
 
 #[test]
-fn neon_round4_consensus_nominality_wallet_p2p_and_http_rpc_hardening() {
+fn consensus_nominality_wallet_p2p_and_http_rpc_hardening() {
     use crate::{
         check_main_sig, def_init, def_main, max_fragments_for_kind, os_random_hash,
         MempoolReject, COOKIE_ROTATION_INTERVAL, REASSEMBLY_TTL,
@@ -2700,8 +2700,8 @@ fn neon_round4_consensus_nominality_wallet_p2p_and_http_rpc_hardening() {
 
     let start = 1_700_000_000u64;
     let level = 4u32;
-    let s0 = wallet_secret(b"neon-alice", start, level, 0);
-    let s1 = wallet_secret(b"neon-alice", start, level, 1);
+    let s0 = wallet_secret(b"test-alice", start, level, 0);
+    let s1 = wallet_secret(b"test-alice", start, level, 1);
     let alice = sign_key(s0);
 
     let mut chain = Chain::new(start, level, ExecBackend::Jit);
@@ -3061,6 +3061,2031 @@ fn neon_round4_consensus_nominality_wallet_p2p_and_http_rpc_hardening() {
         WalletLatch::open_existing(&wpath).is_err(),
         "stale backup overwrite of wallet.wal with new inode / lower index MUST fail closed!"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// SpecMode::Rollup Test Suite:
+// 1. Domain-Separated HashedTrie (`slotKey`) defeats Gap-21 255-prefix stuffing
+// 2. 8-Leaf XMSS-micro + WalletLatch RBF retries (0..7) + Detached FeeBump
+// 3. End-to-End ~64 KiB SPO1 (`BinPcs` / Steiner-Octopus) DirectCall Settlement
+//    + `< 1 ms` apply + JIT/Interpreter parity + BlockStore witness pruning
+// ============================================================================
+
+fn flip_hash_bit(mut h: Hash, k: usize) -> Hash {
+    h[k / 8] ^= 1u8 << (k % 8);
+    h
+}
+
+#[test]
+fn rollup_hashed_trie_defeats_gap21_prefix_stuffing() {
+    let victim = sha3_256(b"gap21-victim-account");
+
+    // Verify exact 34-byte slot_key preimage matches Kindliad/State/HashedTrie.lean:736-741
+    let mut pre = [0u8; 34];
+    pre[0] = 0x4B;
+    pre[1] = 0x54;
+    pre[2..34].copy_from_slice(&victim);
+    assert_eq!(slot_key(victim), sha3_256(&pre));
+
+    // 1. Unhashed SpecMode::Kindliad baseline: inserting 256 flip_bit(victim, k) griefs victim to depth 256!
+    let mut book_v1 = Book::with_spec_mode(SpecMode::Kindliad);
+    let vt_v1 = vm_init(&mut book_v1);
+    let mut heap_v1 = Heap::new();
+    let mut root_v1 = map_none(&mut heap_v1, &book_v1, &vt_v1);
+    let mut merkle_v1 = MerkleArena::new();
+    let mut mroot_v1 = MerkleArena::EMPTY_ROOT;
+    let mut dummy = 0u64;
+    let mut buf = Vec::new();
+    let mut stk = Vec::new();
+
+    let victim_entry = Entry::User {
+        key: victim,
+        coin: 1_000_000,
+    };
+    state_put(&mut heap_v1, &book_v1, &vt_v1, &mut root_v1, victim, victim_entry, &mut dummy);
+    mroot_v1 = merkle_v1.upsert_entry(mroot_v1, &heap_v1, &book_v1, victim, victim_entry, &mut buf, &mut stk);
+    for k in 0..256 {
+        let g = flip_hash_bit(victim, k);
+        let ge = Entry::User { key: g, coin: 0 };
+        state_put(&mut heap_v1, &book_v1, &vt_v1, &mut root_v1, g, ge, &mut dummy);
+        mroot_v1 = merkle_v1.upsert_entry(mroot_v1, &heap_v1, &book_v1, g, ge, &mut buf, &mut stk);
+    }
+    let mut v1_get_met = 0u64;
+    assert_eq!(
+        state_get(&heap_v1, &book_v1, &vt_v1, root_v1, victim, &mut v1_get_met),
+        victim_entry
+    );
+    let mut v1_set_met = 0u64;
+    let _ = state_set(&mut heap_v1, &book_v1, &vt_v1, &mut root_v1, victim, victim_entry, &mut v1_set_met);
+    assert_eq!(v1_get_met, 256, "V1 unhashed trie hits exact Gap-21 depth 256");
+    assert_eq!(v1_set_met, 512, "V1 unhashed trie hits exact Gap-21 write walk 512");
+    assert_eq!(merkle_v1.walk_depth(mroot_v1, victim), 256);
+    assert_eq!(
+        merkle_v1.root_hash(mroot_v1),
+        state_root(&heap_v1, &book_v1, &vt_v1, root_v1)
+    );
+
+    // 2. SpecMode::Rollup HashedTrie: exact same 256 prefix-stuffing accounts drop to uniform O(log N)!
+    let mut book_r = Book::with_spec_mode(SpecMode::Rollup);
+    let vt_r = vm_init(&mut book_r);
+    let mut heap_r = Heap::new();
+    let mut root_r = map_none(&mut heap_r, &book_r, &vt_r);
+    let mut merkle_r = MerkleArena::new();
+    let mut mroot_r = MerkleArena::EMPTY_ROOT;
+
+    state_put(&mut heap_r, &book_r, &vt_r, &mut root_r, victim, victim_entry, &mut dummy);
+    mroot_r = merkle_r.upsert_entry(mroot_r, &heap_r, &book_r, victim, victim_entry, &mut buf, &mut stk);
+    // Verify single-leaf HashedTrie.lean:726-741 exact byte-for-byte root hash!
+    let mut lean_val_bytes = Vec::with_capacity(73);
+    lean_val_bytes.extend_from_slice(&victim);
+    lean_val_bytes.extend_from_slice(&encode_entry(&heap_r, &book_r, victim_entry));
+    let expected_single_root = trie_leaf_hash(slot_key(victim), sha3_256(&lean_val_bytes));
+    assert_eq!(merkle_r.root_hash(mroot_r), expected_single_root);
+    assert_eq!(state_root(&heap_r, &book_r, &vt_r, root_r), expected_single_root);
+
+    for k in 0..256 {
+        let g = flip_hash_bit(victim, k);
+        let ge = Entry::User { key: g, coin: 0 };
+        state_put(&mut heap_r, &book_r, &vt_r, &mut root_r, g, ge, &mut dummy);
+        mroot_r = merkle_r.upsert_entry(mroot_r, &heap_r, &book_r, g, ge, &mut buf, &mut stk);
+    }
+
+    let mut r_get_met = 0u64;
+    assert_eq!(
+        state_get(&heap_r, &book_r, &vt_r, root_r, victim, &mut r_get_met),
+        victim_entry
+    );
+    let mut r_set_met = 0u64;
+    let _ = state_set(&mut heap_r, &book_r, &vt_r, &mut root_r, victim, victim_entry, &mut r_set_met);
+    let r_merkle_depth = merkle_r.walk_depth(mroot_r, slot_key(victim));
+
+    assert_eq!(r_get_met, r_merkle_depth);
+    assert!(
+        r_get_met <= 20,
+        "SpecMode::Rollup HashedTrie must collapse 256-depth stuffing to O(log N) <= 20, got {r_get_met}"
+    );
+    assert!(
+        r_set_met <= 40,
+        "SpecMode::Rollup write walk must stay O(log N) <= 40 (vs 512 in V1), got {r_set_met}"
+    );
+    assert_eq!(
+        merkle_r.root_hash(mroot_r),
+        state_root(&heap_r, &book_r, &vt_r, root_r),
+        "MerkleArena must match state_root byte-for-byte under HashedTrie"
+    );
+    eprintln!(
+        "[Rollup HashedTrie] Gap-21 256-prefix stuffing: V1 walk={v1_get_met} write={v1_set_met} -> Rollup walk={r_get_met} write={r_set_met}"
+    );
+}
+
+#[test]
+fn rollup_xmss_micro_wallet_latch_rbf_retry_and_feebump_sponsor() {
+    let start = 1_700_000_000u64;
+    let level = 8u32;
+    let dir = std::env::temp_dir().join(format!(
+        "kindliad_rollup_xmss_feebump_{}_{}",
+        std::process::id(),
+        os_random_hash().unwrap()[0]
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let alice_wpath = dir.join("alice.wal");
+    let sponsor_wpath = dir.join("sponsor.wal");
+    let mut alice_w = WalletLatch::create_new(&alice_wpath, sha3_256(b"rollup-alice"), start, level).unwrap();
+    let mut sponsor_w = WalletLatch::create_new(&sponsor_wpath, sha3_256(b"rollup-sponsor"), start, level).unwrap();
+    let alice = alice_w.rollup_address();
+    let sponsor = sponsor_w.rollup_address();
+    let bob = sha3_256(b"rollup-bob");
+    let miner = sha3_256(b"rollup-miner");
+
+    let mut chain_jit = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+    let mut chain_int = Chain::with_spec_mode(start, level, ExecBackend::Interpreter, SpecMode::Rollup);
+
+    // Block 0: fund Alice (10_000_000)
+    let (prev, _h, _after, diff) = chain_jit.next_diff();
+    let (psr, eff, _) = chain_jit.preview_rollup_block_roots(start, alice, vec![]).unwrap();
+    let (b0, _, _) = mine_rollup_block(prev, start, alice, psr, eff, vec![], diff, 0, 1_000_000).unwrap();
+    let b0_raw = b0.encode();
+    assert_eq!(chain_jit.add_block(&b0_raw, None), AddResult::Took);
+    assert_eq!(chain_int.add_block(&b0_raw, None), AddResult::Took);
+
+    // Block 1: fund Sponsor (10_000_000)
+    let (prev, _h, _after, diff) = chain_jit.next_diff();
+    let (psr, eff, _) = chain_jit.preview_rollup_block_roots(start + 1, sponsor, vec![]).unwrap();
+    let (b1, _, _) = mine_rollup_block(prev, start + 1, sponsor, psr, eff, vec![], diff, 0, 1_000_000).unwrap();
+    let b1_raw = b1.encode();
+    assert_eq!(chain_jit.add_block(&b1_raw, None), AddResult::Took);
+    assert_eq!(chain_int.add_block(&b1_raw, None), AddResult::Took);
+    assert_eq!(chain_jit.canonical_state_root(), chain_int.canonical_state_root());
+
+    // 1. Alice signs 8 distinct RBF attempts (`leaf_idx = 0..7`) in epoch 0 with zero WOTS reuse!
+    let send_body = single_action_body(&format!("++-({}, 1000, -$)", format_hash_tuple(bob)));
+    let mut rbf_txs = Vec::with_capacity(8);
+    for retry in 0..8u8 {
+        let mut tx = RollupTx::new(
+            alice,
+            ZERO_HASH,
+            1_000 + (retry as u64) * 500,
+            200_000,
+            16 * 32,
+            RollupTarget::Code(send_body.as_bytes().to_vec()),
+            Vec::new(),
+            Vec::new(),
+        );
+        let (ep, leaf) = alice_w.sign_rollup_retry(&mut tx).unwrap();
+        assert_eq!(ep, 0);
+        assert_eq!(leaf, retry);
+        assert!(tx.verify_signed(start, level, alice, true));
+        rbf_txs.push(tx);
+    }
+
+    // 9th attempt (leaf_idx == 8) MUST be refused before epoch advance!
+    let mut tx_overflow = RollupTx::new(
+        alice,
+        ZERO_HASH,
+        9_999,
+        200_000,
+        16 * 32,
+        RollupTarget::Code(send_body.as_bytes().to_vec()),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(
+        alice_w.sign_rollup_retry(&mut tx_overflow).is_err(),
+        "WalletLatch must refuse > 7 retries (leaf 8) until epoch advances!"
+    );
+
+    // Reopen WalletLatch from disk -> must preserve epoch=0, next_leaf=8 and STILL refuse!
+    drop(alice_w);
+    let mut alice_w = WalletLatch::open_existing(&alice_wpath).unwrap();
+    assert_eq!(alice_w.rollup_epoch(), 0);
+    assert_eq!(alice_w.rollup_next_leaf(), 8);
+    assert!(alice_w.sign_rollup_retry(&mut tx_overflow).is_err());
+
+    // Submit RBF retry #1 (leaf_idx = 1, fee = 1_500) in Block 2 -> succeeds & rotates Alice to epoch 1!
+    let rbf_winner = rbf_txs[1].clone();
+    let (prev, _h, _after, diff) = chain_jit.next_diff();
+    let (psr, eff, _) = chain_jit
+        .preview_rollup_block_roots(start + 2, miner, vec![RollupEnvelope::Direct(rbf_winner.clone())])
+        .unwrap();
+    let (b2, _, _) = mine_rollup_block(
+        prev,
+        start + 2,
+        miner,
+        psr,
+        eff,
+        vec![RollupEnvelope::Direct(rbf_winner.clone())],
+        diff,
+        0,
+        1_000_000,
+    )
+    .unwrap();
+    let b2_raw = b2.encode();
+    assert_eq!(chain_jit.add_block(&b2_raw, None), AddResult::Took);
+    assert_eq!(chain_int.add_block(&b2_raw, None), AddResult::Took);
+    assert!(chain_jit.last_receipts[0].body_ok);
+    assert_eq!(chain_jit.last_receipts, chain_int.last_receipts);
+    assert_eq!(
+        chain_jit.entry(alice),
+        Entry::User {
+            key: alice_w.rollup_epoch_root(1),
+            coin: 10_000_000 - 1_500 - 1_000,
+        }
+    );
+    assert_eq!(
+        chain_jit.entry(bob),
+        Entry::User {
+            key: bob,
+            coin: 1_000,
+        }
+    );
+
+    // Any sibling leaf from epoch 0 (leaf 0, leaf 1 replay, leaf 2) is NOW rejected on-chain!
+    for stale_idx in [0usize, 1, 2] {
+        assert!(
+            chain_jit
+                .preview_rollup_block_roots(
+                    start + 3,
+                    miner,
+                    vec![RollupEnvelope::Direct(rbf_txs[stale_idx].clone())],
+                )
+                .is_err(),
+            "stale epoch-0 leaf {stale_idx} must be rejected after rotation to epoch 1"
+        );
+    }
+
+    // Advance Alice's wallet to epoch 1, reopen from disk, and sign a low-fee tx (fees = 500)
+    assert_eq!(alice_w.advance_rollup_epoch().unwrap(), 1);
+    drop(alice_w);
+    let mut alice_w = WalletLatch::open_existing(&alice_wpath).unwrap();
+    assert_eq!(alice_w.rollup_epoch(), 1);
+    assert_eq!(alice_w.rollup_next_leaf(), 0);
+
+    let mut stuck_tx = RollupTx::new(
+        alice,
+        ZERO_HASH,
+        500,
+        200_000,
+        16 * 32,
+        RollupTarget::Code(send_body.as_bytes().to_vec()),
+        Vec::new(),
+        b"immutable-witness-payload".to_vec(),
+    );
+    assert_eq!(alice_w.sign_rollup_retry(&mut stuck_tx).unwrap(), (1, 0));
+
+    // 2. Detached FeeBump: Sponsor wraps Alice's exact unmodified stuck_tx with extra_fee = 2_500!
+    let (sponsored_env, sp_ep, sp_leaf) = sponsor_w
+        .sign_rollup_sponsor(stuck_tx.clone(), 2_500)
+        .unwrap();
+    assert_eq!((sp_ep, sp_leaf), (0, 0));
+
+    // Negative checks: tampered sponsor signature, tampered extra_fee, tampered witness all rejected!
+    if let RollupEnvelope::Sponsored {
+        tx,
+        sponsor: sp,
+        sponsor_next,
+        extra_fee,
+        sponsor_salt,
+        mut sponsor_auth,
+    } = sponsored_env.clone()
+    {
+        sponsor_auth.wots_sig[0] ^= 0x01;
+        let bad_sig = RollupEnvelope::Sponsored {
+            tx: tx.clone(),
+            sponsor: sp,
+            sponsor_next,
+            extra_fee,
+            sponsor_salt,
+            sponsor_auth,
+        };
+        assert!(chain_jit
+            .preview_rollup_block_roots(start + 3, miner, vec![bad_sig])
+            .is_err());
+    }
+    if let RollupEnvelope::Sponsored {
+        tx,
+        sponsor: sp,
+        sponsor_next,
+        extra_fee,
+        sponsor_salt,
+        sponsor_auth,
+    } = sponsored_env.clone()
+    {
+        let bad_fee = RollupEnvelope::Sponsored {
+            tx,
+            sponsor: sp,
+            sponsor_next,
+            extra_fee: extra_fee + 1,
+            sponsor_salt,
+            sponsor_auth,
+        };
+        assert!(chain_jit
+            .preview_rollup_block_roots(start + 3, miner, vec![bad_fee])
+            .is_err());
+    }
+    if let RollupEnvelope::Sponsored {
+        mut tx,
+        sponsor: sp,
+        sponsor_next,
+        extra_fee,
+        sponsor_salt,
+        sponsor_auth,
+    } = sponsored_env.clone()
+    {
+        tx.witness[0] ^= 0xFF;
+        let bad_wit = RollupEnvelope::Sponsored {
+            tx,
+            sponsor: sp,
+            sponsor_next,
+            extra_fee,
+            sponsor_salt,
+            sponsor_auth,
+        };
+        assert!(chain_jit
+            .preview_rollup_block_roots(start + 3, miner, vec![bad_wit])
+            .is_err());
+    }
+
+    // Apply valid FeeBump in Block 3!
+    let miner_before = match chain_jit.entry(miner) {
+        Entry::User { coin, .. } => coin,
+        _ => 0,
+    };
+    let (prev, h3, _after, diff) = chain_jit.next_diff();
+    let (psr, eff, _) = chain_jit
+        .preview_rollup_block_roots(start + 3, miner, vec![sponsored_env.clone()])
+        .unwrap();
+    let (b3, _, _) = mine_rollup_block(
+        prev,
+        start + 3,
+        miner,
+        psr,
+        eff,
+        vec![sponsored_env.clone()],
+        diff,
+        0,
+        1_000_000,
+    )
+    .unwrap();
+    let b3_raw = b3.encode();
+    assert_eq!(chain_jit.add_block(&b3_raw, None), AddResult::Took);
+    assert_eq!(chain_int.add_block(&b3_raw, None), AddResult::Took);
+    assert!(chain_jit.last_receipts[0].body_ok);
+    assert_eq!(chain_jit.last_receipts[0].fees, 500 + 2_500);
+    assert_eq!(chain_jit.canonical_state_root(), chain_int.canonical_state_root());
+
+    // Exact custody & fee accounting:
+    assert_eq!(
+        chain_jit.entry(alice),
+        Entry::User {
+            key: alice_w.rollup_epoch_root(2),
+            coin: 10_000_000 - 1_500 - 1_000 - 500 - 1_000,
+        }
+    );
+    assert_eq!(
+        chain_jit.entry(sponsor),
+        Entry::User {
+            key: sponsor_w.rollup_epoch_root(1),
+            coin: 10_000_000 - 2_500,
+        }
+    );
+    assert_eq!(
+        chain_jit.entry(miner),
+        Entry::User {
+            key: miner,
+            coin: miner_before + block_reward(h3) + 500 + 2_500,
+        }
+    );
+
+    // Competing FeeBump wrapping the same stuck_tx is immediately invalid on post-state!
+    let (competing_env, _, _) = sponsor_w.sign_rollup_sponsor(stuck_tx, 5_000).unwrap();
+    assert!(chain_jit
+        .preview_rollup_block_roots(start + 4, miner, vec![competing_env])
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- SPO1 Binary-Spine Test Helpers (GF2_64 pentanomial + degree-5 BinExt + Steiner/Octopus) ----
+
+fn test_gf64_mul(x: u64, y: u64) -> u64 {
+    let lo = kindliad_jit::clmul_lo(x, y);
+    let hi = kindliad_jit::clmul_hi(x, y);
+    let r_lo = kindliad_jit::clmul_lo(hi, 0x1b);
+    let r_hi = kindliad_jit::clmul_hi(hi, 0x1b);
+    lo ^ r_lo ^ kindliad_jit::clmul_lo(r_hi, 0x1b)
+}
+
+fn test_binext_mul(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+    let mut p = [0u64; 9];
+    for i in 0..5 {
+        for j in 0..5 {
+            p[i + j] ^= test_gf64_mul(a[i], b[j]);
+        }
+    }
+    // Reduce mod Y^5 + Y^2 + 1
+    [
+        p[0] ^ p[5] ^ p[8],
+        p[1] ^ p[6],
+        p[2] ^ p[5] ^ p[7] ^ p[8],
+        p[3] ^ p[6] ^ p[8],
+        p[4] ^ p[7],
+    ]
+}
+
+fn build_steiner_octopus_proof50(
+    height: usize,
+    leaf_digests: &[kindliad_sha3::Digest50],
+    query_indices: &[usize],
+) -> (kindliad_sha3::Digest50, Vec<u8>) {
+    let n = 1usize << height;
+    assert_eq!(leaf_digests.len(), n);
+    let mut tree = vec![[0u8; kindliad_sha3::DIGEST50_BYTES]; 2 * n];
+    tree[n..2 * n].copy_from_slice(leaf_digests);
+    for node in (1..n).rev() {
+        tree[node] = kindliad_sha3::hash_node50(&tree[2 * node], &tree[2 * node + 1]);
+    }
+    let root = tree[1];
+
+    let mut cur: Vec<usize> = query_indices.iter().map(|&i| n + i).collect();
+    let mut siblings: Vec<kindliad_sha3::Digest50> = Vec::new();
+    while cur[0] > 1 {
+        let mut next = Vec::new();
+        let mut k = 0usize;
+        while k < cur.len() {
+            let node = cur[k];
+            if k + 1 < cur.len() && cur[k + 1] == (node ^ 1) {
+                k += 2;
+            } else {
+                siblings.push(tree[node ^ 1]);
+                k += 1;
+            }
+            next.push(node >> 1);
+        }
+        cur = next;
+    }
+
+    let opened: Vec<(usize, kindliad_sha3::Digest50)> =
+        query_indices.iter().map(|&i| (i, leaf_digests[i])).collect();
+    assert_eq!(
+        kindliad_sha3::steiner_octopus_root50(height, &opened, &siblings),
+        Some(root)
+    );
+
+    let mut encoded =
+        Vec::with_capacity(opened.len() * 58 + 4 + siblings.len() * kindliad_sha3::DIGEST50_BYTES);
+    for (idx, dig) in &opened {
+        encoded.extend_from_slice(&(*idx as u64).to_le_bytes());
+        encoded.extend_from_slice(dig);
+    }
+    encoded.extend_from_slice(&(siblings.len() as u32).to_le_bytes());
+    for sib in &siblings {
+        encoded.extend_from_slice(sib);
+    }
+    (root, encoded)
+}
+
+#[test]
+fn rollup_end_to_end_spo1_settlement_directcall_and_witness_pruning() {
+    use kindliad_sha3::{
+        digest50_to_words, hash_leaf50, hash_node50, hash_numb, turboshake256, Digest50,
+        DIGEST50_BYTES, DOMAIN_LEAF,
+    };
+
+    let start = 1_700_000_000u64;
+    let level = 8u32;
+    let dir = std::env::temp_dir().join(format!(
+        "kindliad_rollup_spo1_{}_{}",
+        std::process::id(),
+        os_random_hash().unwrap()[0]
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let seq_wpath = dir.join("sequencer.wal");
+    let sp_wpath = dir.join("sponsor.wal");
+    let store_path = dir.join("rollup_blocks.log");
+    let mut seq_w = WalletLatch::create_new(&seq_wpath, sha3_256(b"spo1-sequencer"), start, level).unwrap();
+    let mut sp_w = WalletLatch::create_new(&sp_wpath, sha3_256(b"spo1-sponsor"), start, level).unwrap();
+    let sequencer = seq_w.rollup_address();
+    let sponsor = sp_w.rollup_address();
+    let miner = sha3_256(b"spo1-miner");
+
+    let mut chain_jit = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+    let mut chain_int = Chain::with_spec_mode(start, level, ExecBackend::Interpreter, SpecMode::Rollup);
+    let (mut store, _, _) = BlockStore::open_and_recover(&store_path).unwrap();
+
+    // Genesis L2 state root held by the L1 Rollup Settlement Contract
+    let genesis_l2_root = kindliad_sha3::hash_from(&[
+        0x1111_2222_3333_4444,
+        0x5555_6666_7777_8888,
+        0x9999_aaaa_bbbb_cccc,
+        0xdddd_eeee_ffff_0001,
+    ]);
+
+    // NanoBend L1 Binary-Spine (`SPO1` / `BinPcs`) Rollup Settlement Contract + DirectCall Dispatcher!
+    // Uses:
+    //   - `*~`, `*^~` for exact GF(2^64) (X^64 + X^4 + X^3 + X + 1) & degree-5 BinExt (Y^5 + Y^2 + 1)
+    //   - `[0 ~@ i]` zero-copy permanent calldata word reads (96B: contract_addr || old_l2 || new_l2)
+    //   - `[1 ~@ i]` zero-copy witness word reads (~64 KiB SPO1 proof)
+    //   - `@4 sha3_64`, `@5 tshake256_slice`, `@6 tshake_node50`, `@7 octopus_verify50`
+    let spo1_contract_src = format!(
+        "BinExt = U64 & U64 & U64 & U64 & U64;\n\
+         gf64_red2 : U64 & U64 → U64 = λ! λlo. λ+hi.\n\
+           [[lo ^ [hi *~ 0x1b]] ^ [[hi *^~ 0x1b] *~ 0x1b]];\n\
+         gf64_mul : U64 & U64 → U64 = λ! λ+x. λ+y.\n\
+           gf64_red2([x *~ y], [x *^~ y]);\n\
+         binext_red_eq : (U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64) & BinExt → U64 =\n\
+           λ! λ! λp0. λ! λp1. λ! λp2. λ! λp3. λ! λp4. λ! λ+p5. λ! λ+p6. λ! λ+p7. λ+p8.\n\
+           λ! λc0. λ! λc1. λ! λc2. λ! λc3. λc4.\n\
+             [[[[[[p0 ^ p5] ^ p8] ^ c0] | [[p1 ^ p6] ^ c1]] |\n\
+               [[[[[p2 ^ p5] ^ p7] ^ p8] ^ c2] | [[[p3 ^ p6] ^ p8] ^ c3]]] |\n\
+              [[p4 ^ p7] ^ c4]];\n\
+         binext_check : BinExt & BinExt & BinExt → U64 =\n\
+           λ! λ! λ+a0. λ! λ+a1. λ! λ+a2. λ! λ+a3. λ+a4.\n\
+           λ! λ! λ+b0. λ! λ+b1. λ! λ+b2. λ! λ+b3. λ+b4. λc.\n\
+             binext_red_eq((\n\
+               gf64_mul(a0, b0),\n\
+               [gf64_mul(a0, b1) ^ gf64_mul(a1, b0)],\n\
+               [[gf64_mul(a0, b2) ^ gf64_mul(a1, b1)] ^ gf64_mul(a2, b0)],\n\
+               [[[gf64_mul(a0, b3) ^ gf64_mul(a1, b2)] ^ gf64_mul(a2, b1)] ^ gf64_mul(a3, b0)],\n\
+               [[[[gf64_mul(a0, b4) ^ gf64_mul(a1, b3)] ^ gf64_mul(a2, b2)] ^ gf64_mul(a3, b1)] ^ gf64_mul(a4, b0)],\n\
+               [[[gf64_mul(a1, b4) ^ gf64_mul(a2, b3)] ^ gf64_mul(a3, b2)] ^ gf64_mul(a4, b1)],\n\
+               [[gf64_mul(a2, b4) ^ gf64_mul(a3, b3)] ^ gf64_mul(a4, b2)],\n\
+               [gf64_mul(a3, b4) ^ gf64_mul(a4, b3)],\n\
+               gf64_mul(a4, b4)), c);\n\
+         hash_eq : @0 & @0 → U64 =\n\
+           λ! λ! λa0. λ! λa1. λ! λa2. λa3.\n\
+           λ! λb0. λ! λb1. λ! λb2. λb3.\n\
+             [[[a0 ^ b0] | [a1 ^ b1]] | [[a2 ^ b2] | [a3 ^ b3]]];\n\
+         d50_eq : @3 & @3 → U64 =\n\
+           λ! λ! λa0. λ! λa1. λ! λa2. λ! λa3. λ! λa4. λ! λa5. λa6.\n\
+           λ! λb0. λ! λb1. λ! λb2. λ! λb3. λ! λb4. λ! λb5. λb6.\n\
+             [[[[a0 ^ b0] | [a1 ^ b1]] | [[a2 ^ b2] | [a3 ^ b3]]] |\n\
+              [[[a4 ^ b4] | [a5 ^ b5]] | [a6 ^ b6]]];\n\
+         read_hash_cd : U64 → @0 = λ+i. ([0 ~@ i], [0 ~@ [i + 1]], [0 ~@ [i + 2]], [0 ~@ [i + 3]]);\n\
+         read_hash_wit : U64 → @0 = λ+i. ([1 ~@ i], [1 ~@ [i + 1]], [1 ~@ [i + 2]], [1 ~@ [i + 3]]);\n\
+         read_d50_wit : U64 → @3 = λ+i. ([1 ~@ i], [1 ~@ [i + 1]], [1 ~@ [i + 2]], [1 ~@ [i + 3]], [1 ~@ [i + 4]], [1 ~@ [i + 5]], [1 ~@ [i + 6]]);\n\
+         read_binext_wit : U64 → BinExt = λ+i. ([1 ~@ i], [1 ~@ [i + 1]], [1 ~@ [i + 2]], [1 ~@ [i + 3]], [1 ~@ [i + 4]]);\n\
+         choose_state : (⊤ | ⊤) & (⊤ | ⊤) & @0 & @0 → (@0 & @1) | (@2 & @0) =\n\
+           λ! λ{{\n\
+             -: λ$ λ! λ-eq_ok. λ! λold_st. λ-new_st. -(old_st, +(0, -$));\n\
+             +: λ$ λ! λ{{\n\
+               -: λ$ λ! λold_st. λ-new_st. -(old_st, +(0, -$));\n\
+               +: λ$ λ! λ-old_st. λnew_st. -(new_st, +(1, -$));\n\
+             }};\n\
+           }};\n\
+         verify_spo1_inner : @0 & @0 & @0 & @3 → (@0 & @1) | (@2 & @0) =\n\
+           λ! λ+st. λ! λ+old_l2. λ! λ+new_l2. λ+sr.\n\
+             choose_state(\n\
+               @7(sr, [1 ~@ 1], [1 ~@ 2], [1 ~@ 3]),\n\
+               [[[[[[1 ~@ 0] ^ 0x01000000314f5053] | hash_eq(st, old_l2)] |\n\
+                  [binext_check(read_binext_wit(13), read_binext_wit(18), read_binext_wit(23)) |\n\
+                   d50_eq(@6(sr, @5(0x1a01, [1 ~@ 4], [1 ~@ 5])), read_d50_wit(28))]] |\n\
+                 hash_eq(@4(old_l2, new_l2), read_hash_wit(35))] == 0],\n\
+               st,\n\
+               new_l2);\n\
+         rollup_init : @1 → @0 = λ-x. {};\n\
+         rollup_main : @0 & @0 & U64 & U64 & @1 → (@0 & @1) | (@2 & @0) =\n\
+           λ! λst. λ! λ-from. λ! λ-coin. λ! λ-h. λ-arg.\n\
+             verify_spo1_inner(st, read_hash_cd(4), read_hash_cd(8), read_d50_wit(6));\n\
+         dispatch_settle : (⊤ | ⊤) & @0 & U64 & U64 & @1 → ((⊤ | ⊤) & @1) | (@2 & (⊤ | ⊤)) =\n\
+           λ! λ{{\n\
+             -: λ$ λ! λ-from. λ! λ-coin. λ! λ-h. λ-arg.\n\
+               +(++-(read_hash_cd(0), 0, -$), +$);\n\
+             +: λ$ λ! λ-from. λ! λ-coin. λ! λ-h. λ-arg.\n\
+               -(-$, -$);\n\
+           }};\n",
+        format_hash_tuple(genesis_l2_root)
+    );
+
+    // Block 0: Fund sequencer (10_000_000)
+    let (prev, _h, _after, diff) = chain_jit.next_diff();
+    let (psr, eff, _) = chain_jit.preview_rollup_block_roots(start, sequencer, vec![]).unwrap();
+    let (b0, _, _) = mine_rollup_block(prev, start, sequencer, psr, eff, vec![], diff, 0, 1_000_000).unwrap();
+    let b0_raw = b0.encode();
+    assert_eq!(chain_jit.add_block(&b0_raw, None), AddResult::Took);
+    assert_eq!(chain_int.add_block(&b0_raw, None), AddResult::Took);
+    store.append_block(&b0_raw).unwrap();
+
+    // Block 1: Fund sponsor (10_000_000) + deploy SPO1 contract file (`Defn`) and instantiate it (`Inst`)
+    // Book entries in SpecMode::Rollup start at @8 (since @0..@7 are Genesis Rollup defs/intrinsics):
+    // @8 BinExt, @9 gf64_red2, @10 gf64_mul, @11 binext_red_eq, @12 binext_check,
+    // @13 hash_eq, @14 d50_eq, @15 read_hash_cd, @16 read_hash_wit, @17 read_d50_wit,
+    // @18 read_binext_wit, @19 choose_state, @20 verify_spo1_inner,
+    // @21 rollup_init, @22 rollup_main, @23 dispatch_settle!
+    // Deploy `spo1_contract_src` natively via zero-copy `[0 ~@ i]` calldata reader (2x smaller than V1 ASCII Defn!)
+    let deploy_from_cd_body = "\
+        mk : (⊤ | ⊤) & U64 & U64 → @1 = λ! λ{\n\
+          -: λ$ λ! λ-i. λ-n. -$;\n\
+          +: λ$ λ! λ+i. λn. +([0 ~@ i], go([i + 1], n));\n\
+        };\n\
+        go : U64 & U64 → @1 = λ! λ+i. λ+n. mk([i < n], (i, n));\n\
+        S = ⊤ | ⊤;\n\
+        main : S & @0 & U64 & U64 & @1 → (S & @1) | (@2 & S) = λ! λ{\n\
+          -: λ$ λ-x. +(-go(0, [[[0 ~@ 0xffffffffffffffff] + 7] / 8]), +$);\n\
+          +: λ$ λ-x. -(-$, -$);\n\
+        };\n";
+    let mut tx_deploy = RollupTx::new(
+        sequencer,
+        ZERO_HASH,
+        1_000,
+        4_000_000,
+        16 * 400,
+        RollupTarget::Code(deploy_from_cd_body.as_bytes().to_vec()),
+        spo1_contract_src.into_bytes(),
+        Vec::new(),
+    );
+    seq_w.sign_rollup_retry(&mut tx_deploy).unwrap();
+    seq_w.advance_rollup_epoch().unwrap();
+
+    let inst_body = single_action_body("+-(22, 21, 777, -$)");
+    let mut tx_inst = RollupTx::new(
+        sequencer,
+        ZERO_HASH,
+        1_000,
+        2_000_000,
+        16 * 64,
+        RollupTarget::Code(inst_body.into_bytes()),
+        Vec::new(),
+        Vec::new(),
+    );
+    seq_w.sign_rollup_retry(&mut tx_inst).unwrap();
+    seq_w.advance_rollup_epoch().unwrap();
+
+    let (prev, _h, _after, diff) = chain_jit.next_diff();
+    let envs_b1 = vec![
+        RollupEnvelope::Direct(tx_deploy),
+        RollupEnvelope::Direct(tx_inst),
+    ];
+    let (psr, eff, _) = chain_jit
+        .preview_rollup_block_roots(start + 1, sponsor, envs_b1.clone())
+        .unwrap();
+    let (b1, _, _) =
+        mine_rollup_block(prev, start + 1, sponsor, psr, eff, envs_b1, diff, 0, 1_000_000).unwrap();
+    let b1_raw = b1.encode();
+    assert_eq!(chain_jit.add_block(&b1_raw, None), AddResult::Took);
+    assert_eq!(chain_int.add_block(&b1_raw, None), AddResult::Took);
+    store.append_block(&b1_raw).unwrap();
+    assert!(chain_jit.last_receipts[0].body_ok, "SPO1 Defn failed: {}", chain_jit.last_receipts[0].why);
+    assert!(chain_jit.last_receipts[1].body_ok, "SPO1 Inst failed: {}", chain_jit.last_receipts[1].why);
+    assert_eq!(chain_jit.book.defs[21].name, "rollup_init");
+    assert_eq!(chain_jit.book.defs[22].name, "rollup_main");
+    assert_eq!(chain_jit.book.defs[23].name, "dispatch_settle");
+    assert_eq!(chain_jit.canonical_state_root(), chain_int.canonical_state_root());
+
+    let contract_addr = hash_with(sequencer, 777);
+    let Entry::Cont {
+        main: c_main,
+        stat: c_stat,
+        ..
+    } = chain_jit.entry(contract_addr)
+    else {
+        panic!("SPO1 settlement contract not instantiated!");
+    };
+    assert_eq!(c_main, 22);
+    assert_eq!(val_see_hash(&chain_jit.heap, c_stat), genesis_l2_root);
+
+    // Helper to synthesize a genuine ~64 KiB binary `SPO1` witness + 96-byte permanent calldata!
+    let make_spo1_batch = |old_l2: Hash, new_l2: Hash, batch_nonce: u64| -> (Vec<u8>, Vec<u8>) {
+        // 96-byte permanent calldata: contract_addr(32) || old_l2(32) || new_l2(32)
+        let mut calldata = Vec::with_capacity(96);
+        calldata.extend_from_slice(&contract_addr);
+        calldata.extend_from_slice(&old_l2);
+        calldata.extend_from_slice(&new_l2);
+        assert_eq!(calldata.len(), 96);
+
+        // Height-10 (1,024-leaf) 50-byte TurboSHAKE256 spine tree + 48-leaf Steiner/Octopus multi-opening
+        let height = 10usize;
+        let leaves: Vec<Digest50> = (0..(1usize << height))
+            .map(|i| {
+                let mut row = [0u8; 24];
+                row[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                row[8..16].copy_from_slice(&batch_nonce.to_le_bytes());
+                row[16..24].copy_from_slice(&hash_numb(new_l2, i % 4).to_le_bytes());
+                hash_leaf50(&row)
+            })
+            .collect();
+        let query_indices: Vec<usize> = (0..48usize).map(|k| k * 21 + 3).collect();
+        let (spine_root, octopus_bytes) =
+            build_steiner_octopus_proof50(height, &leaves, &query_indices);
+
+        // ~54 KiB DA / polynomial spine evaluation blob so total SPO1 witness > 64 KiB (> 4x V1 16 KiB limit!)
+        let mut da_blob = vec![0u8; 54_000];
+        for (idx, chunk) in da_blob.chunks_exact_mut(8).enumerate() {
+            let v = (idx as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ batch_nonce
+                ^ hash_numb(new_l2, idx % 4);
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        let mut da_dig = [0u8; DIGEST50_BYTES];
+        turboshake256(&da_blob, DOMAIN_LEAF, &mut da_dig);
+        let expected_combined = hash_node50(&spine_root, &da_dig);
+
+        // Real GF(2^64) & degree-5 BinExt (Y^5 + Y^2 + 1) evaluation check: c = a * b
+        let a = [
+            0xdead_beef_cafe_babe ^ batch_nonce,
+            0x1234_5678_9abc_def0,
+            0xfedc_ba98_7654_3210,
+            0x8000_0000_0000_001b,
+            0x7fff_ffff_ffff_ffff,
+        ];
+        let b = [
+            0x0123_4567_89ab_cdef,
+            0xa5a5_5a5a_f0f0_0f0f ^ batch_nonce,
+            0x9e37_79b9_7f4a_7c15,
+            0xffff_ffff_ffff_fffe,
+            0x0000_0000_0000_001b,
+        ];
+        let c = test_binext_mul(a, b);
+
+        // sha3_64(old_l2, new_l2)
+        let mut sb_in = [0u8; 64];
+        sb_in[0..32].copy_from_slice(&old_l2);
+        sb_in[32..64].copy_from_slice(&new_l2);
+        let expected_state_bind = sha3_256(&sb_in);
+
+        let octopus_off = 39u64 * 8; // 312 bytes fixed header
+        let da_off = octopus_off + (octopus_bytes.len() as u64);
+        let da_len = da_blob.len() as u64;
+
+        let mut witness = Vec::with_capacity((da_off + da_len) as usize);
+        witness.extend_from_slice(&0x0100_0000_314f_5053u64.to_le_bytes()); // [0] magic "SPO1\0\0\0\1"
+        witness.extend_from_slice(&(height as u64).to_le_bytes());          // [1] height
+        witness.extend_from_slice(&(query_indices.len() as u64).to_le_bytes()); // [2] num_leaves
+        witness.extend_from_slice(&octopus_off.to_le_bytes());              // [3] octopus_off
+        witness.extend_from_slice(&da_off.to_le_bytes());                   // [4] da_off
+        witness.extend_from_slice(&da_len.to_le_bytes());                   // [5] da_len
+        for w in digest50_to_words(&spine_root) {                           // [6..13] spine_root
+            witness.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in a {                                                        // [13..18] BinExt a
+            witness.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in b {                                                        // [18..23] BinExt b
+            witness.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in c {                                                        // [23..28] BinExt c = a*b
+            witness.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in digest50_to_words(&expected_combined) {                    // [28..35] expected_combined
+            witness.extend_from_slice(&w.to_le_bytes());
+        }
+        witness.extend_from_slice(&expected_state_bind);                    // [35..39] sha3_64(old, new)
+        assert_eq!(witness.len() as u64, octopus_off);
+        witness.extend_from_slice(&octopus_bytes);
+        assert_eq!(witness.len() as u64, da_off);
+        witness.extend_from_slice(&da_blob);
+        assert!(
+            witness.len() > 64 * 1024,
+            "SPO1 binary proof must exceed 64 KiB (> 4x V1 16 KiB limit), got {} B",
+            witness.len()
+        );
+        (calldata, witness)
+    };
+
+    // Block 2: Submit a DirectCall(@23) settlement tx with ~64 KiB binary SPO1 proof & 96B permanent calldata!
+    // Also exercise WalletLatch XMSS-micro leaf 0 -> leaf 1 RBF retry + tampered-proof rejection!
+    let l2_root_1 = sha3_256(b"l2-batch-1-post-state-root");
+    let (cd1, wit1) = make_spo1_batch(genesis_l2_root, l2_root_1, 1);
+
+    // Negative checks:
+    // (a) 1-bit tamper in the 54 KiB DA blob, (b) 1-bit tamper in the Steiner/Octopus proof,
+    // and (c) 1-bit tamper in the BinExt `c` limb MUST ALL prevent L1 state root transition!
+    for (label, tamper_offset) in [
+        ("DA blob", wit1.len() - 17),
+        ("Steiner/Octopus proof", 39 * 8 + 12),
+        ("BinExt c limb", 23 * 8 + 3),
+    ] {
+        let mut bad_wit = wit1.clone();
+        bad_wit[tamper_offset] ^= 0x01;
+        let mut probe_chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+        assert_eq!(probe_chain.add_block(&b0_raw, None), AddResult::Took);
+        assert_eq!(probe_chain.add_block(&b1_raw, None), AddResult::Took);
+        let mut tx_tampered = RollupTx::new(
+            sequencer,
+            seq_w.rollup_epoch_root(3),
+            1_000,
+            1_000_000,
+            16 * 32,
+            RollupTarget::DirectCall(23),
+            cd1.clone(),
+            bad_wit,
+        );
+        let (ep2_secs, ep2_pks) = xmss_epoch_leaves(sha3_256(b"spo1-sequencer"), start, level, 2);
+        let ep2_sibs = xmss_auth_path_8(&ep2_pks, 0).unwrap();
+        tx_tampered.sign_with_xmss(start, level, 0, ep2_secs[0], ep2_sibs);
+        let (p2, _, _, d2) = probe_chain.next_diff();
+        let (psr2, eff2, _) = probe_chain
+            .preview_rollup_block_roots(
+                start + 2,
+                miner,
+                vec![RollupEnvelope::Direct(tx_tampered.clone())],
+            )
+            .unwrap();
+        let (b2_bad, _, _) = mine_rollup_block(
+            p2,
+            start + 2,
+            miner,
+            psr2,
+            eff2,
+            vec![RollupEnvelope::Direct(tx_tampered)],
+            d2,
+            0,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(probe_chain.add_block(&b2_bad.encode(), None), AddResult::Took);
+        assert!(probe_chain.last_receipts[0].body_ok);
+        let Entry::Cont { stat: bad_st, .. } = probe_chain.entry(contract_addr) else {
+            panic!("missing contract");
+        };
+        assert_eq!(
+            val_see_hash(&probe_chain.heap, bad_st),
+            genesis_l2_root,
+            "tampered {label} MUST NOT update L1 l2_state_root!"
+        );
+    }
+
+    // Exercise WalletLatch XMSS-micro leaf 0 -> leaf 1 RBF retry on sequencer wallet!
+    let mut tx_initial_low_fee = RollupTx::new(
+        sequencer,
+        ZERO_HASH,
+        500,
+        1_000_000,
+        16 * 32,
+        RollupTarget::DirectCall(23),
+        cd1.clone(),
+        wit1.clone(),
+    );
+    assert_eq!(seq_w.sign_rollup_retry(&mut tx_initial_low_fee).unwrap(), (2, 0));
+
+    // RBF retry on XMSS-micro leaf 1 (zero WOTS reuse!) with valid ~64 KiB SPO1 proof + FeeBump sponsor!
+    let mut tx_settle_1 = RollupTx::new(
+        sequencer,
+        ZERO_HASH,
+        1_500,
+        1_000_000,
+        16 * 32,
+        RollupTarget::DirectCall(23), // 0 bytes of NanoBend source!
+        cd1,
+        wit1.clone(),
+    );
+    assert_eq!(seq_w.sign_rollup_retry(&mut tx_settle_1).unwrap(), (2, 1));
+    assert!(
+        tx_settle_1.permanent_wire_bytes() < 2_000,
+        "DirectCall + 96B calldata permanent bytes = {}",
+        tx_settle_1.permanent_wire_bytes()
+    );
+    let (env_settle_1, _, _) = sp_w.sign_rollup_sponsor(tx_settle_1, 3_000).unwrap();
+
+    let (prev, _h, _after, diff) = chain_jit.next_diff();
+    let (psr, eff, _) = chain_jit
+        .preview_rollup_block_roots(start + 2, miner, vec![env_settle_1.clone()])
+        .unwrap();
+    let (b2, b2_head, b2_hash) = mine_rollup_block(
+        prev,
+        start + 2,
+        miner,
+        psr,
+        eff,
+        vec![env_settle_1],
+        diff,
+        0,
+        1_000_000,
+    )
+    .unwrap();
+    let b2_raw = b2.encode();
+    assert!(b2_raw.len() > 64 * 1024);
+
+    // Warm JIT book cache is already compiled from preview; now measure live block_apply timing!
+    // Apply on a fresh-state JIT chain (already has b0+b1) and Interpreter chain, and time live apply!
+    let t_apply = Instant::now();
+    assert_eq!(chain_jit.add_block(&b2_raw, None), AddResult::Took);
+    let apply_us = t_apply.elapsed().as_secs_f64() * 1e6;
+    assert_eq!(chain_int.add_block(&b2_raw, None), AddResult::Took);
+    store.append_block(&b2_raw).unwrap();
+
+    assert!(chain_jit.last_receipts[0].body_ok);
+    assert_eq!(chain_jit.last_receipts, chain_int.last_receipts);
+    assert_eq!(chain_jit.canonical_state_root(), chain_int.canonical_state_root());
+    let Entry::Cont { stat: st1, .. } = chain_jit.entry(contract_addr) else {
+        panic!("missing contract after settlement");
+    };
+    assert_eq!(
+        val_see_hash(&chain_jit.heap, st1),
+        l2_root_1,
+        "valid SPO1 DirectCall settlement MUST update L1 l2_state_root to l2_root_1!"
+    );
+    assert!(
+        apply_us < 10_000.0,
+        "SPO1 settlement block apply took {apply_us:.1} us"
+    );
+    eprintln!(
+        "[Rollup SPO1] 64 KiB DirectCall+FeeBump block ({} B wire, {} B witness, 96 B calldata): apply={apply_us:.1} us, work_used={}",
+        b2_raw.len(),
+        wit1.len(),
+        chain_jit.last_receipts[0].work_used
+    );
+
+    // Benchmark pure steady-state warm JIT block apply (reusing Chain's persistent IncrementalJit + MerkleArena)
+    // to confirm < 1 ms execution on a ~64 KiB binary SPO1 proof!
+    {
+        let mut bench_chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+        assert_eq!(bench_chain.add_block(&b0_raw, None), AddResult::Took);
+        assert_eq!(bench_chain.add_block(&b1_raw, None), AddResult::Took);
+        // Pre-warm JIT compilation of @8..@23 Book file (as on a live node after block 1)
+        let _ = bench_chain
+            .preview_rollup_block_roots(start + 2, miner, b2.envelopes.clone())
+            .unwrap();
+        let t_warm = Instant::now();
+        assert_eq!(bench_chain.add_block(&b2_raw, None), AddResult::Took);
+        let warm_us = t_warm.elapsed().as_secs_f64() * 1e6;
+        assert!(bench_chain.last_receipts[0].body_ok);
+        eprintln!("[Rollup SPO1] steady-state warm JIT add_block(64 KiB SPO1) = {warm_us:.1} us");
+        assert!(
+            warm_us < 1_000.0,
+            "warm JIT SPO1 settlement block must apply in < 1 ms, got {warm_us:.1} us"
+        );
+    }
+
+    // Advance sequencer wallet to epoch 3 & mine Block 3 (checkpoint anchor at height 3) + Block 4
+    seq_w.advance_rollup_epoch().unwrap();
+    let checkpoint_root_at_3 = chain_jit.canonical_state_root();
+    let l2_root_2 = sha3_256(b"l2-batch-2-post-state-root");
+    let (cd2, wit2) = make_spo1_batch(l2_root_1, l2_root_2, 2);
+    let mut tx_settle_2 = RollupTx::new(
+        sequencer,
+        ZERO_HASH,
+        1_000,
+        1_000_000,
+        16 * 32,
+        RollupTarget::DirectCall(23),
+        cd2,
+        wit2.clone(),
+    );
+    assert_eq!(seq_w.sign_rollup_retry(&mut tx_settle_2).unwrap(), (3, 0));
+    let (prev, _h, _after, diff) = chain_jit.next_diff();
+    let (psr, eff, _) = chain_jit
+        .preview_rollup_block_roots(start + 3, miner, vec![RollupEnvelope::Direct(tx_settle_2.clone())])
+        .unwrap();
+    assert_eq!(psr, checkpoint_root_at_3, "lagged parent_state_root at h=3 must equal post-state root of h=2!");
+    let (b3, b3_head, _) = mine_rollup_block(
+        prev,
+        start + 3,
+        miner,
+        psr,
+        eff,
+        vec![RollupEnvelope::Direct(tx_settle_2)],
+        diff,
+        0,
+        1_000_000,
+    )
+    .unwrap();
+    let b3_raw = b3.encode();
+    assert_eq!(chain_jit.add_block(&b3_raw, None), AddResult::Took);
+    assert_eq!(chain_int.add_block(&b3_raw, None), AddResult::Took);
+    store.append_block(&b3_raw).unwrap();
+    let Entry::Cont { stat: st2, .. } = chain_jit.entry(contract_addr) else {
+        panic!("missing contract after batch 2");
+    };
+    assert_eq!(val_see_hash(&chain_jit.heap, st2), l2_root_2);
+    let final_tip_root = chain_jit.canonical_state_root();
+
+    // Before pruning: verify full BlockStore::open_and_verify replays ALL 4 unpruned RollupBlocks from genesis!
+    {
+        let mut fresh_chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+        let (_s_ver, verified_cnt, trunc0) =
+            BlockStore::open_and_verify(&store_path, &mut fresh_chain).unwrap();
+        assert_eq!(trunc0, 0);
+        assert_eq!(verified_cnt, 4);
+        assert_eq!(fresh_chain.canonical_state_root(), final_tip_root);
+    }
+
+    // Negative header-root checks on Block 3:
+    // (a) Wrong lagged parent_state_root, (b) wrong effects_root, (c) wrong witness_root all rejected!
+    {
+        let mut bad_psr = b3.clone();
+        bad_psr.parent_state_root[0] ^= 0x01;
+        assert!(rollup_block_apply(
+            &mut chain_jit.book.clone(),
+            &chain_jit.vt,
+            &mut Heap::new(),
+            &mut map_none(&mut Heap::new(), &chain_jit.book, &chain_jit.vt),
+            &bad_psr,
+            start,
+            level,
+            3,
+            ExecBackend::Jit
+        )
+        .is_err());
+
+        let mut bad_wroot = b3.clone();
+        bad_wroot.witness_root[0] ^= 0x01;
+        assert!(
+            RollupBlock::decode(&bad_wroot.encode()).is_none(),
+            "RollupBlock::decode must reject mismatched witness_root!"
+        );
+
+        let mut bad_eff_chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+        assert_eq!(bad_eff_chain.add_block(&b0_raw, None), AddResult::Took);
+        assert_eq!(bad_eff_chain.add_block(&b1_raw, None), AddResult::Took);
+        assert_eq!(bad_eff_chain.add_block(&b2_raw, None), AddResult::Took);
+        let mut bad_eff = b3.clone();
+        bad_eff.effects_root[0] ^= 0x01;
+        let (p3, _, _, d3) = bad_eff_chain.next_diff();
+        let (bad_eff_mined, _, _) = mine_rollup_block(
+            p3,
+            start + 3,
+            miner,
+            bad_eff.parent_state_root,
+            bad_eff.effects_root,
+            bad_eff.envelopes.clone(),
+            d3,
+            0,
+            1_000_000,
+        )
+        .unwrap();
+        let pre_h = bad_eff_chain.height();
+        let _ = bad_eff_chain.add_block(&bad_eff_mined.encode(), None);
+        assert_eq!(
+            bad_eff_chain.height(),
+            pre_h,
+            "RollupBlock with forged effects_root must be rejected and rolled back!"
+        );
+    }
+
+    // Negative budget & DirectCall checks:
+    // (a) Witness > ROLLUP_WITNESS_MAX (512 KiB) rejected by RollupBlock::decode;
+    // (b) DirectCall to built-in intrinsic @4 or OOB @9999 fails Step-2 cleanly (`BadBody`) without panic!
+    {
+        let huge_wit = vec![0xAAu8; (ROLLUP_WITNESS_MAX as usize) + 1];
+        let mut tx_huge = RollupTx::new(
+            sequencer,
+            seq_w.rollup_epoch_root(4),
+            1_000,
+            100_000,
+            0,
+            RollupTarget::DirectCall(23),
+            Vec::new(),
+            huge_wit,
+        );
+        let (s3, p3) = xmss_epoch_leaves(sha3_256(b"spo1-sequencer"), start, level, 3);
+        tx_huge.sign_with_xmss(start, level, 1, s3[1], xmss_auth_path_8(&p3, 1).unwrap());
+        let env_huge = RollupEnvelope::Direct(tx_huge);
+        let w_root = witness_root(&[env_huge.tx().witness_hash]);
+        let blk_huge = RollupBlock {
+            prev: b3.hash(),
+            time: start + 4,
+            nonc: 0,
+            mine: miner,
+            parent_state_root: final_tip_root,
+            effects_root: effects_root(&[]),
+            witness_root: w_root,
+            envelopes: vec![env_huge],
+            witnesses_pruned: false,
+        };
+        assert!(
+            RollupBlock::decode(&blk_huge.encode()).is_none(),
+            "RollupBlock exceeding 512 KiB witness cap must fail wire decoding!"
+        );
+
+        for bad_idx in [4u32, 9999u32] {
+            let mut tx_bad_dc = RollupTx::new(
+                sequencer,
+                seq_w.rollup_epoch_root(5),
+                1_000,
+                100_000,
+                0,
+                RollupTarget::DirectCall(bad_idx),
+                Vec::new(),
+                Vec::new(),
+            );
+            let (s4, p4) = xmss_epoch_leaves(sha3_256(b"spo1-sequencer"), start, level, 4);
+            tx_bad_dc.sign_with_xmss(start, level, 0, s4[0], xmss_auth_path_8(&p4, 0).unwrap());
+            let (_, _, rcpts) = chain_jit
+                .preview_rollup_block_roots(start + 4, miner, vec![RollupEnvelope::Direct(tx_bad_dc)])
+                .unwrap();
+            assert!(!rcpts[0].body_ok);
+            assert_eq!(rcpts[0].fail_tag, TxFailTag::BadBody);
+        }
+    }
+
+    // 3. BlockStore Witness Pruning (`prune_witnesses_before(3)`):
+    // Reclaims Block 2's ~64 KiB SPO1 witness on disk while keeping Block 3's witness intact,
+    // preserving exact RollupHead / hash / pack / witness_root / parent_state_root & tip state!
+    let size_before = store.valid_len();
+    let reclaimed = store.prune_witnesses_before(&mut chain_jit, 3).unwrap();
+    let size_after = store.valid_len();
+    assert_eq!(
+        reclaimed,
+        wit1.len() as u64,
+        "pruning before height 3 must reclaim exact Block 2 witness bytes ({} B)",
+        wit1.len()
+    );
+    assert_eq!(size_before - size_after, reclaimed);
+    drop(store);
+
+    // Reopen pruned BlockStore from disk & verify complete header chain + PoW + XMSS + checkpoint replay!
+    let (_store2, recovered, trunc) = BlockStore::open_and_recover(&store_path).unwrap();
+    assert_eq!(trunc, 0);
+    assert_eq!(recovered.len(), 4);
+
+    // Block 2 on disk is now witness-pruned yet its 208B RollupHead, hash, pack, and witness_root match 100%!
+    let b2_pruned = RollupBlock::decode(&recovered[2]).unwrap();
+    assert!(b2_pruned.witnesses_pruned);
+    assert!(b2_pruned.envelopes[0].tx().witness.is_empty());
+    assert_eq!(b2_pruned.envelopes[0].tx().witness_hash, sha3_256(&wit1));
+    assert_eq!(b2_pruned.head(), b2_head);
+    assert_eq!(b2_pruned.hash(), b2_hash);
+
+    // Block 3 on disk is still unpruned and retains its full witness!
+    let b3_disk = RollupBlock::decode(&recovered[3]).unwrap();
+    assert!(!b3_disk.witnesses_pruned);
+    assert_eq!(b3_disk.envelopes[0].tx().witness, wit2);
+    assert_eq!(b3_disk.head(), b3_head);
+
+    // Full header + PoW + ASERT + witness_root + XMSS-micro verification across ALL 4 blocks (pruned + unpruned)!
+    let verified_heads = Chain::verify_rollup_header_chain(start, level, &recovered).unwrap();
+    assert_eq!(verified_heads.len(), 4);
+    assert_eq!(verified_heads[2], b2_head);
+    assert_eq!(verified_heads[3], b3_head);
+    assert_eq!(verified_heads[3].parent_state_root, checkpoint_root_at_3);
+
+    // Replay unpruned Block 3 directly on top of the height-3 checkpoint (anchored by b3.parent_state_root)
+    // and verify it reproduces exact tip `final_tip_root` and `l2_root_2`!
+    let mut replay_chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+    assert_eq!(replay_chain.add_block(&b0_raw, None), AddResult::Took);
+    assert_eq!(replay_chain.add_block(&b1_raw, None), AddResult::Took);
+    assert_eq!(replay_chain.add_block(&b2_raw, None), AddResult::Took);
+    assert_eq!(replay_chain.canonical_state_root(), verified_heads[3].parent_state_root);
+    assert_eq!(replay_chain.add_block(&recovered[3], None), AddResult::Took);
+    assert_eq!(replay_chain.canonical_state_root(), final_tip_root);
+
+    // Also verify `BlockStore::open_and_verify` boots a brand-new `Chain` directly from the
+    // pruned `blocks.log` + `blocks.log.ckpt` without needing unpruned `b0..b2` (`P0-2`)!
+    let mut booted_pruned = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+    let (_store_verified, verified_cnt, trunc_v) =
+        BlockStore::open_and_verify(&store_path, &mut booted_pruned).unwrap();
+    assert_eq!(trunc_v, 0);
+    assert_eq!(verified_cnt, 4);
+    assert_eq!(booted_pruned.height(), 4);
+    assert_eq!(booted_pruned.canonical_state_root(), final_tip_root);
+    assert_eq!(
+        booted_pruned.receipt_chain_tip(),
+        chain_jit.receipt_chain_tip()
+    );
+
+    eprintln!(
+        "[Rollup Pruning] BlockStore reclaimed {reclaimed} B ({size_before} B -> {size_after} B); all 4 headers + PoW + XMSS + checkpoint replay verified!"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollup_wallet_compaction_pruned_restart_p2p_rpc_and_wire_kats() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let start = 1_700_000_000u64;
+    let level = 1u32;
+    let dir = std::env::temp_dir().join(format!(
+        "kindliad_rollup_recovery_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // =========================================================================
+    // 1. P0-1 & P2-2.2: WalletLatch Rollup Compaction, Non-Rewind, & >32 KiB Torn First Record
+    // =========================================================================
+    {
+        let w_path = dir.join("wallet_compact.wal");
+        let master = sha3_256(b"rollup-wallet-master");
+        let mut wallet = WalletLatch::create_new(&w_path, master, start, level).unwrap();
+        assert_eq!((wallet.rollup_epoch(), wallet.rollup_next_leaf()), (0, 0));
+
+        let mut tx0 = RollupTx::new(
+            wallet.rollup_address(),
+            ZERO_HASH,
+            100,
+            1_000,
+            0,
+            RollupTarget::DirectCall(8),
+            vec![1, 2, 3],
+            vec![0xAAu8; 64],
+        );
+        let (_, leaf0) = wallet.sign_rollup_retry(&mut tx0).unwrap();
+        assert_eq!(leaf0, 0);
+        assert_eq!((wallet.rollup_epoch(), wallet.rollup_next_leaf()), (0, 1));
+
+        // P2-2.2: Malformed inner `RollupTx` must be rejected BEFORE consuming a sponsor leaf!
+        let mut bad_tx_small = RollupTx::new(
+            [0x77u8; 32],
+            [0x88u8; 32],
+            100,
+            1_000,
+            10, // < permanent_wire_bytes()
+            RollupTarget::DirectCall(8),
+            Vec::new(),
+            Vec::new(),
+        );
+        bad_tx_small.size = 10;
+        assert!(wallet.sign_rollup_sponsor(bad_tx_small, 50).is_err());
+        assert_eq!(
+            (wallet.rollup_epoch(), wallet.rollup_next_leaf()),
+            (0, 1),
+            "rejected sign_rollup_sponsor must NOT burn a sponsor leaf!"
+        );
+        let mut bad_tx_wit = RollupTx::new(
+            [0x77u8; 32],
+            [0x88u8; 32],
+            100,
+            1_000,
+            2_000,
+            RollupTarget::DirectCall(8),
+            Vec::new(),
+            Vec::new(),
+        );
+        bad_tx_wit.witness_len = ROLLUP_WITNESS_MAX + 1;
+        assert!(wallet.sign_rollup_sponsor(bad_tx_wit, 50).is_err());
+        assert_eq!((wallet.rollup_epoch(), wallet.rollup_next_leaf()), (0, 1));
+
+        // Valid sponsor signature on (epoch=0, leaf=1)
+        let mut other_tx = RollupTx::new(
+            [0x77u8; 32],
+            [0x88u8; 32],
+            100,
+            1_000,
+            2_000,
+            RollupTarget::DirectCall(8),
+            Vec::new(),
+            Vec::new(),
+        );
+        let (other_s, other_p) = xmss_epoch_leaves([0x99u8; 32], start, level, 0);
+        other_tx.sign_with_xmss(
+            start,
+            level,
+            0,
+            other_s[0],
+            xmss_auth_path_8(&other_p, 0).unwrap(),
+        );
+        let (_, sp_ep, sp_leaf) = wallet.sign_rollup_sponsor(other_tx, 250).unwrap();
+        assert_eq!((sp_ep, sp_leaf), (0, 1));
+        assert_eq!((wallet.rollup_epoch(), wallet.rollup_next_leaf()), (0, 2));
+
+        // Advance to epoch 1 and sign leaf 0 -> state becomes (1, 1)
+        let ep = wallet.advance_rollup_epoch().unwrap();
+        assert_eq!(ep, 1);
+        let mut tx_e1 = RollupTx::new(
+            wallet.rollup_address(),
+            ZERO_HASH,
+            200,
+            1_000,
+            0,
+            RollupTarget::DirectCall(8),
+            vec![9],
+            vec![0xBBu8; 128],
+        );
+        let (_, leaf_e1) = wallet.sign_rollup_retry(&mut tx_e1).unwrap();
+        assert_eq!(leaf_e1, 0);
+        assert_eq!((wallet.rollup_epoch(), wallet.rollup_next_leaf()), (1, 1));
+
+        // Compact ALL WAL records (`confirmed_before_idx == next_index`, 0 retained records!)
+        wallet.compact_through(wallet.next_index()).unwrap();
+        assert!(wallet.pending_txs().is_empty());
+        drop(wallet);
+
+        // Reopen and verify `(rollup_epoch, rollup_next_leaf)` is STILL `(1, 1)` — NEVER `(0, 0)`!
+        let mut wallet2 = WalletLatch::open_existing(&w_path).unwrap();
+        assert_eq!(
+            (wallet2.rollup_epoch(), wallet2.rollup_next_leaf()),
+            (1, 1),
+            "WalletLatch::compact_through must preserve (rollup_epoch, rollup_next_leaf) across empty-WAL reopen!"
+        );
+        let (_, next_leaf) = wallet2.sign_rollup_retry(&mut tx_e1).unwrap();
+        assert_eq!(next_leaf, 1);
+        assert_eq!((wallet2.rollup_epoch(), wallet2.rollup_next_leaf()), (1, 2));
+        drop(wallet2);
+
+        // Even if an attacker/corruption overwrites `wallet.wal`'s `base_rollup_epoch/leaf` back to `(0, 0)`,
+        // `.lock`'s monotonic `KNDWLCK3` reservation `(1, 2)` prevents leaf rewind!
+        let mut wal_bytes = std::fs::read(&w_path).unwrap();
+        wal_bytes[88..96].copy_from_slice(&0u64.to_le_bytes());
+        wal_bytes[96] = 0;
+        std::fs::write(&w_path, &wal_bytes).unwrap();
+        let wallet3 = WalletLatch::open_existing(&w_path).unwrap();
+        assert_eq!(
+            (wallet3.rollup_epoch(), wallet3.rollup_next_leaf()),
+            (1, 2),
+            "KNDWLCK3 monotonic lock header must prevent WAL header rewind!"
+        );
+        drop(wallet3);
+
+        // First-record >32 KiB torn Rollup WAL tail recovery (`P0-1` secondary bug):
+        let torn_wal_path = dir.join("wallet_torn_first.wal");
+        let w_init = WalletLatch::create_new(&torn_wal_path, master, start, level).unwrap();
+        drop(w_init);
+        let clean_len = std::fs::metadata(&torn_wal_path).unwrap().len();
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&torn_wal_path)
+                .unwrap();
+            let idx = 0u64;
+            let raw_tlen = (1u64 << 63) | 90_000u64; // WAL_ROLLUP_RECORD_BIT + 90 KiB payload
+            f.write_all(&idx.to_le_bytes()).unwrap();
+            f.write_all(&raw_tlen.to_le_bytes()).unwrap();
+            f.write_all(&vec![0x5Au8; 40_000]).unwrap(); // Crash mid-write at 40,016 B (> 16 KiB!)
+            f.sync_all().unwrap();
+        }
+        let w_recovered = WalletLatch::open_existing(&torn_wal_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&torn_wal_path).unwrap().len(),
+            clean_len,
+            "first >16 KiB torn Rollup WAL record must truncate cleanly back to header!"
+        );
+        assert_eq!((w_recovered.rollup_epoch(), w_recovered.rollup_next_leaf()), (0, 0));
+    }
+
+    // =========================================================================
+    // 2. P0-2 & P2-2.1,3,4: Pruned Restart, Height-0 RLB1 Torn Tail, Out-of-Order Fork, Book μ DirectCall
+    // =========================================================================
+    {
+        let store_path = dir.join("pruned_boot_blocks.log");
+        // Height-0 RLB1 >32 KiB torn tail recovery on fresh BlockStore:
+        {
+            let (st0, _, _) = BlockStore::open_and_recover(&store_path).unwrap();
+            drop(st0);
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&store_path)
+                .unwrap();
+            let claimed_len: u64 = 80_000;
+            f.write_all(&claimed_len.to_le_bytes()).unwrap();
+            f.write_all(&ROLLUP_BLOCK_MAGIC).unwrap();
+            f.write_all(&vec![0xCCu8; 45_000]).unwrap(); // > MAX_BLOCK_RECORD_BYTES (16 KiB)!
+            f.sync_all().unwrap();
+        }
+        let mut chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+        let (mut store, ver0, trunc0) = BlockStore::open_and_verify(&store_path, &mut chain).unwrap();
+        assert_eq!(ver0, 0);
+        assert_eq!(trunc0, 8 + 4 + 45_000);
+
+        let alice_master = sha3_256(b"rollup-alice");
+        let mut alice_w =
+            WalletLatch::create_new(&dir.join("alice.wal"), alice_master, start, level).unwrap();
+        let alice_addr = alice_w.rollup_address();
+
+        // Block 0: empty genesis block funding `alice_addr` (`P2-2.1`: 0-witness block!)
+        let (p0, _, _, d0) = chain.next_diff();
+        let (psr0, eff0, _) = chain
+            .preview_rollup_block_roots(start, alice_addr, Vec::new())
+            .unwrap();
+        let (b0, _, _) =
+            mine_rollup_block(p0, start, alice_addr, psr0, eff0, Vec::new(), d0, 0, 1_000_000)
+                .unwrap();
+        let b0_raw = b0.encode();
+        let (b0_stripped, b0_recl) = RollupBlock::strip_witnesses_raw(&b0_raw).unwrap();
+        assert_eq!(b0_recl, 0);
+        assert_eq!(
+            b0_stripped[180], 1,
+            "P2-2.1: strip_witnesses_raw on 0-witness block must keep flags=1!"
+        );
+        assert_eq!(chain.add_block(&b0_raw, None), AddResult::Took);
+        store.append_block(&b0_raw).unwrap();
+
+        // P2-2.3: verify_rollup_header_chain must reject self-sponsored envelope (`sponsor == tx.from`)
+        {
+            let mut self_tx = RollupTx::new(
+                alice_addr,
+                alice_w.rollup_epoch_root(1),
+                100,
+                1_000,
+                0,
+                RollupTarget::DirectCall(8),
+                Vec::new(),
+                Vec::new(),
+            );
+            let (s0, pk0) = xmss_epoch_leaves(alice_master, start, level, 0);
+            self_tx.sign_with_xmss(start, level, 0, s0[0], xmss_auth_path_8(&pk0, 0).unwrap());
+            let bad_env = RollupEnvelope::new_sponsored(
+                self_tx,
+                alice_addr, // self-sponsor!
+                alice_w.rollup_epoch_root(2),
+                50,
+                start,
+                level,
+                1,
+                s0[1],
+                xmss_auth_path_8(&pk0, 1).unwrap(),
+            );
+            let (bad_blk, _, _) = mine_rollup_block(
+                b0.hash(),
+                start + 1,
+                alice_addr,
+                chain.canonical_state_root(),
+                effects_root(&[]),
+                vec![bad_env],
+                chain.next_diff().3,
+                0,
+                1_000_000,
+            )
+            .unwrap();
+            let err = Chain::verify_rollup_header_chain(start, level, &[b0_raw.clone(), bad_blk.encode()])
+                .unwrap_err();
+            assert!(err.contains("self-sponsored"), "unexpected error: {err}");
+        }
+
+        // Block 1: Deploy a Book file whose `entry` uses a Book-owned `μ` state type (`P2-2.4`)
+        // AND carry a 64 KiB witness so pruning reclaims 65,536 bytes!
+        let mu_book_src = "\
+            MuState = μs. ⊤ | (U64 & s);\n\
+            entry : MuState & @0 & U64 & U64 & @1 → (MuState & @1) | (@2 & MuState) = λ! λ{\n\
+              -: λ$ λ-x. -(+(1, -$), -$);\n\
+              +: λ! λacc. λrest. λ-x. -(+([acc + 1], rest), -$);\n\
+            };\n";
+        let deploy_body = crate::single_action_body(&crate::encode_defn_data_expr(mu_book_src));
+        let wit_64k = vec![0xA5u8; 65_536];
+        let mut tx_deploy = RollupTx::new(
+            alice_addr,
+            alice_w.rollup_epoch_root(1),
+            500,
+            2_000_000,
+            16 * 128,
+            RollupTarget::Code(deploy_body.into_bytes()),
+            Vec::new(),
+            wit_64k.clone(),
+        );
+        alice_w.sign_rollup_retry(&mut tx_deploy).unwrap();
+        alice_w.advance_rollup_epoch().unwrap();
+        let (p1, _, _, d1) = chain.next_diff();
+        let env_b1 = vec![RollupEnvelope::Direct(tx_deploy)];
+        let (psr1, eff1, rc1) = chain
+            .preview_rollup_block_roots(start + 1, alice_addr, env_b1.clone())
+            .unwrap();
+        assert!(rc1[0].body_ok, "mu_book_src Defn failed: {}", rc1[0].why);
+        let (b1, _, _) =
+            mine_rollup_block(p1, start + 1, alice_addr, psr1, eff1, env_b1, d1, 0, 1_000_000)
+                .unwrap();
+        assert_eq!(chain.add_block(&b1.encode(), None), AddResult::Took);
+        store.append_block(&b1.encode()).unwrap();
+
+        // Find deployed `entry` Book index (`@9`: `@8` is MuState alias, `@9` is `entry`!)
+        let entry_def_idx = (chain.book.defs.len() - 1) as u32;
+        assert_eq!(chain.book.defs[entry_def_idx as usize].name, "entry");
+
+        // Block 2: Invoke `RollupTarget::DirectCall(entry_def_idx)` directly (testing `P2-2.4` Book μ unroll!)
+        let mut tx_dc = RollupTx::new(
+            alice_addr,
+            ZERO_HASH,
+            500,
+            200_000,
+            2000,
+            RollupTarget::DirectCall(entry_def_idx),
+            vec![1, 2, 3, 4],
+            vec![0x33u8; 4096],
+        );
+        alice_w.sign_rollup_retry(&mut tx_dc).unwrap();
+        alice_w.advance_rollup_epoch().unwrap();
+        let env_b2 = vec![RollupEnvelope::Direct(tx_dc)];
+        let (p2, _, _, d2) = chain.next_diff();
+        let (psr2, eff2, rc2) = chain
+            .preview_rollup_block_roots(start + 2, alice_addr, env_b2.clone())
+            .unwrap();
+        assert!(
+            rc2[0].body_ok,
+            "P2-2.4: DirectCall to Book `main` with Book-owned `μ` state type must succeed: {:?}",
+            rc2[0]
+        );
+        let (b2, _, _) = mine_rollup_block(
+            p2,
+            start + 2,
+            alice_addr,
+            psr2,
+            eff2,
+            env_b2,
+            d2,
+            0,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(chain.add_block(&b2.encode(), None), AddResult::Took);
+        store.append_block(&b2.encode()).unwrap();
+
+        // Also append an out-of-order lower-work height-1 side-fork block at `seq_idx = 3` (`>= keep_from_height = 2`)
+        // with a 16 KiB witness, verifying multi-pass parent-link height resolution prunes it too!
+        let fork_wit = vec![0x77u8; 16_384];
+        let mut fork_tx = RollupTx::new(
+            alice_addr,
+            alice_w.rollup_epoch_root(1),
+            100,
+            50_000,
+            2000,
+            RollupTarget::Code("main : (⊤ | ⊤) & @0 & U64 & U64 & @1 → ((⊤ | ⊤) & @1) | (@2 & (⊤ | ⊤)) = λ! λs. λ-x. -(s, -$);\n".as_bytes().to_vec()),
+            Vec::new(),
+            fork_wit.clone(),
+        );
+        {
+            let (s0, pk0) = xmss_epoch_leaves(alice_master, start, level, 0);
+            fork_tx.sign_with_xmss(start, level, 2, s0[2], xmss_auth_path_8(&pk0, 2).unwrap());
+        }
+        let (fork_b1, _, _) = mine_rollup_block(
+            b0.hash(),
+            start + 10,
+            alice_addr,
+            chain.links[0].rollup_head.unwrap().parent_state_root,
+            effects_root(&[]),
+            vec![RollupEnvelope::Direct(fork_tx)],
+            d1,
+            0,
+            1_000_000,
+        )
+        .unwrap();
+        store.append_block(&fork_b1.encode()).unwrap();
+
+        // Prune witnesses strictly before height 2 (`keep_from_height = 2`, `anchor_height = 1`):
+        // Must reclaim BOTH `b1`'s 65,536 B witness AND out-of-order `fork_b1`'s 16,384 B witness!
+        let recl = store.prune_witnesses_before(&mut chain, 2).unwrap();
+        assert_eq!(recl, (wit_64k.len() + fork_wit.len()) as u64);
+        let tip_before_restart = chain.canonical_state_root();
+        drop(store);
+
+        // Restart a fresh `Chain` via `BlockStore::open_and_verify` AND mine+append Block 3!
+        let mut restarted =
+            Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+        let (mut store_re, ver_re, trunc_re) =
+            BlockStore::open_and_verify(&store_path, &mut restarted).unwrap();
+        assert_eq!(trunc_re, 0);
+        assert_eq!(ver_re, 3); // canonical b0, b1 (via ckpt) + replayed unpruned b2
+        assert_eq!(restarted.height(), 3);
+        assert_eq!(restarted.canonical_state_root(), tip_before_restart);
+
+        // Mine & append Block 3 on the restarted pruned node, then reopen once more!
+        let mut tx_b3 = RollupTx::new(
+            alice_addr,
+            ZERO_HASH,
+            500,
+            200_000,
+            2000,
+            RollupTarget::DirectCall(entry_def_idx),
+            vec![9, 9],
+            vec![0x44u8; 1024],
+        );
+        alice_w.sign_rollup_retry(&mut tx_b3).unwrap();
+        let env_b3 = vec![RollupEnvelope::Direct(tx_b3)];
+        let (p3, _, _, d3) = restarted.next_diff();
+        let (psr3, eff3, rc3) = restarted
+            .preview_rollup_block_roots(start + 3, alice_addr, env_b3.clone())
+            .unwrap();
+        assert!(rc3[0].body_ok);
+        let (b3, _, _) = mine_rollup_block(
+            p3,
+            start + 3,
+            alice_addr,
+            psr3,
+            eff3,
+            env_b3,
+            d3,
+            0,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(restarted.add_block(&b3.encode(), None), AddResult::Took);
+        store_re.append_block(&b3.encode()).unwrap();
+        let h4_root = restarted.canonical_state_root();
+        drop(store_re);
+
+        let mut restarted2 =
+            Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+        let (_s2, ver2, _) = BlockStore::open_and_verify(&store_path, &mut restarted2).unwrap();
+        assert_eq!(ver2, 4);
+        assert_eq!(restarted2.height(), 4);
+        assert_eq!(restarted2.canonical_state_root(), h4_root);
+    }
+
+    // =========================================================================
+    // 3. P0-3: V1/Rollup Hello Isolation + 2-Peer Rollup Sync (>70 KiB Witness) + HTTP RPC
+    // =========================================================================
+    {
+        let mut v1_chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Kindliad);
+        let mut ra_chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+        let mut rb_chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, SpecMode::Rollup);
+
+        let mut ep_v1 = NodeEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            sha3_256(b"ep-v1"),
+        )
+        .unwrap();
+        let mut ep_ra = NodeEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            sha3_256(b"ep-ra"),
+        )
+        .unwrap();
+        let mut ep_rb = NodeEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            sha3_256(b"ep-rb"),
+        )
+        .unwrap();
+
+        let addr_v1 = ep_v1.udp_local_addr().unwrap();
+        let addr_ra = ep_ra.udp_local_addr().unwrap();
+        let addr_rb = ep_rb.udp_local_addr().unwrap();
+        let rpc_ra = ep_ra.rpc_local_addr().unwrap();
+        let rpc_rb = ep_rb.rpc_local_addr().unwrap();
+        let now = Instant::now();
+
+        // Cross-mode Hello handshakes (`Kindliad` <-> `Rollup`) on same `(start, level)` MUST fail!
+        ep_v1.send_hello(addr_rb, &v1_chain).unwrap();
+        ep_ra.send_hello(addr_v1, &ra_chain).unwrap();
+        for _ in 0..8 {
+            let _ = ep_rb.poll_udp_once(&mut rb_chain, None, now, start).unwrap();
+            let _ = ep_v1.poll_udp_once(&mut v1_chain, None, now, start).unwrap();
+            let _ = ep_ra.poll_udp_once(&mut ra_chain, None, now, start).unwrap();
+        }
+        assert!(
+            !ep_rb.peers.is_handshake_proved(&addr_v1),
+            "Rollup peer must never complete handshake with V1 peer!"
+        );
+        assert!(
+            !ep_v1.peers.is_handshake_proved(&addr_ra),
+            "V1 peer must never complete handshake with Rollup peer!"
+        );
+
+        // Same-mode `RollupHello` handshake (`ep_ra` <-> `ep_rb`) MUST succeed!
+        ep_ra.send_hello(addr_rb, &ra_chain).unwrap();
+        for _ in 0..16 {
+            let p1 = ep_rb.poll_udp_once(&mut rb_chain, None, now, start).unwrap();
+            let p2 = ep_ra.poll_udp_once(&mut ra_chain, None, now, start).unwrap();
+            if !p1 && !p2 && ep_ra.peers.is_handshake_proved(&addr_rb) && ep_rb.peers.is_handshake_proved(&addr_ra) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ep_ra.peers.is_handshake_proved(&addr_rb));
+        assert!(ep_rb.peers.is_handshake_proved(&addr_ra));
+
+        // Fund both `sender` and `sponsor` in height-0 and height-1 blocks, sync over UDP!
+        let sender_master = sha3_256(b"p2p-sender");
+        let sponsor_master = sha3_256(b"p2p-sponsor");
+        let mut sender_w = WalletLatch::create_new(
+            &dir.join("p2p_sender.wal"),
+            sender_master,
+            start,
+            level,
+        )
+        .unwrap();
+        let mut sponsor_w = WalletLatch::create_new(
+            &dir.join("p2p_sponsor.wal"),
+            sponsor_master,
+            start,
+            level,
+        )
+        .unwrap();
+        let sender_addr = sender_w.rollup_address();
+        let sponsor_addr = sponsor_w.rollup_address();
+
+        for (i, miner_addr) in [(0u64, sender_addr), (1u64, sponsor_addr)] {
+            let (pv, _, _, df) = ra_chain.next_diff();
+            let (psr, eff, _) = ra_chain
+                .preview_rollup_block_roots(start + i, miner_addr, Vec::new())
+                .unwrap();
+            let (blk, _, _) =
+                mine_rollup_block(pv, start + i, miner_addr, psr, eff, Vec::new(), df, 0, 1_000_000)
+                    .unwrap();
+            assert_eq!(ra_chain.add_block(&blk.encode(), None), AddResult::Took);
+            ep_ra
+                .send_udp(
+                    addr_rb,
+                    &NetMsg::RollupBlock {
+                        raw: blk.encode(),
+                    },
+                )
+                .unwrap();
+        }
+        for _ in 0..40 {
+            let step = ep_rb.poll_udp_once(&mut rb_chain, None, now, start + 2).unwrap();
+            if rb_chain.height() == 2 {
+                break;
+            }
+            if !step {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(rb_chain.height(), 2);
+        assert_eq!(rb_chain.canonical_state_root(), ra_chain.canonical_state_root());
+
+        // Construct a Sponsored RollupEnvelope with a 72,000-byte (> 64 KiB!) segregated witness!
+        let big_witness: Vec<u8> = (0..72_000usize).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        let read_wit_code = "S = ⊤ | ⊤;\n\
+            eat : U64 & S → S = λ! λ-w. λs. s;\n\
+            main : S & @0 & U64 & U64 & @1 → (S & @1) | (@2 & S) = λ! λs. λ-x. -(eat([1 ~@ 8999], s), -$);\n";
+        let mut inner_tx = RollupTx::new(
+            sender_addr,
+            ZERO_HASH,
+            100,
+            50_000,
+            2_000,
+            RollupTarget::Code(read_wit_code.as_bytes().to_vec()),
+            vec![0x11, 0x22, 0x33, 0x44],
+            big_witness.clone(),
+        );
+        sender_w.sign_rollup_retry(&mut inner_tx).unwrap();
+        let (sponsored_env, _, _) = sponsor_w.sign_rollup_sponsor(inner_tx, 900).unwrap();
+        let full_env_bytes = sponsored_env.encode_full();
+        assert!(full_env_bytes.len() > 74_000, "full envelope must exceed V1 64 KiB cap!");
+
+        // Submit `full_env_bytes` via HTTP `POST /tx` with `Expect: 100-continue` to `ep_ra`!
+        let mut tcp = TcpStream::connect(rpc_ra).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req_hdr = format!(
+            "POST /tx HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+            full_env_bytes.len()
+        );
+        tcp.write_all(req_hdr.as_bytes()).unwrap();
+        let mut cont_buf = [0u8; 128];
+        let mut got_100 = false;
+        for _ in 0..40 {
+            let _ = ep_ra.poll_rpc_once(&ra_chain).unwrap();
+            tcp.set_nonblocking(true).unwrap();
+            if let Ok(n) = tcp.read(&mut cont_buf) {
+                if n > 0 && std::str::from_utf8(&cont_buf[..n]).unwrap_or("").contains("100 Continue") {
+                    got_100 = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(got_100, "RPC server must send 100 Continue for >64 KiB Rollup POST /tx");
+        tcp.set_nonblocking(false).unwrap();
+        let write_handle = std::thread::spawn(move || {
+            tcp.write_all(&full_env_bytes).unwrap();
+            let mut resp = String::new();
+            tcp.read_to_string(&mut resp).unwrap();
+            resp
+        });
+        for _ in 0..200 {
+            if ep_ra.poll_rpc_once(&ra_chain).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let post_resp = write_handle.join().unwrap();
+        assert!(
+            post_resp.contains("200 OK") && post_resp.contains("\"ok\":true"),
+            "POST /tx failed: {post_resp}"
+        );
+        assert_eq!(ep_ra.mempool.len(), 1);
+
+        // Also gossip the >74 KiB `RollupTx` over UDP from `ep_ra` -> `ep_rb` (`74` jumbo fragments)!
+        ep_ra
+            .send_udp(
+                addr_rb,
+                &NetMsg::RollupTx {
+                    raw: sponsored_env.encode_full(),
+                },
+            )
+            .unwrap();
+        for _ in 0..200 {
+            if !ep_rb.poll_udp_once(&mut rb_chain, None, now, start + 2).unwrap() {
+                if ep_rb.mempool.len() == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(ep_rb.mempool.len(), 1, "peer B must reassemble & admit >74 KiB RollupTx!");
+
+        // Mine Block 2 on `ra_chain` with `sponsored_env`, announce via `RollupHeads`, and let `rb` pull via `Get` -> `RollupBlock`!
+        let env_vec: Vec<RollupEnvelope> = ep_ra.mempool.rollup_iter().cloned().collect();
+        let (pv2, _, _, df2) = ra_chain.next_diff();
+        let (psr2, eff2, rc2) = ra_chain
+            .preview_rollup_block_roots(start + 2, sender_addr, env_vec.clone())
+            .unwrap();
+        assert!(rc2[0].body_ok);
+        let (blk2, _, _) = mine_rollup_block(
+            pv2,
+            start + 2,
+            sender_addr,
+            psr2,
+            eff2,
+            env_vec,
+            df2,
+            0,
+            1_000_000,
+        )
+        .unwrap();
+        let blk2_raw = blk2.encode();
+        assert!(blk2_raw.len() > 74_000);
+        assert_eq!(ra_chain.add_block(&blk2_raw, None), AddResult::Took);
+        ep_ra.mempool.prune_against_chain(&ra_chain);
+        assert!(ep_ra.mempool.is_empty());
+
+        ep_ra
+            .send_udp(
+                addr_rb,
+                &NetMsg::RollupHeads {
+                    heads: vec![blk2.head()],
+                },
+            )
+            .unwrap();
+        for _ in 0..300 {
+            let b_step = ep_rb.poll_udp_once(&mut rb_chain, None, now, start + 2).unwrap();
+            let a_step = ep_ra.poll_udp_once(&mut ra_chain, None, now, start + 2).unwrap();
+            if rb_chain.height() == 3 {
+                break;
+            }
+            if !b_step && !a_step {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(rb_chain.height(), 3, "peer B must sync >74 KiB RollupBlock via RollupHeads -> Get -> RollupBlock!");
+        assert_eq!(rb_chain.best_hash(), blk2.hash());
+        assert_eq!(rb_chain.canonical_state_root(), ra_chain.canonical_state_root());
+        assert!(ep_rb.mempool.is_empty(), "peer B mempool must prune included Sponsored RollupEnvelope!");
+
+        // Verify `GET /head` and `GET /block/<hash>` on `ep_rb`!
+        {
+            let mut h_tcp = TcpStream::connect(rpc_rb).unwrap();
+            h_tcp
+                .write_all(b"GET /head HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            for _ in 0..40 {
+                if ep_rb.poll_rpc_once(&rb_chain).unwrap() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut head_resp = String::new();
+            h_tcp.read_to_string(&mut head_resp).unwrap();
+            assert!(head_resp.contains("\"mode\":\"rollup\""));
+            assert!(head_resp.contains(&format!(
+                "\"parent_state_root\":\"{}\"",
+                kindliad_sha3::hex_encode(&blk2.parent_state_root)
+            )));
+            assert!(head_resp.contains(&format!(
+                "\"effects_root\":\"{}\"",
+                kindliad_sha3::hex_encode(&blk2.effects_root)
+            )));
+            assert!(head_resp.contains(&format!(
+                "\"witness_root\":\"{}\"",
+                kindliad_sha3::hex_encode(&blk2.witness_root)
+            )));
+        }
+        {
+            let mut b_tcp = TcpStream::connect(rpc_rb).unwrap();
+            let req = format!(
+                "GET /block/{} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                kindliad_sha3::hex_encode(&blk2.hash())
+            );
+            b_tcp.write_all(req.as_bytes()).unwrap();
+            for _ in 0..40 {
+                if ep_rb.poll_rpc_once(&rb_chain).unwrap() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut raw_resp = Vec::new();
+            b_tcp.read_to_end(&mut raw_resp).unwrap();
+            let hdr_sep = raw_resp
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            assert_eq!(&raw_resp[hdr_sep..], blk2_raw.as_slice());
+        }
+    }
+
+    // =========================================================================
+    // 4. P0-4 / P2-1: Deterministic Hex KAT Vectors for `Kindliad/Rollup/Protocol.lean`
+    // =========================================================================
+    {
+        use crate::wire::RollupAuth;
+        use kindliad_sha3::hex_encode;
+
+        // Deterministic synthetic-auth vectors (trivial to construct verbatim in Lean `Protocol.lean`!)
+        let kat_tx_direct = RollupTx {
+            from: [0x11u8; 32],
+            next: [0x22u8; 32],
+            fees: 500,
+            work: 10_000,
+            size: 2_000,
+            salt: 7,
+            target: RollupTarget::DirectCall(8),
+            calldata: vec![0xCA, 0xFE, 0xBA, 0xBE],
+            witness: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04],
+            witness_len: 8,
+            witness_hash: sha3_256(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]),
+            auth: RollupAuth {
+                leaf_idx: 3,
+                wots_sig: [0xAAu8; 1024],
+                siblings: [[0xBBu8; 32], [0xCCu8; 32], [0xDDu8; 32]],
+            },
+        };
+        let mut tx_perm_bytes = Vec::new();
+        kat_tx_direct.push_permanent(&mut tx_perm_bytes);
+        let tx_perm_sha3 = sha3_256(&tx_perm_bytes);
+
+        // (A) Single-tx Direct RollupBlock
+        let env_direct = RollupEnvelope::Direct(kat_tx_direct.clone());
+        let blk_direct = RollupBlock {
+            prev: [0x01u8; 32],
+            time: 1_700_000_001,
+            nonc: 42,
+            mine: [0x02u8; 32],
+            parent_state_root: [0x03u8; 32],
+            effects_root: [0x04u8; 32],
+            witness_root: witness_root(&[kat_tx_direct.witness_hash]),
+            envelopes: vec![env_direct],
+            witnesses_pruned: false,
+        };
+        let head_direct = blk_direct.head();
+
+        // (B) Single-tx Sponsored RollupBlock (wrapping the exact same `kat_tx_direct`)
+        let env_sponsored = RollupEnvelope::Sponsored {
+            tx: kat_tx_direct.clone(),
+            sponsor: [0x33u8; 32],
+            sponsor_next: [0x44u8; 32],
+            extra_fee: 1_500,
+            sponsor_salt: 99,
+            sponsor_auth: RollupAuth {
+                leaf_idx: 5,
+                wots_sig: [0x55u8; 1024],
+                siblings: [[0x66u8; 32], [0x77u8; 32], [0x88u8; 32]],
+            },
+        };
+        let blk_sponsored = RollupBlock {
+            prev: [0x01u8; 32],
+            time: 1_700_000_001,
+            nonc: 42,
+            mine: [0x02u8; 32],
+            parent_state_root: [0x03u8; 32],
+            effects_root: [0x04u8; 32],
+            witness_root: witness_root(&[kat_tx_direct.witness_hash]),
+            envelopes: vec![env_sponsored],
+            witnesses_pruned: false,
+        };
+        let head_sponsored = blk_sponsored.head();
+
+        // (C) Two-tx Mixed `[Direct, Sponsored]` RollupBlock
+        let blk_mixed = RollupBlock {
+            prev: [0x01u8; 32],
+            time: 1_700_000_002,
+            nonc: 1337,
+            mine: [0x02u8; 32],
+            parent_state_root: [0x03u8; 32],
+            effects_root: [0x04u8; 32],
+            witness_root: witness_root(&[kat_tx_direct.witness_hash, kat_tx_direct.witness_hash]),
+            envelopes: vec![
+                blk_direct.envelopes[0].clone(),
+                blk_sponsored.envelopes[0].clone(),
+            ],
+            witnesses_pruned: false,
+        };
+        let head_mixed = blk_mixed.head();
+
+        // Verify roundtrip wire decode on all 3 KAT blocks!
+        assert_eq!(RollupBlock::decode(&blk_direct.encode()).unwrap().head(), head_direct);
+        assert_eq!(RollupBlock::decode(&blk_sponsored.encode()).unwrap().head(), head_sponsored);
+        assert_eq!(RollupBlock::decode(&blk_mixed.encode()).unwrap().head(), head_mixed);
+
+        println!("=== ROLLUP_PROTOCOL_LEAN_KATS_BEGIN ===");
+        println!("tx_permanent_len={}", tx_perm_bytes.len());
+        println!("tx_witness_hash={}", hex_encode(&kat_tx_direct.witness_hash));
+        println!("tx_permanent_sha3={}", hex_encode(&tx_perm_sha3));
+        println!("tx_sighash_1700000000_1={}", hex_encode(&kat_tx_direct.sighash(1_700_000_000, 1)));
+        println!("direct_perm_section_len={}", blk_direct.encode_permanent_section().len());
+        println!("direct_witness_root={}", hex_encode(&head_direct.witness_root));
+        println!("direct_head_pack={}", hex_encode(&head_direct.pack));
+        println!("direct_head_core_hash={}", hex_encode(&head_direct.core_hash()));
+        println!("direct_head_hash={}", hex_encode(&head_direct.hash()));
+        println!("sponsored_perm_section_len={}", blk_sponsored.encode_permanent_section().len());
+        println!(
+            "sponsored_sponsor_digest_1700000000_1={}",
+            hex_encode(&blk_sponsored.envelopes[0].sponsor_digest(1_700_000_000, 1).unwrap())
+        );
+        println!("sponsored_head_pack={}", hex_encode(&head_sponsored.pack));
+        println!("sponsored_head_core_hash={}", hex_encode(&head_sponsored.core_hash()));
+        println!("sponsored_head_hash={}", hex_encode(&head_sponsored.hash()));
+        println!("mixed_perm_section_len={}", blk_mixed.encode_permanent_section().len());
+        println!("mixed_witness_root={}", hex_encode(&head_mixed.witness_root));
+        println!("mixed_head_pack={}", hex_encode(&head_mixed.pack));
+        println!("mixed_head_core_hash={}", hex_encode(&head_mixed.core_hash()));
+        println!("mixed_head_hash={}", hex_encode(&head_mixed.hash()));
+        println!("=== ROLLUP_PROTOCOL_LEAN_KATS_END ===");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

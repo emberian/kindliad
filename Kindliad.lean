@@ -1,4 +1,5 @@
 import Kindliad.Bytes
+import Kindliad.Tactics
 import Kindliad.Crypto.Sha3
 import Kindliad.Crypto.Winternitz
 import Kindliad.State.Value
@@ -23,18 +24,26 @@ import Kindliad.Extensions.Receipt
 import Kindliad.Extensions.CoIntent
 import Kindliad.Machine.CostedIsa
 import Kindliad.Machine.JitSpec
+import Kindliad.Machine.Ir
+import Kindliad.Machine.ParallelMoves
+import Kindliad.Machine.SpineUnbox
+import Kindliad.Machine.Peephole
+import Kindliad.Machine.Lower
+import Kindliad.Rollup.Carryless
+import Kindliad.Rollup.Protocol
 import Kindliad.Spec.Top
 
 /-!
 # Kindliad
 
 Root umbrella module importing every layer of `kindliad`'s Lean 4.36 formalization:
-- `Kindliad.Bytes` & `Kindliad.Crypto.{Sha3,Winternitz}`
+- `Kindliad.Bytes`, `Kindliad.Tactics` & `Kindliad.Crypto.{Sha3,Winternitz}`
 - `Kindliad.State.{Value,Trie,HashedTrie,Book}`
 - `Kindliad.NanoBend.{Syntax,TypeEq,Check,Eval,Proofs,Parse}`
 - `Kindliad.Ledger.{Action,Apply,Proofs,Sponsor}`
 - `Kindliad.Chain.{Difficulty,ForkChoice,Backbone,VarDiffBackbone}`
 - `Kindliad.Extensions.{Receipt,CoIntent}`
-- `Kindliad.Machine.{CostedIsa,JitSpec}`
+- `Kindliad.Machine.{CostedIsa,JitSpec,Ir,ParallelMoves,SpineUnbox,Peephole,Lower}`
+- `Kindliad.Rollup.{Carryless,Protocol}`
 - `Kindliad.Spec.Top`
 -/

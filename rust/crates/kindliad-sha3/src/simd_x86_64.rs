@@ -166,6 +166,21 @@ pub unsafe fn keccak_f1600_4x_avx2(state: &mut [[u64; 4]; 25]) {
     }
 }
 
+/// 4-way AVX2 `Keccak-p[1600, 12]` (`RC[12..24]`, TurboSHAKE256) over `[[u64; 4]; 25]`.
+#[target_feature(enable = "avx2")]
+pub unsafe fn keccak_p1600_12_4x_avx2(state: &mut [[u64; 4]; 25]) {
+    let mut a = [_mm256_set1_epi64x(0); 25];
+    for i in 0..25 {
+        a[i] = _mm256_loadu_si256(state[i].as_ptr().cast::<__m256i>());
+    }
+    for &rc in &KECCAK_RC[12..] {
+        avx2_round_mid!(a, rc);
+    }
+    for i in 0..25 {
+        _mm256_storeu_si256(state[i].as_mut_ptr().cast::<__m256i>(), a[i]);
+    }
+}
+
 /// Fused 4-way AVX2 32-byte SHA3-256 chain `H^steps` keeping `[a0..a3]` in `__m256i` registers
 /// across iterations with sparse Round 0 (19 zero lanes skipped) and `a0..a3`-only Round 23.
 #[target_feature(enable = "avx2")]
@@ -882,12 +897,12 @@ macro_rules! avx512_round23_trim4 {
     };
 }
 
-/// Zero-spill 8-way AVX-512 Keccak-f[1600] (`vpternlogq` + `vprolq`) in `zmm0..zmm31`.
+/// Zero-spill 8-way AVX-512 `Keccak-p[1600, 24 - START]` (`vpternlogq` + `vprolq`) in `zmm0..zmm31`.
 #[target_feature(enable = "avx512f,avx512vl")]
-pub unsafe fn keccak_f1600_8x_avx512(state: &mut [[u64; 8]; 25]) {
+unsafe fn keccak_p1600_8x_avx512_rounds<const START: usize>(state: &mut [[u64; 8]; 25]) {
     let st_ptr = state.as_mut_ptr().cast::<u8>();
-    let rc_ptr = KECCAK_RC.as_ptr();
-    let rounds: usize = 24;
+    let rc_ptr = KECCAK_RC[START..].as_ptr();
+    let rounds: usize = 24 - START;
 
     core::arch::asm!(
         "vmovdqu64 zmm0,  zmmword ptr [{st} + 0]",
@@ -961,6 +976,18 @@ pub unsafe fn keccak_f1600_8x_avx512(state: &mut [[u64; 8]; 25]) {
         out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
         options(nostack),
     );
+}
+
+/// Zero-spill 8-way AVX-512 Keccak-f[1600] (24 rounds) in `zmm0..zmm31`.
+#[target_feature(enable = "avx512f,avx512vl")]
+pub unsafe fn keccak_f1600_8x_avx512(state: &mut [[u64; 8]; 25]) {
+    keccak_p1600_8x_avx512_rounds::<0>(state);
+}
+
+/// Zero-spill 8-way AVX-512 `Keccak-p[1600, 12]` (`RC[12..24]`, TurboSHAKE256) in `zmm0..zmm31`.
+#[target_feature(enable = "avx512f,avx512vl")]
+pub unsafe fn keccak_p1600_12_8x_avx512(state: &mut [[u64; 8]; 25]) {
+    keccak_p1600_8x_avx512_rounds::<12>(state);
 }
 
 /// Fused zero-spill 8-way AVX-512 32-byte SHA3-256 chain `H^steps` in `zmm0..zmm31`.

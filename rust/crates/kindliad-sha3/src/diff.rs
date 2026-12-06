@@ -177,7 +177,7 @@ pub fn diff_at_with_mode(
     mode: SpecMode,
 ) -> Diff {
     match mode {
-        SpecMode::Kindliad => {
+        SpecMode::Kindliad | SpecMode::Rollup => {
             let x: i128 = (height as i128) - ((parent_time as i128) - (start as i128));
             let q = x.div_euclid(1024);
             let r = x.rem_euclid(1024);
@@ -257,7 +257,7 @@ pub fn diff_work(d: Diff) -> u128 {
 #[inline]
 pub fn diff_work_with_mode(d: Diff, mode: SpecMode) -> U256 {
     match mode {
-        SpecMode::Kindliad => diff_work_u256(d),
+        SpecMode::Kindliad | SpecMode::Rollup => diff_work_u256(d),
         SpecMode::KindeliaC => U256::from_u128(diff_work_c(d)),
     }
 }
@@ -268,7 +268,7 @@ pub fn diff_work_with_mode(d: Diff, mode: SpecMode) -> U256 {
 #[inline]
 pub fn accumulate_work(prev_work: U256, d: Diff, mode: SpecMode) -> U256 {
     match mode {
-        SpecMode::Kindliad => prev_work.saturating_add(diff_work_u256(d)),
+        SpecMode::Kindliad | SpecMode::Rollup => prev_work.saturating_add(diff_work_u256(d)),
         SpecMode::KindeliaC => {
             let sum_u128 = prev_work.as_u128_wrapping().wrapping_add(diff_work_c(d));
             U256::from_u128(sum_u128)

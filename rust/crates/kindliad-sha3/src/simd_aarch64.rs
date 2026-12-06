@@ -154,13 +154,13 @@ unsafe fn keccak_f1600_2x_intrinsics(a: &mut [uint64x2_t; 25]) {
     a[24] = a24;
 }
 
-/// Zero-spill register-resident 2-way `FEAT_SHA3` Keccak-f[1600] over strided `u64` rows.
+/// Zero-spill register-resident 2-way `FEAT_SHA3` `Keccak-p[1600, 24 - START]` over strided `u64` rows.
 ///
-/// `base_ptr` points to 25 16-byte pairs spaced `STRIDE` bytes apart (32 for 4-way, 64 for 8-way).
+/// `base_ptr` points to 25 16-byte pairs spaced `STRIDE` bytes apart (16 for 2-way, 32 for 4-way, 64 for 8-way).
 #[target_feature(enable = "neon,sha3")]
-unsafe fn keccak_f1600_2x_strided_asm<const STRIDE: usize>(base_ptr: *mut u8) {
-    let rc_ptr = KECCAK_RC.as_ptr();
-    let rounds: usize = 24;
+unsafe fn keccak_p1600_2x_strided_asm<const STRIDE: usize, const START: usize>(base_ptr: *mut u8) {
+    let rc_ptr = KECCAK_RC[START..].as_ptr();
+    let rounds: usize = 24 - START;
     if STRIDE == 32 {
         core::arch::asm!(
             "ldr q0,  [{st}, #0]",
@@ -481,12 +481,12 @@ unsafe fn keccak_f1600_2x_strided_asm<const STRIDE: usize>(base_ptr: *mut u8) {
     }
 }
 
-/// Zero-spill single-sponge Keccak-f[1600] executed in lane 0 of `v0..v24` using `FEAT_SHA3`.
+/// Zero-spill single-sponge `Keccak-p[1600, 24 - START]` executed in lane 0 of `v0..v24` using `FEAT_SHA3`.
 #[target_feature(enable = "neon,sha3")]
-pub unsafe fn keccak_f1600_1x_sha3(state: &mut [u64; 25]) {
+unsafe fn keccak_p1600_1x_sha3_rounds<const START: usize>(state: &mut [u64; 25]) {
     let st_ptr = state.as_mut_ptr().cast::<u8>();
-    let rc_ptr = KECCAK_RC.as_ptr();
-    let rounds: usize = 24;
+    let rc_ptr = KECCAK_RC[START..].as_ptr();
+    let rounds: usize = 24 - START;
     core::arch::asm!(
         "ldr d0,  [{st}, #0]",
         "ldr d1,  [{st}, #8]",
@@ -646,6 +646,18 @@ pub unsafe fn keccak_f1600_1x_sha3(state: &mut [u64; 25]) {
     );
 }
 
+/// Zero-spill single-sponge Keccak-f[1600] (24 rounds) using `FEAT_SHA3`.
+#[target_feature(enable = "neon,sha3")]
+pub unsafe fn keccak_f1600_1x_sha3(state: &mut [u64; 25]) {
+    keccak_p1600_1x_sha3_rounds::<0>(state);
+}
+
+/// Zero-spill single-sponge `Keccak-p[1600, 12]` (`RC[12..24]`) using `FEAT_SHA3`.
+#[target_feature(enable = "neon,sha3")]
+pub unsafe fn keccak_p1600_12_1x_sha3(state: &mut [u64; 25]) {
+    keccak_p1600_1x_sha3_rounds::<12>(state);
+}
+
 /// Hardware `FEAT_SHA3` FIPS-202 SHA3-256 over arbitrary byte slices.
 #[target_feature(enable = "neon,sha3")]
 pub unsafe fn sha3_256_sha3(data: &[u8]) -> [u8; 32] {
@@ -680,8 +692,16 @@ pub unsafe fn sha3_256_sha3(data: &[u8]) -> [u8; 32] {
 #[target_feature(enable = "neon,sha3")]
 pub unsafe fn keccak_f1600_4x_sha3(state: &mut [[u64; 4]; 25]) {
     let base = state.as_mut_ptr().cast::<u8>();
-    keccak_f1600_2x_strided_asm::<32>(base);
-    keccak_f1600_2x_strided_asm::<32>(base.add(16));
+    keccak_p1600_2x_strided_asm::<32, 0>(base);
+    keccak_p1600_2x_strided_asm::<32, 0>(base.add(16));
+}
+
+/// 4-way `Keccak-p[1600, 12]` (`RC[12..24]`, TurboSHAKE256) using hardware `FEAT_SHA3`.
+#[target_feature(enable = "neon,sha3")]
+pub unsafe fn keccak_p1600_12_4x_sha3(state: &mut [[u64; 4]; 25]) {
+    let base = state.as_mut_ptr().cast::<u8>();
+    keccak_p1600_2x_strided_asm::<32, 12>(base);
+    keccak_p1600_2x_strided_asm::<32, 12>(base.add(16));
 }
 
 /// Intrinsic-based 4-way Keccak-f[1600] (`veor3q_u64`/`vrax1q_u64`/`vxarq_u64`/`vbcaxq_u64`)
@@ -704,10 +724,20 @@ pub unsafe fn keccak_f1600_4x_sha3_intrinsics(state: &mut [[u64; 4]; 25]) {
 #[target_feature(enable = "neon,sha3")]
 pub unsafe fn keccak_f1600_8x_sha3(state: &mut [[u64; 8]; 25]) {
     let base = state.as_mut_ptr().cast::<u8>();
-    keccak_f1600_2x_strided_asm::<64>(base);
-    keccak_f1600_2x_strided_asm::<64>(base.add(16));
-    keccak_f1600_2x_strided_asm::<64>(base.add(32));
-    keccak_f1600_2x_strided_asm::<64>(base.add(48));
+    keccak_p1600_2x_strided_asm::<64, 0>(base);
+    keccak_p1600_2x_strided_asm::<64, 0>(base.add(16));
+    keccak_p1600_2x_strided_asm::<64, 0>(base.add(32));
+    keccak_p1600_2x_strided_asm::<64, 0>(base.add(48));
+}
+
+/// 8-way `Keccak-p[1600, 12]` (`RC[12..24]`, TurboSHAKE256) using hardware `FEAT_SHA3`.
+#[target_feature(enable = "neon,sha3")]
+pub unsafe fn keccak_p1600_12_8x_sha3(state: &mut [[u64; 8]; 25]) {
+    let base = state.as_mut_ptr().cast::<u8>();
+    keccak_p1600_2x_strided_asm::<64, 12>(base);
+    keccak_p1600_2x_strided_asm::<64, 12>(base.add(16));
+    keccak_p1600_2x_strided_asm::<64, 12>(base.add(32));
+    keccak_p1600_2x_strided_asm::<64, 12>(base.add(48));
 }
 
 /// Fused in-register 2-way 32-byte SHA3-256 chain `H^steps` (`0x06` / `0x80` padding in-register,

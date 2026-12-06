@@ -3,14 +3,23 @@
 
 use std::collections::{HashMap, HashSet};
 
+use kindliad_sha3::SpecMode;
+
 use crate::emit_aarch64::compile_aarch64;
+#[cfg(target_arch = "aarch64")]
+use crate::emit_aarch64::{compile_aarch64_with_options, host_has_aarch64_pmull};
 use crate::emit_x86_64::compile_x86_64;
+#[cfg(target_arch = "x86_64")]
+use crate::emit_x86_64::{compile_x86_64_with_options, host_has_x86_64_pclmulqdq};
 use crate::jit_mem::JitCodeBuffer;
 use crate::lower::{lower_file, IrFile};
 use crate::runtime::{
-    Heap, Val, Verdict, MAX_FRAME_SLACK_WORDS, MAX_RUN_CELLS, MAX_UNPAID_CELL_SLACK,
+    exec_rollup_intrinsic, Heap, RunInputSlices, Val, Verdict, MAX_FRAME_SLACK_WORDS,
+    MAX_RUN_CELLS, MAX_UNPAID_CELL_SLACK,
 };
-use crate::types::{Book, BookMark, LoadedFile, REACH_BYTE, REACH_WORK};
+use crate::types::{
+    Book, BookMark, LoadedFile, RollupIntrinsic, BOOK_SHA3_64, REACH_BYTE, REACH_WORK,
+};
 
 const BODY_FUN_ID_BIT: u32 = 1 << 30;
 
@@ -40,6 +49,12 @@ pub struct JitContext {
     pub result: u64,                    // +112
     pub book_dispatch_ptr: *const usize, // +120
     pub book_dispatch_len: u64,         // +128
+    pub calldata_ptr: *const u8,        // +136
+    pub calldata_len: u64,              // +144
+    pub witness_ptr: *const u8,         // +152
+    pub witness_len: u64,               // +160
+    pub heap_ptr: *mut Heap,            // +168
+    pub intrinsic_fn: usize,            // +176
 }
 
 pub const CTX_OFF_FLOW_BASE: u32 = 0;
@@ -59,6 +74,12 @@ pub const CTX_OFF_ARG0: u32 = 104;
 pub const CTX_OFF_RESULT: u32 = 112;
 pub const CTX_OFF_BOOK_DISPATCH: u32 = 120;
 pub const CTX_OFF_BOOK_DISPATCH_LEN: u32 = 128;
+pub const CTX_OFF_CALLDATA_PTR: u32 = 136;
+pub const CTX_OFF_CALLDATA_LEN: u32 = 144;
+pub const CTX_OFF_WITNESS_PTR: u32 = 152;
+pub const CTX_OFF_WITNESS_LEN: u32 = 160;
+pub const CTX_OFF_HEAP_PTR: u32 = 168;
+pub const CTX_OFF_INTRINSIC_FN: u32 = 176;
 
 // Compile-time verification of JitContext field offsets
 const _: () = {
@@ -84,7 +105,57 @@ const _: () = {
         core::mem::offset_of!(JitContext, book_dispatch_len)
             == CTX_OFF_BOOK_DISPATCH_LEN as usize
     );
+    assert!(core::mem::offset_of!(JitContext, calldata_ptr) == CTX_OFF_CALLDATA_PTR as usize);
+    assert!(core::mem::offset_of!(JitContext, calldata_len) == CTX_OFF_CALLDATA_LEN as usize);
+    assert!(core::mem::offset_of!(JitContext, witness_ptr) == CTX_OFF_WITNESS_PTR as usize);
+    assert!(core::mem::offset_of!(JitContext, witness_len) == CTX_OFF_WITNESS_LEN as usize);
+    assert!(core::mem::offset_of!(JitContext, heap_ptr) == CTX_OFF_HEAP_PTR as usize);
+    assert!(core::mem::offset_of!(JitContext, intrinsic_fn) == CTX_OFF_INTRINSIC_FN as usize);
 };
+
+extern "C" fn jit_rollup_intrinsic_bridge(
+    ctx: *mut JitContext,
+    intrinsic_id: u64,
+    arg: Val,
+) -> Val {
+    let ctx = unsafe { &mut *ctx };
+    let Some(intr) = RollupIntrinsic::from_u64(intrinsic_id) else {
+        ctx.verdict = VERDICT_INVALID_ENTRY;
+        ctx.fuel = 0;
+        return 0;
+    };
+    let heap = unsafe { &mut *ctx.heap_ptr };
+    heap.set_bump_word(ctx.bump);
+    heap.ring_pos = ctx.ring_pos;
+    let calldata = if ctx.calldata_len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(ctx.calldata_ptr, ctx.calldata_len as usize) }
+    };
+    let witness = if ctx.witness_len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(ctx.witness_ptr, ctx.witness_len as usize) }
+    };
+    let inputs = RunInputSlices::new(calldata, witness);
+    let mut fuel = ctx.fuel;
+    let mut cold_left = ctx.left;
+    let res = exec_rollup_intrinsic(intr, arg, heap, &mut fuel, &mut cold_left, inputs);
+    ctx.run_hp = heap.run_hp_offset();
+    ctx.bump = heap.bump_word();
+    ctx.ring_pos = heap.ring_pos;
+    ctx.flags_ptr = heap.flags.as_mut_ptr();
+    ctx.fuel = fuel;
+    ctx.left = cold_left;
+    match res {
+        Ok(v) => v,
+        Err(()) => {
+            ctx.verdict = VERDICT_OUT_OF_WORK;
+            ctx.fuel = 0;
+            0
+        }
+    }
+}
 
 fn assert_ir_slack_bounds(ir: &IrFile) {
     for fun in &ir.funs {
@@ -113,6 +184,7 @@ fn run_native_entry<F>(
     heap: &mut Heap,
     fuel: u64,
     cold_left: u64,
+    inputs: RunInputSlices<'_>,
 ) -> Verdict
 where
     F: FnOnce(u64) -> String,
@@ -152,6 +224,12 @@ where
         result: 0,
         book_dispatch_ptr: book_dispatch.as_ptr(),
         book_dispatch_len: book_dispatch.len() as u64,
+        calldata_ptr: inputs.calldata.as_ptr(),
+        calldata_len: inputs.calldata.len() as u64,
+        witness_ptr: inputs.witness.as_ptr(),
+        witness_len: inputs.witness.len() as u64,
+        heap_ptr: heap as *mut Heap,
+        intrinsic_fn: jit_rollup_intrinsic_bridge as *const () as usize,
     };
 
     let tramp: extern "C" fn(*mut JitContext, *const u8) =
@@ -232,6 +310,21 @@ impl CompiledJit {
         body: Option<&LoadedFile>,
         reached_files: &[usize],
     ) -> Result<Self, String> {
+        #[cfg(target_arch = "aarch64")]
+        let use_hw_clmul = host_has_aarch64_pmull();
+        #[cfg(target_arch = "x86_64")]
+        let use_hw_clmul = host_has_x86_64_pclmulqdq();
+        Self::compile_with_hw_clmul(book, body, reached_files, use_hw_clmul)
+    }
+
+    /// Compile with explicit hardware carryless-multiply toggle (`true` ONLY when host CPU supports
+    /// `FEAT_PMULL` / `PCLMULQDQ`+`SSE4.1`; `false` forces the constant-time scalar ISA fallback).
+    pub fn compile_with_hw_clmul(
+        book: &Book,
+        body: Option<&LoadedFile>,
+        reached_files: &[usize],
+        use_hw_clmul: bool,
+    ) -> Result<Self, String> {
         let mut ir_files: Vec<IrFile> = Vec::new();
         let mut fun_names: Vec<String> = Vec::new();
         let mut book_map: Vec<(u32, usize, usize)> = Vec::new();
@@ -267,33 +360,49 @@ impl CompiledJit {
             };
             for bid in bf.book_start..end_def {
                 let d = &book.defs[bid as usize];
-                if d.alias_type == 0 {
+                if d.alias_type == 0 && d.intrinsic.is_none() {
                     book_map.push((bid, fi, d.fun_idx as usize));
                 }
             }
         }
 
         #[cfg(target_arch = "aarch64")]
-        let (bytes, trampoline_off, file_entries, book_entries) = {
-            let unit = compile_aarch64(&ir_files, &book_map)?;
+        let (bytes, trampoline_off, intrinsic_offs, file_entries, mut book_entries) = {
+            let unit = compile_aarch64_with_options(
+                &ir_files,
+                &book_map,
+                use_hw_clmul && host_has_aarch64_pmull(),
+            )?;
             (
                 unit.bytes,
                 unit.trampoline_off,
+                unit.intrinsic_offs,
                 unit.file_entries,
                 unit.book_entries,
             )
         };
 
         #[cfg(target_arch = "x86_64")]
-        let (bytes, trampoline_off, file_entries, book_entries) = {
-            let unit = compile_x86_64(&ir_files, &book_map)?;
+        let (bytes, trampoline_off, intrinsic_offs, file_entries, mut book_entries) = {
+            let unit = compile_x86_64_with_options(
+                &ir_files,
+                &book_map,
+                use_hw_clmul && host_has_x86_64_pclmulqdq(),
+            )?;
             (
                 unit.bytes,
                 unit.trampoline_off,
+                unit.intrinsic_offs,
                 unit.file_entries,
                 unit.book_entries,
             )
         };
+
+        if book.spec_mode == SpecMode::Rollup {
+            for (i, &off) in intrinsic_offs.iter().enumerate() {
+                book_entries.insert(BOOK_SHA3_64 + i as u32, off);
+            }
+        }
 
         let code_bytes = bytes.len();
         let mut code_buf =
@@ -349,7 +458,7 @@ impl CompiledJit {
     }
 
     /// Execute compiled native code starting at `entry_off` on `arg` with exact `fuel` and
-    /// `cold_left` limits against `heap`.
+    /// `cold_left` limits against `heap` (empty input slices).
     pub fn run(
         &self,
         entry_off: usize,
@@ -357,6 +466,19 @@ impl CompiledJit {
         heap: &mut Heap,
         fuel: u64,
         cold_left: u64,
+    ) -> Verdict {
+        self.run_with_inputs(entry_off, arg, heap, fuel, cold_left, RunInputSlices::EMPTY)
+    }
+
+    /// Execute compiled native code with active immutable `(calldata, witness)` input slices.
+    pub fn run_with_inputs(
+        &self,
+        entry_off: usize,
+        arg: Val,
+        heap: &mut Heap,
+        fuel: u64,
+        cold_left: u64,
+        inputs: RunInputSlices<'_>,
     ) -> Verdict {
         if self.valid_entry_offs.binary_search(&entry_off).is_err() {
             return Verdict::InvalidEntry;
@@ -377,6 +499,7 @@ impl CompiledJit {
             heap,
             fuel,
             cold_left,
+            inputs,
         )
     }
 }
@@ -384,6 +507,7 @@ impl CompiledJit {
 struct CompiledFileUnit {
     code_buf: JitCodeBuffer,
     trampoline_off: usize,
+    intrinsic_offs: [usize; 4],
     entry_offs: Vec<usize>,
     fun_names: Vec<String>,
 }
@@ -394,15 +518,25 @@ fn compile_single_ir_unit_reusing(
 ) -> Result<(CompiledFileUnit, usize), String> {
     assert_ir_slack_bounds(ir);
     #[cfg(target_arch = "aarch64")]
-    let (bytes, trampoline_off, file_entries) = {
+    let (bytes, trampoline_off, intrinsic_offs, file_entries) = {
         let unit = compile_aarch64(std::slice::from_ref(ir), &[])?;
-        (unit.bytes, unit.trampoline_off, unit.file_entries)
+        (
+            unit.bytes,
+            unit.trampoline_off,
+            unit.intrinsic_offs,
+            unit.file_entries,
+        )
     };
 
     #[cfg(target_arch = "x86_64")]
-    let (bytes, trampoline_off, file_entries) = {
+    let (bytes, trampoline_off, intrinsic_offs, file_entries) = {
         let unit = compile_x86_64(std::slice::from_ref(ir), &[])?;
-        (unit.bytes, unit.trampoline_off, unit.file_entries)
+        (
+            unit.bytes,
+            unit.trampoline_off,
+            unit.intrinsic_offs,
+            unit.file_entries,
+        )
     };
 
     let code_bytes = bytes.len();
@@ -419,6 +553,7 @@ fn compile_single_ir_unit_reusing(
         CompiledFileUnit {
             code_buf,
             trampoline_off,
+            intrinsic_offs,
             entry_offs,
             fun_names,
         },
@@ -442,6 +577,7 @@ struct BookCompiledEntry {
 pub struct IncrementalJit {
     body_unit: Option<CompiledFileUnit>,
     cached_body_buf: Option<JitCodeBuffer>,
+    rollup_intrinsics_unit: Option<CompiledFileUnit>,
     book_units: Vec<BookCompiledEntry>,
     compiled_book_files: HashSet<usize>,
     book_dispatch: Vec<usize>,
@@ -464,6 +600,7 @@ impl IncrementalJit {
         Self {
             body_unit: None,
             cached_body_buf: None,
+            rollup_intrinsics_unit: None,
             book_units: Vec::new(),
             compiled_book_files: HashSet::new(),
             book_dispatch: Vec::new(),
@@ -474,6 +611,34 @@ impl IncrementalJit {
             book_file_compile_count: 0,
             total_code_bytes: 0,
         }
+    }
+
+    fn install_rollup_dispatch_from_unit(&mut self) {
+        if let Some(unit) = self.rollup_intrinsics_unit.as_ref() {
+            let need = (BOOK_SHA3_64 as usize) + 4;
+            if self.book_dispatch.len() < need {
+                self.book_dispatch.resize(need, 0);
+            }
+            let base = unit.code_buf.base_ptr() as usize;
+            for (i, &off) in unit.intrinsic_offs.iter().enumerate() {
+                self.book_dispatch[(BOOK_SHA3_64 as usize) + i] = base.wrapping_add(off);
+            }
+        }
+    }
+
+    /// Ensure built-in [`SpecMode::Rollup`] intrinsic stubs (`@4..@7`) are compiled and wired into
+    /// `book_dispatch` (compiled at most once per `IncrementalJit`, immune to Tx resets/rollbacks).
+    pub fn ensure_rollup_intrinsics(&mut self, book: &Book) -> Result<(), String> {
+        if book.spec_mode != SpecMode::Rollup {
+            return Ok(());
+        }
+        if self.rollup_intrinsics_unit.is_none() {
+            let empty_ir = IrFile { funs: Vec::new() };
+            let (unit, _code_bytes) = compile_single_ir_unit_reusing(&empty_ir, None)?;
+            self.rollup_intrinsics_unit = Some(unit);
+        }
+        self.install_rollup_dispatch_from_unit();
+        Ok(())
     }
 
     /// Number of retained function-name entries across compiled `Book` units (zero stale names after rollback).
@@ -550,10 +715,14 @@ impl IncrementalJit {
             }
             self.total_code_bytes = self.book_code_bytes.saturating_add(self.body_code_bytes);
         }
+        if self.rollup_intrinsics_unit.is_some() && max_defs >= (BOOK_SHA3_64 as usize) + 4 {
+            self.install_rollup_dispatch_from_unit();
+        }
     }
 
     /// Compile `body` if not already compiled in this session (`<= 1` compilation per Tx).
     pub fn ensure_body_compiled(&mut self, book: &Book, body: &LoadedFile) -> Result<(), String> {
+        self.ensure_rollup_intrinsics(book)?;
         if self.body_unit.is_some() {
             return Ok(());
         }
@@ -575,6 +744,7 @@ impl IncrementalJit {
         book: &Book,
         file_idx: usize,
     ) -> Result<(), String> {
+        self.ensure_rollup_intrinsics(book)?;
         if self.compiled_book_files.contains(&file_idx) {
             return Ok(());
         }
@@ -603,7 +773,7 @@ impl IncrementalJit {
         let base_addr = unit.code_buf.base_ptr() as usize;
         for bid in bf.book_start..end_def {
             let d = &book.defs[bid as usize];
-            if d.alias_type == 0 {
+            if d.alias_type == 0 && d.intrinsic.is_none() {
                 let entry_off = *unit
                     .entry_offs
                     .get(d.fun_idx as usize)
@@ -627,7 +797,7 @@ impl IncrementalJit {
         Ok(())
     }
 
-    /// Execute function `fun_idx` of the compiled `body`.
+    /// Execute function `fun_idx` of the compiled `body` (empty input slices).
     pub fn run_body(
         &self,
         fun_idx: usize,
@@ -635,6 +805,19 @@ impl IncrementalJit {
         heap: &mut Heap,
         fuel: u64,
         cold_left: u64,
+    ) -> Verdict {
+        self.run_body_with_inputs(fun_idx, arg, heap, fuel, cold_left, RunInputSlices::EMPTY)
+    }
+
+    /// Execute function `fun_idx` of the compiled `body` with active `(calldata, witness)` slices.
+    pub fn run_body_with_inputs(
+        &self,
+        fun_idx: usize,
+        arg: Val,
+        heap: &mut Heap,
+        fuel: u64,
+        cold_left: u64,
+        inputs: RunInputSlices<'_>,
     ) -> Verdict {
         let Some(unit) = self.body_unit.as_ref() else {
             return Verdict::InvalidEntry;
@@ -653,10 +836,11 @@ impl IncrementalJit {
             heap,
             fuel,
             cold_left,
+            inputs,
         )
     }
 
-    /// Execute compiled Book entry `book_id` via `self.book_dispatch`.
+    /// Execute compiled Book entry `book_id` via `self.book_dispatch` (empty input slices).
     pub fn run_book(
         &self,
         book_id: u32,
@@ -664,6 +848,19 @@ impl IncrementalJit {
         heap: &mut Heap,
         fuel: u64,
         cold_left: u64,
+    ) -> Verdict {
+        self.run_book_with_inputs(book_id, arg, heap, fuel, cold_left, RunInputSlices::EMPTY)
+    }
+
+    /// Execute compiled Book entry `book_id` via `self.book_dispatch` with active `(calldata, witness)` slices.
+    pub fn run_book_with_inputs(
+        &self,
+        book_id: u32,
+        arg: Val,
+        heap: &mut Heap,
+        fuel: u64,
+        cold_left: u64,
+        inputs: RunInputSlices<'_>,
     ) -> Verdict {
         let Some(&abs_entry) = self
             .book_dispatch
@@ -676,6 +873,7 @@ impl IncrementalJit {
             .body_unit
             .as_ref()
             .or_else(|| self.book_units.first().map(|e| &e.unit))
+            .or(self.rollup_intrinsics_unit.as_ref())
         else {
             return Verdict::InvalidEntry;
         };
@@ -689,6 +887,7 @@ impl IncrementalJit {
             heap,
             fuel,
             cold_left,
+            inputs,
         )
     }
 }

@@ -426,7 +426,7 @@ impl<'a> FunLower<'a> {
     }
 
     fn lower_opr(&mut self, op: Op, a_id: u32, b_id: u32, p: &mut LowerPath) -> u32 {
-        let is_kindliad = self.book.spec_mode == crate::SpecMode::Kindliad;
+        let is_kindliad = self.book.spec_mode.is_kindliad_semantics();
         let a_kind = self.lf.terms[a_id as usize].kind.clone();
         let b_kind = self.lf.terms[b_id as usize].kind.clone();
         let lit = if matches!(b_kind, TermKind::Num { .. }) {
@@ -870,7 +870,7 @@ impl<'a> FunLower<'a> {
                                             leaf_slots[i] = self.lower_term(of[i], p);
                                         }
                                     }
-                                    if self.book.spec_mode == crate::SpecMode::Kindliad {
+                                    if self.book.spec_mode.is_kindliad_semantics() {
                                         p.itrs += pc as u64;
                                     }
                                     let mut next_todo = Vec::with_capacity(at.len());
@@ -882,7 +882,7 @@ impl<'a> FunLower<'a> {
                                         }
                                     }
                                     let add_bump =
-                                        if self.book.spec_mode == crate::SpecMode::Kindliad {
+                                        if self.book.spec_mode.is_kindliad_semantics() {
                                             pc as u32
                                         } else {
                                             0
@@ -931,11 +931,11 @@ impl<'a> FunLower<'a> {
                                         leaf_slots[i] = self.lower_term(of[i], p);
                                     }
                                 }
-                                if self.book.spec_mode == crate::SpecMode::Kindliad {
+                                if self.book.spec_mode.is_kindliad_semantics() {
                                     p.itrs += (pc as u64) + 1;
                                 }
                                 let add_bump =
-                                    if self.book.spec_mode == crate::SpecMode::Kindliad {
+                                    if self.book.spec_mode.is_kindliad_semantics() {
                                         pc as u32
                                     } else {
                                         0
@@ -1085,7 +1085,7 @@ impl<'a> FunLower<'a> {
                 if at[last_idx] != 0 {
                     src[(at[last_idx] - 1) as usize] = self.lower_term(of[last_idx], p);
                 }
-                if self.book.spec_mode == crate::SpecMode::Kindliad {
+                if self.book.spec_mode.is_kindliad_semantics() {
                     p.itrs += (pc as u64) + u64::from(!tail);
                 }
                 let CallTarget::Local(fid) = target else { unreachable!() };
@@ -1111,7 +1111,7 @@ impl<'a> FunLower<'a> {
                 };
                 if arg != 0 {
                     let s = self.lower_term(arg, p);
-                    if self.book.spec_mode == crate::SpecMode::Kindliad {
+                    if self.book.spec_mode.is_kindliad_semantics() {
                         p.itrs += u64::from(!tail);
                     }
                     if p.top <= up + 1 {
@@ -1120,7 +1120,7 @@ impl<'a> FunLower<'a> {
                     }
                     (ir_t, 0, 1, vec![s])
                 } else {
-                    if self.book.spec_mode == crate::SpecMode::Kindliad {
+                    if self.book.spec_mode.is_kindliad_semantics() {
                         p.itrs += u64::from(!tail);
                     }
                     if p.top <= up + 1 {
@@ -1146,7 +1146,7 @@ impl<'a> FunLower<'a> {
             debug_assert_eq!(p.caller_itrs, 0);
             let total_bump = p.caller_bump_cells
                 + p.expr_bump_cells
-                + if self.book.spec_mode == crate::SpecMode::Kindliad {
+                + if self.book.spec_mode.is_kindliad_semantics() {
                     pair_count as u32
                 } else {
                     0
@@ -1176,7 +1176,7 @@ impl<'a> FunLower<'a> {
             }
             let total_bump = p.caller_bump_cells
                 + p.expr_bump_cells
-                + if self.book.spec_mode == crate::SpecMode::Kindliad {
+                + if self.book.spec_mode.is_kindliad_semantics() {
                     pair_count as u32
                 } else {
                     0
@@ -1252,7 +1252,7 @@ impl<'a> FunLower<'a> {
     }
 
     fn lower_term(&mut self, t: u32, p: &mut LowerPath) -> u32 {
-        let is_kindliad = self.book.spec_mode == crate::SpecMode::Kindliad;
+        let is_kindliad = self.book.spec_mode.is_kindliad_semantics();
         let mut m_id = t;
         let mut w = 0u32;
         let mut n = 0u32;

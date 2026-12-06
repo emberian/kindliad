@@ -1,3 +1,4 @@
+import Kindliad.Tactics
 import Kindliad.Bytes
 import Kindliad.Crypto.Sha3
 import Kindliad.Crypto.Winternitz
@@ -47,6 +48,9 @@ variable-difficulty ASERT cumulative-work (`cumWork`) fork choice, plus two prot
 -/
 
 namespace Kindliad.Chain
+
+open Kindliad.Tactics
+open scoped Kindliad.Tactics.SeqSimps
 
 /-! ## §1. `LEAD` Clock-Skew Quarantine Amplification & Dembo Refutation -/
 
@@ -1172,6 +1176,44 @@ theorem varDiff_typical_implies_workChainGrowth {net : NetParams} (E : VarDiffDe
 
 /-! ## §6. Theorem 2: `varDiff_typical_implies_workChainQuality` -/
 
+private theorem convStrip_work_le_max {net : NetParams} (E : VarDiffDeltaTreeExec net)
+    (winStart winLen stripStart : Nat) (S : List Nat) (p : Nat → Bool)
+    (hnd : S.Nodup) (hsub : ∀ t ∈ S, t ∈ E.convRoundsIn winStart winLen)
+    (hstrip : ∀ t ∈ S, p t = true → stripStart ≤ t ∧ t < stripStart + (E.delta - 1)) :
+    ((S.filter p).map (fun t => E.blockWork (E.convBlock t))).sum ≤
+      E.maxConvWork winStart winLen := by
+  have hlen : (S.filter p).length ≤ 1 := by
+    refine Nat.le_trans ?_ (convRounds_short_le_one E stripStart (E.delta - 1) (by omega))
+    apply length_le_of_inj_mem (nodup_filter p hnd) (f := fun t => t) (fun _ _ _ _ h => h)
+    intro t ht
+    obtain ⟨hts, htp⟩ := List.mem_filter.mp ht
+    exact List.mem_filter.mpr
+      ⟨mem_vdWindowRounds.mpr (hstrip t hts htp), (List.mem_filter.mp (hsub t hts)).2⟩
+  exact sum_le_of_len_le_one (fun t => E.blockWork (E.convBlock t))
+    (E.maxConvWork winStart winLen) hlen fun t ht =>
+      foldl_max_ge_mem (fun t => E.blockWork (E.convBlock t)) (E.convRoundsIn winStart winLen)
+        0 t (hsub t (List.mem_filter.mp ht).1)
+
+private theorem cumWork_take_lastHonest_le_chain {net : NetParams} (E : VarDiffDeltaTreeExec net)
+    (r : Nat) (p : E.Party) (lh rStar : Nat) (miner : E.Party)
+    (hlh_le : lh ≤ (E.chain r p).length)
+    (hlh_hon : ∀ (h0 : 0 < lh), ((E.chain r p)[lh - 1]'(by omega)).honest = true)
+    (hr_ge : (if h0 : 0 < lh then ((E.chain r p)[lh - 1]'(by omega)).minedRound else 0) + E.delta ≤ rStar) :
+    cumWork net (((E.chain r p).map (·.header)).take lh) ≤
+      cumWork net ((E.chain rStar miner).map (·.header)) := by
+  if h0 : 0 < lh then
+    simp only [h0, ↓reduceDIte] at hr_ge
+    have horig := E.chain_origin r p ((E.chain r p)[lh - 1]'(by omega)) (List.getElem_mem _)
+    have hmatch := (E.chain_work_match r p (lh - 1) (by omega)).2
+    have hdel := E.honest_block_work_delivery _ ((E.chain r p)[lh - 1]'(by omega))
+      horig.2.2 (hlh_hon h0) rStar miner hr_ge
+    have hlh_sub : (lh - 1) + 1 = lh := by omega
+    rw [hlh_sub] at hmatch
+    omega
+  else
+    have hlh0 : lh = 0 := by omega
+    rw [hlh0]; simp [cumWork, cumWorkFrom]
+
 /-- **Positive Theorem (`varDiff_typical_implies_workChainQuality`)**:
 Every chain slice of `sliceLen ≥ minWindow` blocks within `horizon` contains at least
 `minHonestWork` of honest ASERT cumulative work (not merely block count). -/
@@ -1312,35 +1354,18 @@ theorem varDiff_typical_implies_workChainQuality {net : NetParams} (E : VarDiffD
     let pRight (t : Nat) : Bool := decide (tend - E.delta < t)
     have hsp1 := filter_split_sum R pLeft wFun
     have hsp2 := filter_split_sum (R.filter (!pLeft ·)) pRight wFun
-    have hleft_len : (R.filter pLeft).length ≤ 1 := by
-      refine Nat.le_trans ?_ (convRounds_short_le_one E (th + 1) (E.delta - 1) (by omega))
-      apply length_le_of_inj_mem (nodup_filter _ (convRoundsIn_nodup E _ _)) (f := fun t => t)
-      · intro _ _ _ _ h; exact h
-      · intro t ht
-        obtain ⟨ht_all, ht_lt⟩ := List.mem_filter.mp ht
-        obtain ⟨ht_w, htc⟩ := List.mem_filter.mp ht_all
-        have ⟨ht1, _⟩ := mem_vdWindowRounds.mp ht_w
-        have hlt' : t < th + E.delta := of_decide_eq_true ht_lt
-        exact List.mem_filter.mpr ⟨mem_vdWindowRounds.mpr ⟨ht1, by have := E.delta_pos; omega⟩, htc⟩
-    have hright_len : ((R.filter (!pLeft ·)).filter pRight).length ≤ 1 := by
-      refine Nat.le_trans ?_ (convRounds_short_le_one E (tend - E.delta + 1) (E.delta - 1) (by omega))
-      apply length_le_of_inj_mem
-        (nodup_filter _ (nodup_filter _ (convRoundsIn_nodup E _ _))) (f := fun t => t)
-      · intro _ _ _ _ h; exact h
-      · intro t ht
-        obtain ⟨ht_rem, ht_gt⟩ := List.mem_filter.mp ht
-        obtain ⟨ht_all, _⟩ := List.mem_filter.mp ht_rem
-        obtain ⟨ht_w, htc⟩ := List.mem_filter.mp ht_all
-        have ⟨ht1, ht2⟩ := mem_vdWindowRounds.mp ht_w
-        have hgt' : tend - E.delta < t := of_decide_eq_true ht_gt
-        have hdel_pos := E.delta_pos
-        exact List.mem_filter.mpr ⟨mem_vdWindowRounds.mpr ⟨by omega, by dsimp only [wlen] at ht2; omega⟩, htc⟩
     have hleft_work : ((R.filter pLeft).map wFun).sum ≤ E.maxConvWork (th + 1) wlen :=
-      sum_le_of_len_le_one wFun (E.maxConvWork (th + 1) wlen) hleft_len fun t ht =>
-        foldl_max_ge_mem wFun R 0 t (List.mem_filter.mp ht).1
+      convStrip_work_le_max E (th + 1) wlen (th + 1) R pLeft (convRoundsIn_nodup E _ _)
+        (fun _ ht => ht) fun t ht htp => by
+          have ⟨ht1, _⟩ := mem_vdWindowRounds.mp (List.mem_filter.mp ht).1
+          have := of_decide_eq_true htp; have := E.delta_pos; exact ⟨ht1, by omega⟩
     have hright_work : (((R.filter (!pLeft ·)).filter pRight).map wFun).sum ≤ E.maxConvWork (th + 1) wlen :=
-      sum_le_of_len_le_one wFun (E.maxConvWork (th + 1) wlen) hright_len fun t ht =>
-        foldl_max_ge_mem wFun R 0 t (List.mem_filter.mp (List.mem_filter.mp ht).1).1
+      convStrip_work_le_max E (th + 1) wlen (tend - E.delta + 1) (R.filter (!pLeft ·)) pRight
+        (nodup_filter _ (convRoundsIn_nodup E _ _)) (fun _ ht => (List.mem_filter.mp ht).1)
+        fun t ht htp => by
+          have ⟨_, ht2⟩ := mem_vdWindowRounds.mp (List.mem_filter.mp (List.mem_filter.mp ht).1).1
+          have := of_decide_eq_true htp; have := E.delta_pos
+          exact ⟨by omega, by dsimp only [wlen] at ht2; omega⟩
     have hmid_work :
         (((R.filter (!pLeft ·)).filter (!pRight ·)).map wFun).sum ≤ W_rh - W_lh := by
       apply convRounds_work_sum_le_span E _ W_lh W_rh
@@ -1364,24 +1389,9 @@ theorem varDiff_typical_implies_workChainQuality {net : NetParams} (E : VarDiffD
         obtain ⟨_, miner, hlo_m, _⟩ :=
           E.honest_parent rStar (E.convBlock rStar) hb.1 (by simpa using hb.2)
         have hlo_w : W_lh ≤ E.workLo (E.convBlock rStar) := by
-          if h0 : 0 < lh then
-            have hb_lh_orig := E.chain_origin r p ((E.chain r p)[lh - 1]'(by omega)) (List.getElem_mem _)
-            have hb_lh_hon : ((E.chain r p)[lh - 1]'(by omega)).honest = true := hlh_hon h0
-            have hmatch := (E.chain_work_match r p (lh - 1) (by omega)).2
-            have hlh_sub : (lh - 1) + 1 = lh := by omega
-            have hth_val : th = ((E.chain r p)[lh - 1]'(by omega)).minedRound := by simp [hth_eq, h0]
-            have hmem_th : (E.chain r p)[lh - 1]'(by omega) ∈ E.minedAt th :=
-              Eq.mp (congrArg (fun m => (E.chain r p)[lh - 1]'(by omega) ∈ E.minedAt m) hth_val.symm) hb_lh_orig.2.2
-            have hdel := E.honest_block_work_delivery th ((E.chain r p)[lh - 1]'(by omega))
-              hmem_th hb_lh_hon rStar miner hr_ge
-            rw [hlh_sub] at hmatch
-            dsimp only [W_lh] at ⊢
-            omega
-          else
-            have hlh0 : lh = 0 := by omega
-            dsimp only [W_lh]
-            rw [hlh0]
-            simp [cumWork, cumWorkFrom]
+          have hle_m := cumWork_take_lastHonest_le_chain E r p lh rStar miner
+            (by omega) hlh_hon (hth_eq ▸ hr_ge)
+          dsimp only [W_lh]; omega
         have hhi_w : E.workLo (E.convBlock rStar) + E.blockWork (E.convBlock rStar) ≤ W_rh := by
           if hr : rh < (E.chain r p).length then
             have hb_rh_orig := E.chain_origin r p ((E.chain r p)[rh]'hr) (List.getElem_mem _)
@@ -1552,56 +1562,27 @@ theorem varDiff_typical_implies_commonPrefix {net : NetParams} (E : VarDiffDelta
       have hsp1 := filter_split_sum R cap1Pred wFun
       have hsp2 := filter_split_sum (R.filter (!cap1Pred ·)) cap2Pred wFun
       have hsp3 := filter_split_sum ((R.filter (!cap1Pred ·)).filter (!cap2Pred ·)) cap3Pred wFun
-      have hcap1_len : (R.filter cap1Pred).length ≤ 1 := by
-        refine Nat.le_trans ?_ (convRounds_short_le_one E (th + 1) (E.delta - 1) (by omega))
-        apply length_le_of_inj_mem (nodup_filter _ (convRoundsIn_nodup E _ _)) (f := fun t => t)
-        · intro _ _ _ _ h; exact h
-        · intro t ht
-          obtain ⟨hta, htp⟩ := List.mem_filter.mp ht
-          obtain ⟨htw, htc⟩ := List.mem_filter.mp hta
-          have ⟨ht1, _⟩ := mem_vdWindowRounds.mp htw
-          have hlt : t < th + E.delta := of_decide_eq_true htp
-          exact List.mem_filter.mpr ⟨mem_vdWindowRounds.mpr ⟨ht1, by have := E.delta_pos; omega⟩, htc⟩
-      have hcap2_len : ((R.filter (!cap1Pred ·)).filter cap2Pred).length ≤ 1 := by
-        refine Nat.le_trans ?_ (convRounds_short_le_one E ((r1 + d) - E.delta + 1) (E.delta - 1) (by omega))
-        apply length_le_of_inj_mem
-          (nodup_filter _ (nodup_filter _ (convRoundsIn_nodup E _ _))) (f := fun t => t)
-        · intro _ _ _ _ h; exact h
-        · intro t ht
-          obtain ⟨htr1, htp⟩ := List.mem_filter.mp ht
-          obtain ⟨hta, _⟩ := List.mem_filter.mp htr1
-          obtain ⟨htw, htc⟩ := List.mem_filter.mp hta
-          have ⟨ht1, ht2⟩ := mem_vdWindowRounds.mp htw
-          have hgt : (r1 + d) - E.delta < t := of_decide_eq_true htp
-          have hdel_pos := E.delta_pos
-          exact List.mem_filter.mpr ⟨mem_vdWindowRounds.mpr ⟨by omega, by dsimp only [wlen] at ht2; omega⟩, htc⟩
-      have hcap3_len :
-          (((R.filter (!cap1Pred ·)).filter (!cap2Pred ·)).filter cap3Pred).length ≤ 1 := by
-        refine Nat.le_trans ?_ (convRounds_short_le_one E (r1 - E.delta + 1) (E.delta - 1) (by omega))
-        apply length_le_of_inj_mem
-          (nodup_filter _ (nodup_filter _ (nodup_filter _ (convRoundsIn_nodup E _ _)))) (f := fun t => t)
-        · intro _ _ _ _ h; exact h
-        · intro t ht
-          obtain ⟨htr2, htp⟩ := List.mem_filter.mp ht
-          obtain ⟨htr1, _⟩ := List.mem_filter.mp htr2
-          obtain ⟨hta, _⟩ := List.mem_filter.mp htr1
-          obtain ⟨_, htc⟩ := List.mem_filter.mp hta
-          have hbd : r1 - E.delta < t ∧ t < r1 := of_decide_eq_true htp
-          have hdel_pos := E.delta_pos
-          exact List.mem_filter.mpr ⟨mem_vdWindowRounds.mpr ⟨by omega, by omega⟩, htc⟩
       have hcap1_work : ((R.filter cap1Pred).map wFun).sum ≤ E.maxConvWork (th + 1) wlen :=
-        sum_le_of_len_le_one wFun _ hcap1_len fun t ht =>
-          foldl_max_ge_mem wFun R 0 t (List.mem_filter.mp ht).1
+        convStrip_work_le_max E (th + 1) wlen (th + 1) R cap1Pred (convRoundsIn_nodup E _ _)
+          (fun _ ht => ht) fun t ht htp => by
+            have ⟨ht1, _⟩ := mem_vdWindowRounds.mp (List.mem_filter.mp ht).1
+            have := of_decide_eq_true htp; have := E.delta_pos; exact ⟨ht1, by omega⟩
       have hcap2_work :
           (((R.filter (!cap1Pred ·)).filter cap2Pred).map wFun).sum ≤ E.maxConvWork (th + 1) wlen :=
-        sum_le_of_len_le_one wFun _ hcap2_len fun t ht =>
-          foldl_max_ge_mem wFun R 0 t (List.mem_filter.mp (List.mem_filter.mp ht).1).1
+        convStrip_work_le_max E (th + 1) wlen ((r1 + d) - E.delta + 1) (R.filter (!cap1Pred ·))
+          cap2Pred (nodup_filter _ (convRoundsIn_nodup E _ _))
+          (fun _ ht => (List.mem_filter.mp ht).1) fun t ht htp => by
+            have ⟨_, ht2⟩ := mem_vdWindowRounds.mp (List.mem_filter.mp (List.mem_filter.mp ht).1).1
+            have := of_decide_eq_true htp; have := E.delta_pos
+            exact ⟨by omega, by dsimp only [wlen] at ht2; omega⟩
       have hcap3_work :
           ((((R.filter (!cap1Pred ·)).filter (!cap2Pred ·)).filter cap3Pred).map wFun).sum ≤
             E.maxConvWork (th + 1) wlen :=
-        sum_le_of_len_le_one wFun _ hcap3_len fun t ht =>
-          foldl_max_ge_mem wFun R 0 t
-            (List.mem_filter.mp (List.mem_filter.mp (List.mem_filter.mp ht).1).1).1
+        convStrip_work_le_max E (th + 1) wlen (r1 - E.delta + 1)
+          ((R.filter (!cap1Pred ·)).filter (!cap2Pred ·)) cap3Pred
+          (nodup_filter _ (nodup_filter _ (convRoundsIn_nodup E _ _)))
+          (fun _ ht => (List.mem_filter.mp (List.mem_filter.mp ht).1).1) fun _ _ htp => by
+            have := of_decide_eq_true htp; have := E.delta_pos; exact ⟨by omega, by omega⟩
       -- Core convergence integer work-unit list `corePairs : List (Nat × Nat)`:
       let corePairs : List (Nat × Nat) :=
         (((R.filter (!cap1Pred ·)).filter (!cap2Pred ·)).filter (!cap3Pred ·)).flatMap fun rStar =>
@@ -1690,22 +1671,9 @@ theorem varDiff_typical_implies_commonPrefix {net : NetParams} (E : VarDiffDelta
         obtain ⟨_, miner, hlo_m, hparent_pfx⟩ :=
           E.honest_parent rStar (E.convBlock rStar) hb.1 (by simpa using hb.2)
         have hx_ge_Wlh : cumWork net (((E.chain r1 p1).map (·.header)).take lh) ≤ x := by
-          if h0 : 0 < lh then
-            obtain ⟨_, _, hb_lh_mem⟩ := E.chain_origin r1 p1 ((E.chain r1 p1)[lh - 1]'(by omega)) (List.getElem_mem _)
-            have hb_lh_hon : ((E.chain r1 p1)[lh - 1]'(by omega)).honest = true := hlh_hon h0
-            have hmatch := (E.chain_work_match r1 p1 (lh - 1) (by omega)).2
-            have hlh_sub : (lh - 1) + 1 = lh := by omega
-            have hth_val : th = ((E.chain r1 p1)[lh - 1]'(by omega)).minedRound := by simp [hth_eq, h0]
-            have hmem_th : (E.chain r1 p1)[lh - 1]'(by omega) ∈ E.minedAt th :=
-              Eq.mp (congrArg (fun m => (E.chain r1 p1)[lh - 1]'(by omega) ∈ E.minedAt m) hth_val.symm) hb_lh_mem
-            have hdel := E.honest_block_work_delivery th ((E.chain r1 p1)[lh - 1]'(by omega))
-              hmem_th hb_lh_hon rStar miner hr_ge
-            rw [hlh_sub] at hmatch
-            omega
-          else
-            have hlh0 : lh = 0 := by omega
-            rw [hlh0]
-            simp [cumWork, cumWorkFrom]
+          have hle_m := cumWork_take_lastHonest_le_chain E r1 p1 lh rStar miner
+            (by omega) hlh_hon (hth_eq ▸ hr_ge)
+          omega
         have hx_lt_c2 : x < cumWork net ((E.chain (r1 + d) p2).map (·.header)) := by
           have hdel := E.honest_block_work_delivery rStar (E.convBlock rStar) hb.1
             (by simpa using hb.2) (r1 + d) p2 hr_le
@@ -1714,56 +1682,35 @@ theorem varDiff_typical_implies_commonPrefix {net : NetParams} (E : VarDiffDelta
         have hlh_le_c2 : lh ≤ (E.chain (r1 + d) p2).length := Nat.le_trans hlh_le hl0_le_c2
         have hl0_le_c1 : l0 ≤ (E.chain r1 p1).length := by omega
         have hwlen_end : r1 + d = th + 1 + wlen := by dsimp only [wlen]; omega
-        have mk_unit_c1 (hx_lt_c1 : x < cumWork net ((E.chain r1 p1).map (·.header)))
-            (hj1 : blockAtWork E (E.chain r1 p1) x < (E.chain r1 p1).length)
-            (hadv : ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1).honest = false) :
-            E.workLo ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1) +
-                (x - E.workLo ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1)) = x ∧
-            ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1,
-                x - E.workLo ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1)) ∈ advUnits := by
-          obtain ⟨_, hlo_j1, hhi_j1⟩ := blockAtWork_spec E r1 p1 x hx_lt_c1
-          have hj1_ge_lh : lh ≤ blockAtWork E (E.chain r1 p1) x :=
-            blockAtWork_ge_of_work_ge E r1 p1 x lh hlh_le_c1 hx_ge_Wlh hx_lt_c1
-          obtain ⟨_, _, ho_mem⟩ := E.chain_origin r1 p1 ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1) (List.getElem_mem _)
-          have ⟨hlo_r, hhi_r⟩ := hc1_rounds (blockAtWork E (E.chain r1 p1) x) hj1_ge_lh hj1
-          have hhi_w : ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1).minedRound < th + 1 + wlen :=
-            hwlen_end ▸ hhi_r
-          have hb_adv_in : ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1) ∈ E.advBlocksIn (th + 1) wlen :=
-            List.mem_flatMap.mpr ⟨((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1).minedRound,
-              mem_vdWindowRounds.mpr ⟨hlo_r, hhi_w⟩,
+        have mk_unit (r' : Nat) (p' : E.Party)
+            (hlh_le' : lh ≤ (E.chain r' p').length)
+            (hx_ge' : cumWork net (((E.chain r' p').map (·.header)).take lh) ≤ x)
+            (hx_lt' : x < cumWork net ((E.chain r' p').map (·.header)))
+            (hrounds' : ∀ j, lh ≤ j → (hj : j < (E.chain r' p').length) →
+              th + 1 ≤ (E.chain r' p')[j].minedRound ∧ (E.chain r' p')[j].minedRound < r1 + d)
+            (hj' : blockAtWork E (E.chain r' p') x < (E.chain r' p').length)
+            (hadv : ((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj').honest = false) :
+            E.workLo ((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj') +
+                (x - E.workLo ((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj')) = x ∧
+            ((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj',
+                x - E.workLo ((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj')) ∈ advUnits := by
+          obtain ⟨_, hlo_j, hhi_j⟩ := blockAtWork_spec E r' p' x hx_lt'
+          have hj_ge_lh : lh ≤ blockAtWork E (E.chain r' p') x :=
+            blockAtWork_ge_of_work_ge E r' p' x lh hlh_le' hx_ge' hx_lt'
+          obtain ⟨_, _, ho_mem⟩ := E.chain_origin r' p'
+            ((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj') (List.getElem_mem _)
+          have ⟨hlo_r, hhi_r⟩ := hrounds' (blockAtWork E (E.chain r' p') x) hj_ge_lh hj'
+          have hb_adv_in : ((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj') ∈
+              E.advBlocksIn (th + 1) wlen :=
+            List.mem_flatMap.mpr ⟨((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj').minedRound,
+              mem_vdWindowRounds.mpr ⟨hlo_r, hwlen_end ▸ hhi_r⟩,
               List.mem_filter.mpr ⟨ho_mem, by simp [hadv]⟩⟩
-          have hoff_lt : x - E.workLo ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1) <
-              E.blockWork ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1) :=
-            Nat.sub_lt_left_of_lt_add hlo_j1 hhi_j1
-          refine ⟨Nat.add_sub_of_le hlo_j1,
-            List.mem_flatMap.mpr ⟨(E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1, hb_adv_in, ?_⟩⟩
-          exact List.mem_map.mpr ⟨x - E.workLo ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1),
-            List.mem_range.mpr hoff_lt, rfl⟩
-        have mk_unit_c2
-            (hj2 : blockAtWork E (E.chain (r1 + d) p2) x < (E.chain (r1 + d) p2).length)
-            (hadv : ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2).honest = false) :
-            E.workLo ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2) +
-                (x - E.workLo ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2)) = x ∧
-            ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2,
-                x - E.workLo ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2)) ∈ advUnits := by
-          obtain ⟨_, hlo_j2, hhi_j2⟩ := blockAtWork_spec E (r1 + d) p2 x hx_lt_c2
-          have hj2_ge_lh : lh ≤ blockAtWork E (E.chain (r1 + d) p2) x :=
-            blockAtWork_ge_of_work_ge E (r1 + d) p2 x lh hlh_le_c2 (hW_lh_eq ▸ hx_ge_Wlh) hx_lt_c2
-          obtain ⟨_, _, ho_mem⟩ := E.chain_origin (r1 + d) p2 ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2) (List.getElem_mem _)
-          have ⟨hlo_r, hhi_r⟩ := hc2_rounds (blockAtWork E (E.chain (r1 + d) p2) x) hj2_ge_lh hj2
-          have hhi_w : ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2).minedRound < th + 1 + wlen :=
-            hwlen_end ▸ hhi_r
-          have hb_adv_in : ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2) ∈ E.advBlocksIn (th + 1) wlen :=
-            List.mem_flatMap.mpr ⟨((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2).minedRound,
-              mem_vdWindowRounds.mpr ⟨hlo_r, hhi_w⟩,
-              List.mem_filter.mpr ⟨ho_mem, by simp [hadv]⟩⟩
-          have hoff_lt : x - E.workLo ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2) <
-              E.blockWork ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2) :=
-            Nat.sub_lt_left_of_lt_add hlo_j2 hhi_j2
-          refine ⟨Nat.add_sub_of_le hlo_j2,
-            List.mem_flatMap.mpr ⟨(E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2, hb_adv_in, ?_⟩⟩
-          exact List.mem_map.mpr ⟨x - E.workLo ((E.chain (r1 + d) p2)[blockAtWork E (E.chain (r1 + d) p2) x]'hj2),
-            List.mem_range.mpr hoff_lt, rfl⟩
+          exact ⟨Nat.add_sub_of_le hlo_j,
+            List.mem_flatMap.mpr ⟨(E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj', hb_adv_in,
+              List.mem_map.mpr ⟨x - E.workLo ((E.chain r' p')[blockAtWork E (E.chain r' p') x]'hj'),
+                List.mem_range.mpr (Nat.sub_lt_left_of_lt_add hlo_j hhi_j), rfl⟩⟩⟩
+        have mk_unit_c1 := mk_unit r1 p1 hlh_le_c1 hx_ge_Wlh
+        have mk_unit_c2 := mk_unit (r1 + d) p2 hlh_le_c2 (hW_lh_eq ▸ hx_ge_Wlh) hx_lt_c2 hc2_rounds
         dsimp only [pickAdvUnit]
         if hxl0 : x < cumWork net (((E.chain r1 p1).map (·.header)).take l0) then
           have hx_lt_c1 : x < cumWork net ((E.chain r1 p1).map (·.header)) := by
@@ -1778,7 +1725,7 @@ theorem varDiff_typical_implies_commonPrefix {net : NetParams} (E : VarDiffDelta
           have hj1_lt_l0 : blockAtWork E (E.chain r1 p1) x < l0 :=
             blockAtWork_lt_of_work_lt E r1 p1 x l0 hl0_le_c1 hxl0
           simp only [hxl0, hj1, ↓reduceIte, ↓reduceDIte]
-          exact mk_unit_c1 hx_lt_c1 hj1 (hlh_adv _ hj1_ge_lh hj1_lt_l0)
+          exact mk_unit_c1 hx_lt_c1 hc1_rounds hj1 (hlh_adv _ hj1_ge_lh hj1_lt_l0)
         else
           simp only [hxl0, ↓reduceIte]
           have hx_ge_Wl0 : cumWork net (((E.chain r1 p1).map (·.header)).take l0) ≤ x :=
@@ -1797,7 +1744,7 @@ theorem varDiff_typical_implies_commonPrefix {net : NetParams} (E : VarDiffDelta
             simp only [hr_le_r1, hj1, ↓reduceIte, ↓reduceDIte]
             cases hc1h : ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1).honest
             · simp only [Bool.not_false, ↓reduceIte]
-              exact mk_unit_c1 hx_lt_c1 hj1 hc1h
+              exact mk_unit_c1 hx_lt_c1 hc1_rounds hj1 hc1h
             · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hj2, ↓reduceDIte]
               have ho1 := E.chain_origin r1 p1 ((E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1) (List.getElem_mem _)
               have hc1_eq_cb : (E.chain r1 p1)[blockAtWork E (E.chain r1 p1) x]'hj1 = E.convBlock rStar :=
@@ -1928,17 +1875,8 @@ private theorem validChainFrom_honestAsert_aux :
       refine ⟨⟨hprev, by omega⟩, ?_⟩
       rw [hdiff]
       exact diffMeets_one _
-    · have htail_eq :
-          List.map ((fun d => honestAsertHeader (startIdx + d)) ∘ (· + 1)) (List.range n) =
-            (List.range n).map (fun d => honestAsertHeader ((startIdx + 1) + d)) := by
-        apply List.map_congr_left
-        intro d _
-        dsimp only [Function.comp]
-        congr 1
-        omega
-      rw [htime, htail_eq]
-      have ih := validChainFrom_honestAsert_aux n (startIdx + 1) (by omega)
-      simpa using ih
+    · rw [htime, range_map_comp_succ honestAsertHeader n startIdx]
+      simpa using validChainFrom_honestAsert_aux n (startIdx + 1) (by omega)
 
 private theorem cumWorkFrom_honestAsert_aux :
     ∀ (n startIdx : Nat), startIdx + n < UInt64.size →
@@ -1953,44 +1891,38 @@ private theorem cumWorkFrom_honestAsert_aux :
       honestAsertHeader_time_toNat (by omega)
     have hdiff : asertDiff asertUnitNet.start.toNat asertUnitNet.level.toNat startIdx startIdx = 1 :=
       asertDiff_unit_zero startIdx
-    have htail_eq :
-        List.map ((fun d => honestAsertHeader (startIdx + d)) ∘ (· + 1)) (List.range n) =
-          (List.range n).map (fun d => honestAsertHeader ((startIdx + 1) + d)) := by
-      apply List.map_congr_left
-      intro d _
-      dsimp only [Function.comp]
-      congr 1
-      omega
-    rw [hdiff, htime, htail_eq, cumWorkFrom_honestAsert_aux n (startIdx + 1) (by omega)]
+    rw [hdiff, htime, range_map_comp_succ honestAsertHeader n startIdx,
+        cumWorkFrom_honestAsert_aux n (startIdx + 1) (by omega)]
     omega
 
 private theorem validChain_honestAsert (n : Nat) (hn : n < UInt64.size) :
     validChain asertUnitNet ((List.range n).map honestAsertHeader) = true := by
   have h := validChainFrom_honestAsert_aux n 0 (by omega)
-  have hmap : (List.range n).map (fun d => honestAsertHeader (0 + d)) =
-      (List.range n).map honestAsertHeader := by
-    apply List.map_congr_left
-    intro d _; simp
-  rw [hmap] at h
+  rw [range_map_zero_add honestAsertHeader n] at h
   simpa [validChain, asertUnitNet] using h
 
 private theorem cumWork_honestAsert (n : Nat) (hn : n < UInt64.size) :
     cumWork asertUnitNet ((List.range n).map honestAsertHeader) = n := by
   have h := cumWorkFrom_honestAsert_aux n 0 (by omega)
-  have hmap : (List.range n).map (fun d => honestAsertHeader (0 + d)) =
-      (List.range n).map honestAsertHeader := by
-    apply List.map_congr_left
-    intro d _; simp
-  rw [hmap] at h
+  rw [range_map_zero_add honestAsertHeader n] at h
   simpa [cumWork, asertUnitNet] using h
 
 private def honestAsertBlock (t : Nat) : TreeBlock :=
   ⟨t, t, t, true, honestAsertHeader (t - 1)⟩
 
+@[simp] private theorem honestAsertBlock_headers_map (n : Nat) :
+    ((List.range n).map (fun k => honestAsertBlock (k + 1))).map (·.header) =
+      (List.range n).map honestAsertHeader := by
+  simp [honestAsertBlock]
+
+@[simp] private theorem honestAsertHeader_take_of_le {n m : Nat} (hm : m ≤ n) :
+    ((List.range n).map honestAsertHeader).take m = (List.range m).map honestAsertHeader :=
+  range_map_take_of_le honestAsertHeader hm
+
 /-- Concrete adversary-free (`adv = []`, `delta = 1`), steady-state unit-difficulty
 (`asertUnitNet = ⟨0, 0⟩`, `blockWork = 1`) witness inhabiting `VarDiffDeltaTreeExec asertUnitNet`
 for any finite horizon `horizon < UInt64.size` (up to `2^64 - 1` seconds ≈ 584 billion years),
-discharging axiom consistency over genuine SHA3-256 header linking, monotone `UInt64` timestamps,
+discharging model consistency over genuine SHA3-256 header linking, monotone `UInt64` timestamps,
 `validChain`, and `cumWork`. -/
 def honestAsertLineExec (horizon : Nat) (hhor : horizon < UInt64.size) :
     VarDiffDeltaTreeExec asertUnitNet where
@@ -2006,66 +1938,37 @@ def honestAsertLineExec (horizon : Nat) (hhor : horizon < UInt64.size) :
     · simp only [List.mem_singleton] at hb; subst hb; rfl
     · cases hb
   chain_valid := fun r _ => by
-    have hmap :
-        ((List.range (min (r - 1) horizon)).map (fun k => honestAsertBlock (k + 1))).map (·.header) =
-          (List.range (min (r - 1) horizon)).map honestAsertHeader := by
-      rw [List.map_map]
-      apply List.map_congr_left
-      intro k _
-      rfl
-    rw [hmap]
+    simp only [honestAsertBlock_headers_map]
     exact validChain_honestAsert (min (r - 1) horizon) (Nat.lt_of_le_of_lt (Nat.min_le_right _ _) hhor)
   chain_heights := fun r _ i hi => by simp [honestAsertBlock]
   chain_origin := fun r _ b hb => by
     rcases List.mem_map.mp hb with ⟨k, hk, rfl⟩
     have hkr := List.mem_range.mp hk
     have h1 : 1 ≤ k + 1 := by omega
-    have h2 : k + 1 < r := by omega
     have h3 : k + 1 ≤ horizon := by omega
-    refine ⟨h1, h2, ?_⟩
-    simp [honestAsertBlock, h1, h3]
+    dsimp only [honestAsertBlock]
+    exact ⟨h1, by omega, by simp [h1, h3]⟩
   chain_strict_rounds := fun r _ i hi => by simp [honestAsertBlock]
   tree_ancestry := fun r1 _ r2 _ i h1 h2 _ => by
     simp only [List.length_map, List.length_range] at h1 h2
-    apply List.ext_getElem
-    · simp [List.length_take]; omega
-    · intro m _ _; simp [honestAsertBlock]
+    exact List.ext_getElem (by simp [List.length_take]; omega) (fun _ _ _ => by simp [honestAsertBlock])
   workLo := fun b => b.height - 1
   blockWork := fun _ => 1
   blockWork_pos := fun _ => Nat.le_refl 1
   chain_work_match := fun r _ i hi => by
     simp only [List.length_map, List.length_range] at hi
-    have htake_eq : ∀ m, m ≤ min (r - 1) horizon →
-        (((List.range (min (r - 1) horizon)).map (fun k => honestAsertBlock (k + 1))).map (·.header)).take m =
-          (List.range m).map honestAsertHeader := by
-      intro m hm
-      apply List.ext_getElem
-      · simp [List.length_take]; omega
-      · intro k hk1 hk2
-        simp only [List.length_take, List.length_map, List.length_range] at hk1
-        rw [List.getElem_take, List.getElem_map, List.getElem_map, List.getElem_range,
-            List.getElem_map, List.getElem_range]
-        rfl
-    have hi_le : i ≤ min (r - 1) horizon := by omega
-    have hi1_le : i + 1 ≤ min (r - 1) horizon := by omega
-    dsimp only
-    rw [htake_eq i hi_le, htake_eq (i + 1) hi1_le]
-    have hc1 := cumWork_honestAsert i (by omega)
-    have hc2 := cumWork_honestAsert (i + 1) (by omega)
-    simp [honestAsertBlock, hc1, hc2]
+    simp only [honestAsertBlock_headers_map,
+      honestAsertHeader_take_of_le (n := min (r - 1) horizon) (by omega : i ≤ _),
+      honestAsertHeader_take_of_le (n := min (r - 1) horizon) (by omega : i + 1 ≤ _),
+      cumWork_honestAsert i (by omega), cumWork_honestAsert (i + 1) (by omega)]
+    simp [honestAsertBlock]
   honest_parent := fun t b hb _ => by
     split at hb
     · rename_i ht
       simp only [List.mem_singleton] at hb; subst hb
       have hmin : min (t - 1) horizon = t - 1 := by omega
       refine ⟨ht.1, (), ?_, fun r' _ hmem => ?_⟩
-      · have hmap :
-            ((List.range (min (t - 1) horizon)).map (fun k => honestAsertBlock (k + 1))).map (·.header) =
-              (List.range (t - 1)).map honestAsertHeader := by
-          rw [hmin, List.map_map]
-          apply List.map_congr_left
-          intro k _; rfl
-        rw [hmap, cumWork_honestAsert (t - 1) (by omega)]
+      · simp only [honestAsertBlock_headers_map, hmin, cumWork_honestAsert (t - 1) (by omega)]
         rfl
       · rcases List.mem_map.mp hmem with ⟨k, hk, heq⟩
         have hkr := List.mem_range.mp hk
@@ -2076,34 +1979,20 @@ def honestAsertLineExec (horizon : Nat) (hhor : horizon < UInt64.size) :
         congr 1
         conv => rhs; rw [← List.take_append_drop (t - 1) (List.range (min (r' - 1) horizon))]
         congr 1
-        apply List.ext_getElem (by simp; omega)
-        intro m _ _; simp
+        exact List.ext_getElem (by simp; omega) (fun _ _ _ => by simp)
     · cases hb
   honest_block_work_delivery := fun t b hb _ r' _ hdel => by
     split at hb
     · rename_i ht
       simp only [List.mem_singleton] at hb; subst hb
-      have hmap :
-          ((List.range (min (r' - 1) horizon)).map (fun k => honestAsertBlock (k + 1))).map (·.header) =
-            (List.range (min (r' - 1) horizon)).map honestAsertHeader := by
-        rw [List.map_map]
-        apply List.map_congr_left
-        intro k _; rfl
-      rw [hmap, cumWork_honestAsert (min (r' - 1) horizon) (Nat.lt_of_le_of_lt (Nat.min_le_right _ _) hhor)]
+      simp only [honestAsertBlock_headers_map,
+        cumWork_honestAsert _ (Nat.lt_of_le_of_lt (Nat.min_le_right _ _) hhor)]
       dsimp only [honestAsertBlock]
       omega
     · cases hb
   chain_work_delivery := fun r r' _ _ hdel => by
-    have hmap : ∀ n,
-        ((List.range n).map (fun k => honestAsertBlock (k + 1))).map (·.header) =
-          (List.range n).map honestAsertHeader := by
-      intro n
-      rw [List.map_map]
-      apply List.map_congr_left
-      intro k _; rfl
-    rw [hmap, hmap,
-        cumWork_honestAsert (min (r - 1) horizon) (Nat.lt_of_le_of_lt (Nat.min_le_right _ _) hhor),
-        cumWork_honestAsert (min (r' - 1) horizon) (Nat.lt_of_le_of_lt (Nat.min_le_right _ _) hhor)]
+    simp only [honestAsertBlock_headers_map,
+      cumWork_honestAsert _ (Nat.lt_of_le_of_lt (Nat.min_le_right _ _) hhor)]
     omega
 
 /-- **Adversary-Free Baseline Witness (`honestAsertLineExec_typical`)**:

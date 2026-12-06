@@ -4,7 +4,7 @@
 use kindliad_jit::{
     book_load, val_peel, Book, BookDef, Heap, TypeNode, TypeTag, Val, BODY_TYPE_BIT, HIGH, UNIT,
 };
-use kindliad_sha3::{hash_bit, hash_from, sha3_256, Hash};
+use kindliad_sha3::{hash_bit, hash_from, sha3_256, Hash, SpecMode};
 
 use crate::wire::Sha3Hasher;
 
@@ -34,10 +34,12 @@ pub struct VmTypes {
     pub map: u32,
 }
 
-/// Initialize a fresh `Book` with Genesis (`@0 Hash`, `@1 Data`, `@2 Actn`) and hand-built state
-/// map types (matching `vm.c` `vm_init` verbatim).
+/// Initialize a fresh `Book` with Genesis (`@0 Hash`, `@1 Data`, `@2 Actn`, plus Rollup `@3..@7`
+/// when `book.spec_mode == SpecMode::Rollup`) and hand-built state map types (matching `vm.c` `vm_init`).
 pub fn vm_init(book: &mut Book) -> VmTypes {
-    book_load(book, GENESIS_SOURCE).expect("genesis book_load must succeed");
+    if book.defs.len() < 3 {
+        book_load(book, GENESIS_SOURCE).expect("genesis book_load must succeed");
+    }
     let type_hash = book.defs[0].alias_type;
     let type_data = book.defs[1].alias_type;
     let type_actn = book.defs[2].alias_type;
@@ -90,7 +92,7 @@ fn resolve_own_compound(
     own_range: Option<(u32, u32)>,
     allow_body: bool,
 ) -> Option<TypeNode> {
-    if book.spec_mode == kindliad_sha3::SpecMode::Kindliad {
+    if book.spec_mode.is_kindliad_semantics() {
         if !is_type_in_scope(t, own_range, allow_body) {
             return None;
         }
@@ -226,11 +228,8 @@ pub fn def_init(
 
 /// Check whether `stat` is a valid Tx body state type `⊤ | K` (`exec.c` `type_body`).
 pub fn type_body(book: &Book, mut stat: u32, body_types: &[TypeNode]) -> bool {
-    if book.spec_mode == kindliad_sha3::SpecMode::Kindliad {
+    if book.spec_mode.is_kindliad_semantics() {
         for _ in 0..16 {
-            if (stat & BODY_TYPE_BIT) == 0 {
-                break;
-            }
             let u = book.get_type(stat, body_types).unroll;
             if u != 0 {
                 stat = u;
@@ -244,11 +243,8 @@ pub fn type_body(book: &Book, mut stat: u32, body_types: &[TypeNode]) -> bool {
         return false;
     }
     let mut sa = s.a;
-    if book.spec_mode == kindliad_sha3::SpecMode::Kindliad {
+    if book.spec_mode.is_kindliad_semantics() {
         for _ in 0..16 {
-            if (sa & BODY_TYPE_BIT) == 0 {
-                break;
-            }
             let u = book.get_type(sa, body_types).unroll;
             if u != 0 {
                 sa = u;
@@ -360,7 +356,35 @@ pub fn val_see_entry(heap: &Heap, _book: &Book, _vt: &VmTypes, mut v: Val) -> En
     }
 }
 
-// ---- LSB-bit crit-bit state map (`state.c`) ----
+// ---- Domain-separated HashedTrie slotKey (`Kindliad/State/HashedTrie.lean`) ----
+
+/// 2-byte domain-separation prefix `"KT"` (`[0x4B, 0x54]`) for 34-byte `HashedTrie` slot keys
+/// (`Kindliad/State/HashedTrie.lean` `slotKeyPreimage`).
+pub const SLOT_KEY_DOMAIN_TAG: [u8; 2] = [0x4B, 0x54];
+
+/// Domain-separated hashed crit-bit trie key `sha3_256([0x4B, 0x54] || addr)` (`34` B, single
+/// Keccak-f[1600] block), matching `Kindliad/State/HashedTrie.lean` `slotKey` byte-for-byte.
+#[inline]
+pub fn slot_key(addr: Hash) -> Hash {
+    let mut buf = [0u8; 34];
+    buf[0] = SLOT_KEY_DOMAIN_TAG[0];
+    buf[1] = SLOT_KEY_DOMAIN_TAG[1];
+    buf[2..34].copy_from_slice(&addr);
+    sha3_256(&buf)
+}
+
+/// Active crit-bit trie key for `addr` under `mode`: raw `addr` in `Kindliad`/`KindeliaC` and
+/// [`slot_key`] in `SpecMode::Rollup`.
+#[inline]
+pub fn trie_slot_key(mode: SpecMode, addr: Hash) -> Hash {
+    if mode.is_rollup() {
+        slot_key(addr)
+    } else {
+        addr
+    }
+}
+
+// ---- LSB-bit crit-bit state map (`state.c` / `HashedTrie.lean`) ----
 
 pub fn map_none(_heap: &mut Heap, _book: &Book, _vt: &VmTypes) -> Val {
     2
@@ -379,15 +403,16 @@ fn map_node(heap: &mut Heap, _book: &Book, _vt: &VmTypes, bit: u64, zero: Val, o
     (p & HIGH) | 7
 }
 
-fn map_near(heap: &Heap, _book: &Book, _vt: &VmTypes, mut map: Val, addr: Hash, met: &mut u64) -> Val {
+fn map_near(heap: &Heap, book: &Book, _vt: &VmTypes, mut map: Val, addr: Hash, met: &mut u64) -> Val {
     if peel_map_side(&mut map) == 0 {
         return 0;
     }
+    let nav_key = trie_slot_key(book.spec_mode, addr);
     while peel_map_side(&mut map) != 0 {
         let (bit, sides) = heap.val_open(map);
         *met += 1;
         let (zero, one) = heap.val_open(sides);
-        map = if hash_bit(addr, bit as usize) != 0 {
+        map = if hash_bit(nav_key, bit as usize) != 0 {
             one
         } else {
             zero
@@ -433,6 +458,7 @@ pub fn state_set(
         *root = map_leaf(heap, book, vt, av, bv);
         return 0;
     }
+    let nav_key = trie_slot_key(book.spec_mode, addr);
     let mut path = [MapFrame {
         whole: 0,
         bit: 0,
@@ -450,7 +476,7 @@ pub fn state_set(
             one,
         };
         depth += 1;
-        whole = if hash_bit(addr, bit as usize) != 0 {
+        whole = if hash_bit(nav_key, bit as usize) != 0 {
             one
         } else {
             zero
@@ -460,7 +486,12 @@ pub fn state_set(
     }
     let (at_v, near_old) = heap.val_open(cur);
     let at = val_see_hash(heap, at_v);
-    let split = first_diff_bit(at, addr);
+    let split = if at == addr {
+        256
+    } else {
+        let at_nav = trie_slot_key(book.spec_mode, at);
+        first_diff_bit(at_nav, nav_key)
+    };
     let mut split_idx = 0usize;
     while split_idx < depth && path[split_idx].bit < split as u64 {
         split_idx += 1;
@@ -479,7 +510,7 @@ pub fn state_set(
         } else {
             path[split_idx].whole
         };
-        let node = if hash_bit(addr, split as usize) != 0 {
+        let node = if hash_bit(nav_key, split as usize) != 0 {
             map_node(heap, book, vt, split as u64, whole_sub, leaf)
         } else {
             map_node(heap, book, vt, split as u64, leaf, whole_sub)
@@ -488,7 +519,7 @@ pub fn state_set(
     };
     for i in (0..split_idx).rev() {
         let f = path[i];
-        child = if hash_bit(addr, f.bit as usize) != 0 {
+        child = if hash_bit(nav_key, f.bit as usize) != 0 {
             map_node(heap, book, vt, f.bit, f.zero, child)
         } else {
             map_node(heap, book, vt, f.bit, child, f.one)
@@ -646,6 +677,192 @@ pub fn encode_entry(heap: &Heap, book: &Book, entry: Entry) -> Vec<u8> {
     }
 }
 
+/// Collect all `(addr, Entry)` leaves stored in crit-bit `root` in deterministic left-to-right order
+/// using an explicit stack (zero host-stack recursion).
+pub fn collect_state_entries(heap: &Heap, book: &Book, vt: &VmTypes, root: Val) -> Vec<(Hash, Entry)> {
+    let mut out = Vec::new();
+    let mut cur = root;
+    if peel_map_side(&mut cur) == 0 {
+        return out;
+    }
+    let mut stack = vec![root];
+    while let Some(mut node) = stack.pop() {
+        if peel_map_side(&mut node) == 0 {
+            continue;
+        }
+        if peel_map_side(&mut node) == 0 {
+            let (at_v, body_v) = heap.val_open(node);
+            let addr = val_see_hash(heap, at_v);
+            let entry = val_see_entry(heap, book, vt, body_v);
+            out.push((addr, entry));
+        } else {
+            let (_bit, sides) = heap.val_open(node);
+            let (zero, one) = heap.val_open(sides);
+            stack.push(one);
+            stack.push(zero);
+        }
+    }
+    out
+}
+
+/// Inverse of [`encode_nat`].
+pub fn decode_nat(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut acc = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = *bytes.get(*pos)?;
+        *pos += 1;
+        if b == 0 {
+            return Some(acc);
+        }
+        if (b & 0x80) == 0 || shift >= 64 {
+            return None;
+        }
+        let digit = (b & 0x7f) as u64;
+        if shift == 63 && digit > 1 {
+            return None;
+        }
+        acc |= digit << shift;
+        shift += 7;
+    }
+}
+
+/// Iterative inverse of [`encode_val`] allocating into `heap`'s run arena (without calling
+/// `val_keep` / `heap_back`, so caller can batch-keep an entire state trie atomically).
+pub fn decode_val_run(
+    heap: &mut Heap,
+    book: &Book,
+    ty: u32,
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<Val> {
+    enum Step {
+        Parse(u32),
+        WrapSign { arm_ty: u32, side: u32 },
+        MakePair,
+    }
+    let mut todo = vec![Step::Parse(ty)];
+    let mut vals: Vec<Val> = Vec::new();
+    while let Some(step) = todo.pop() {
+        match step {
+            Step::Parse(cur_ty) => {
+                let t = book.get_type(cur_ty, &[]);
+                let tag = *bytes.get(*pos)?;
+                *pos += 1;
+                match t.tag {
+                    TypeTag::Top => {
+                        if tag != 0 {
+                            return None;
+                        }
+                        vals.push(UNIT);
+                    }
+                    TypeTag::U64 => {
+                        if tag != 1 {
+                            return None;
+                        }
+                        let end = pos.checked_add(8).filter(|&e| e <= bytes.len())?;
+                        let w = u64::from_le_bytes(bytes[*pos..end].try_into().ok()?);
+                        *pos = end;
+                        vals.push(w);
+                    }
+                    TypeTag::Sum => {
+                        let side = match tag {
+                            2 => 0u32,
+                            3 => 1u32,
+                            _ => return None,
+                        };
+                        let arm_ty = if side != 0 { t.b } else { t.a };
+                        todo.push(Step::WrapSign { arm_ty, side });
+                        todo.push(Step::Parse(arm_ty));
+                    }
+                    TypeTag::And => {
+                        if tag != 4 {
+                            return None;
+                        }
+                        todo.push(Step::MakePair);
+                        todo.push(Step::Parse(t.b));
+                        todo.push(Step::Parse(t.a));
+                    }
+                    TypeTag::Nil | TypeTag::Bot => {
+                        return None;
+                    }
+                }
+            }
+            Step::WrapSign { arm_ty, side } => {
+                let inner = vals.pop()?;
+                vals.push(heap.val_sign(inner, arm_ty, side, book, &[]));
+            }
+            Step::MakePair => {
+                let b_val = vals.pop()?;
+                let a_val = vals.pop()?;
+                vals.push(heap.val_pair(a_val, b_val));
+            }
+        }
+    }
+    if vals.len() != 1 {
+        return None;
+    }
+    vals.pop()
+}
+
+/// Iterative inverse of [`encode_val`] promoting the decoded value directly to `kept`.
+pub fn decode_kept_val(
+    heap: &mut Heap,
+    book: &Book,
+    ty: u32,
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<Val> {
+    let Some(mut v) = decode_val_run(heap, book, ty, bytes, pos) else {
+        heap.heap_back();
+        return None;
+    };
+    heap.val_keep(&mut v, ty, book, &[]);
+    Some(v)
+}
+
+/// Inverse of [`encode_entry`] (allocates any `Cont.stat` on `heap`'s run arena so the caller can
+/// insert into `root` and call `val_keep(&mut root, vt.map, ...)` without clobbering unkept cells).
+pub fn decode_entry_exact(heap: &mut Heap, book: &Book, bytes: &[u8]) -> Option<Entry> {
+    let mut pos = 0usize;
+    let kind = *bytes.get(pos)?;
+    pos += 1;
+    let out = match kind {
+        0 => {
+            if bytes.len() != 41 {
+                return None;
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes[1..33]);
+            let coin = u64::from_le_bytes(bytes[33..41].try_into().ok()?);
+            pos = 41;
+            Entry::User { key, coin }
+        }
+        1 => {
+            let end_coin = pos.checked_add(8).filter(|&e| e <= bytes.len())?;
+            let coin = u64::from_le_bytes(bytes[pos..end_coin].try_into().ok()?);
+            pos = end_coin;
+            let main = decode_nat(bytes, &mut pos)?;
+            let main_usize = usize::try_from(main).ok()?;
+            if main_usize >= book.defs.len() || book.defs[main_usize].alias_type != 0 {
+                return None;
+            }
+            let stat_ty = book.type_stat(main);
+            if stat_ty == 0 {
+                return None;
+            }
+            let stat = decode_val_run(heap, book, stat_ty, bytes, &mut pos)?;
+            Entry::Cont { coin, main, stat }
+        }
+        _ => return None,
+    };
+    if pos == bytes.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Zero-allocation SHA3-256 leaf entry digest for `Entry::User`.
 #[inline]
 pub fn entry_digest_user(key: Hash, coin: u64) -> Hash {
@@ -671,6 +888,63 @@ pub fn entry_digest_scratch(
         Entry::Busy | Entry::None => sha3_256(&[2u8]),
         Entry::Cont { coin, main, stat } => {
             buf.clear();
+            buf.push(1);
+            buf.extend_from_slice(&coin.to_le_bytes());
+            encode_nat(main, buf);
+            let stat_ty = book.type_stat(main);
+            encode_val_with_scratch(heap, book, &[], stat, stat_ty, buf, stack);
+            sha3_256(buf)
+        }
+    }
+}
+
+/// Zero-allocation SHA3-256 leaf entry digest for `Entry::User` in `SpecMode::Rollup`
+/// (`HashedTrie.lean:726-727`: `sha3_256(raw_addr(32) || 0x00 || key(32) || coin(8 LE))`, 73B < 136).
+#[inline]
+pub fn hashed_entry_digest_user(addr: Hash, key: Hash, coin: u64) -> Hash {
+    let mut b = [0u8; 73];
+    b[0..32].copy_from_slice(&addr);
+    b[32] = 0;
+    b[33..65].copy_from_slice(&key);
+    b[65..73].copy_from_slice(&coin.to_le_bytes());
+    sha3_256(&b)
+}
+
+/// Mode-aware zero-allocation `Entry::User` leaf value digest.
+#[inline]
+pub fn entry_digest_user_for_mode(mode: SpecMode, addr: Hash, key: Hash, coin: u64) -> Hash {
+    if mode.is_rollup() {
+        hashed_entry_digest_user(addr, key, coin)
+    } else {
+        entry_digest_user(key, coin)
+    }
+}
+
+/// Mode-aware scratch-reusing leaf value digest (`encodeEntry` in V1; `raw_addr || encodeEntry` in
+/// `SpecMode::Rollup`, matching `Kindliad/State/HashedTrie.lean:726-741` byte-for-byte).
+#[inline]
+pub fn entry_digest_scratch_for_mode(
+    heap: &Heap,
+    book: &Book,
+    addr: Hash,
+    entry: Entry,
+    buf: &mut Vec<u8>,
+    stack: &mut Vec<(Val, u32)>,
+) -> Hash {
+    if !book.spec_mode.is_rollup() {
+        return entry_digest_scratch(heap, book, entry, buf, stack);
+    }
+    match entry {
+        Entry::User { key, coin } => hashed_entry_digest_user(addr, key, coin),
+        Entry::Busy | Entry::None => {
+            let mut b = [0u8; 33];
+            b[0..32].copy_from_slice(&addr);
+            b[32] = 2;
+            sha3_256(&b)
+        }
+        Entry::Cont { coin, main, stat } => {
+            buf.clear();
+            buf.extend_from_slice(&addr);
             buf.push(1);
             buf.extend_from_slice(&coin.to_le_bytes());
             encode_nat(main, buf);
@@ -908,7 +1182,29 @@ impl MerkleArena {
         child
     }
 
-    /// `O(log N)` persistent COW helper encoding `entry` with reusable scratch buffers and upserting `addr`.
+    /// Count internal branch nodes traversed when looking up `key` in `root`.
+    pub fn walk_depth(&self, root: u32, key: Hash) -> u64 {
+        let mut cur = root;
+        let mut depth = 0u64;
+        loop {
+            match self.nodes[cur as usize] {
+                MNode::Empty | MNode::Leaf { .. } => return depth,
+                MNode::Branch {
+                    bit, left, right, ..
+                } => {
+                    depth += 1;
+                    cur = if hash_bit(key, bit as usize) != 0 {
+                        right
+                    } else {
+                        left
+                    };
+                }
+            }
+        }
+    }
+
+    /// `O(log N)` persistent COW helper encoding `entry` with reusable scratch buffers and upserting `addr`
+    /// (keyed by raw `addr` in V1 and `slot_key(addr)` with `HashedTrie.lean` leaf encoding in `SpecMode::Rollup`).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_entry(
@@ -921,8 +1217,9 @@ impl MerkleArena {
         buf: &mut Vec<u8>,
         stack: &mut Vec<(Val, u32)>,
     ) -> u32 {
-        let vdig = entry_digest_scratch(heap, book, entry, buf, stack);
-        self.upsert(root, addr, vdig)
+        let key = trie_slot_key(book.spec_mode, addr);
+        let vdig = entry_digest_scratch_for_mode(heap, book, addr, entry, buf, stack);
+        self.upsert(root, key, vdig)
     }
 
     /// `O(log N)` persistent COW leaf removal (collapses parent `Branch` to surviving sibling, or
@@ -1093,8 +1390,9 @@ pub fn state_root(heap: &Heap, book: &Book, vt: &VmTypes, mut map: Val) -> Hash 
         let (av, bv) = heap.val_open(map);
         let addr = val_see_hash(heap, av);
         let entry = val_see_entry(heap, book, vt, bv);
-        let vdig = entry_digest_scratch(heap, book, entry, &mut buf, &mut val_stack);
-        return trie_leaf_hash(addr, vdig);
+        let key = trie_slot_key(book.spec_mode, addr);
+        let vdig = entry_digest_scratch_for_mode(heap, book, addr, entry, &mut buf, &mut val_stack);
+        return trie_leaf_hash(key, vdig);
     }
     let (bit0, sides0) = heap.val_open(map);
     let (zero0, one0) = heap.val_open(sides0);
@@ -1112,8 +1410,16 @@ pub fn state_root(heap: &Heap, book: &Book, vt: &VmTypes, mut map: Val) -> Hash 
                     let (av, bv) = heap.val_open(cur);
                     let addr = val_see_hash(heap, av);
                     let entry = val_see_entry(heap, book, vt, bv);
-                    let vdig = entry_digest_scratch(heap, book, entry, &mut buf, &mut val_stack);
-                    hashes.push(trie_leaf_hash(addr, vdig));
+                    let key = trie_slot_key(book.spec_mode, addr);
+                    let vdig = entry_digest_scratch_for_mode(
+                        heap,
+                        book,
+                        addr,
+                        entry,
+                        &mut buf,
+                        &mut val_stack,
+                    );
+                    hashes.push(trie_leaf_hash(key, vdig));
                 } else {
                     let (bit, sides) = heap.val_open(cur);
                     let (zero, one) = heap.val_open(sides);

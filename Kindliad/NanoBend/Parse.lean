@@ -1298,17 +1298,26 @@ private def rawTransferMainFnLimbs (l0 l1 l2 l3 sendAmt : UInt64) : RawFn :=
         (.inj false (.tup (.inj true .one) (.inj false .one)))))))
   )
 
--- Deterministic 1-step `rfl` & `@ref` reduction lemmas for `mkTransferSource`:
-private theorem takeBytes_44_41 (r : List UInt8) : takeBytes (44 :: r) [41] = none := rfl
-private theorem takeBytes_44_44 (r : List UInt8) : takeBytes (44 :: r) [44] = some r := rfl
-private theorem takeBytes_124_124 (r : List UInt8) : takeBytes (124 :: r) [124] = some r := rfl
-private theorem takeBytes_226_124 (r : List UInt8) : takeBytes (226 :: r) [124] = none := rfl
-private theorem takeBytes_61_124 (r : List UInt8) : takeBytes (61 :: r) [124] = none := rfl
+-- Parameterized head-token parser step combinators & `step_parser` tactic:
+local macro "step_parser " "[" lems:Lean.Parser.Tactic.rwRule,* "]" : tactic =>
+  `(tactic| (rw [$[$lems],*]; try dsimp only [bind, Option.bind]))
+
+private theorem takeBytes_cons_self (b : UInt8) (r : List UInt8)
+    (hws : isWsByte b = false := by rfl) (h47 : (b == 47) = false := by rfl) :
+    takeBytes (b :: r) [b] = some r := by
+  simp only [takeBytes, skip, hws, h47, stripBytes, Bool.cond_false, beq_self_eq_true, Bool.cond_true]
+
+private theorem takeBytes_cons_ne (b p : UInt8) (r : List UInt8)
+    (hws : isWsByte b = false := by rfl) (h47 : (b == 47) = false := by rfl)
+    (hbp : (b == p) = false := by rfl) :
+    takeBytes (b :: r) [p] = none := by
+  simp only [takeBytes, skip, hws, h47, stripBytes, hbp, Bool.cond_false]
 
 private theorem parseTypeAtom_bookRef (fuel : Nat) {b : State.Book}
     (st : ParseState) (d c : UInt8) (rest : List UInt8) (idx : Nat)
-    (hd : isAsciiDigit d = true) (hc : isAsciiDigit c = false)
-    (href : idx = d.toNat - 48) (hlt : idx < b.entries.size)
+    (hd : isAsciiDigit d = true := by rfl)
+    (hc : isAsciiDigit c = false := by rfl)
+    (href : idx = d.toNat - 48 := by rfl) (hlt : idx < b.entries.size)
     (hdesc : (bookDescsOf b)[idx]? = some { ty? := some (.ref idx), fnConst? := none }) :
     parseTypeAtom (fuel + 1) (bookDescsOf b) st (64 :: d :: c :: rest) =
       some (.ref idx, st, c :: rest) := by
@@ -1323,63 +1332,61 @@ private theorem parseTypeAtom_bookRef (fuel : Nat) {b : State.Book}
   dsimp only [bind, Option.bind]
   rw [hdesc]
 
-private theorem parseTypeAnd_bookRef_and (fuel : Nat) {b : State.Book}
-    (st : ParseState) (d : UInt8) (rest : List UInt8) (idx : Nat)
-    (hd : isAsciiDigit d = true) (href : idx = d.toNat - 48) (hlt : idx < b.entries.size)
-    (hdesc : (bookDescsOf b)[idx]? = some { ty? := some (.ref idx), fnConst? := none }) :
-    parseTypeAnd (fuel + 2) (bookDescsOf b) st (64 :: d :: 38 :: rest) =
-      (do
-        let (rhs, st3, s3) ←
-          parseTypeAnd (fuel + 1) (bookDescsOf b) { st with typeMarks := st.typeMarks + 1 } rest
-        some (.and (.ref idx) rhs, st3, s3)) := by
-  rw [parseTypeAnd, parseTypeAtom_bookRef fuel st d 38 rest idx hd rfl href hlt hdesc]
-  rfl
-
-private theorem parseTypeAnd_bookRef_226 (fuel : Nat) {b : State.Book}
-    (st : ParseState) (d : UInt8) (rest : List UInt8) (idx : Nat)
-    (hd : isAsciiDigit d = true) (href : idx = d.toNat - 48) (hlt : idx < b.entries.size)
-    (hdesc : (bookDescsOf b)[idx]? = some { ty? := some (.ref idx), fnConst? := none }) :
-    parseTypeAnd (fuel + 2) (bookDescsOf b) st (64 :: d :: 226 :: rest) =
-      some (.ref idx, st, 226 :: rest) := by
-  rw [parseTypeAnd, parseTypeAtom_bookRef fuel st d 226 rest idx hd rfl href hlt hdesc]
-  rfl
-
-private theorem parseTypeAnd_bookRef_124 (fuel : Nat) {b : State.Book}
-    (st : ParseState) (d : UInt8) (rest : List UInt8) (idx : Nat)
-    (hd : isAsciiDigit d = true) (href : idx = d.toNat - 48) (hlt : idx < b.entries.size)
-    (hdesc : (bookDescsOf b)[idx]? = some { ty? := some (.ref idx), fnConst? := none }) :
-    parseTypeAnd (fuel + 2) (bookDescsOf b) st (64 :: d :: 124 :: rest) =
-      some (.ref idx, st, 124 :: rest) := by
-  rw [parseTypeAnd, parseTypeAtom_bookRef fuel st d 124 rest idx hd rfl href hlt hdesc]
-  rfl
-
-private theorem parseTypeAnd_S_and (f : Nat) (bd : Array BookEntryDesc) (tbl : TyTable)
-    (tm : Nat) (tyS : Ty) (funs : Array LocalFunSlot) (deps : List Nat) (r : List UInt8) :
-    parseTypeAnd (f + 2) bd
+private theorem parseTypeAtom_S (c : UInt8) {f : Nat} {bd : Array BookEntryDesc}
+    {tbl : TyTable} {tm : Nat} {tyS : Ty} {funs : Array LocalFunSlot} {deps : List Nat}
+    {r : List UInt8} (hc : (c == 38 || c == 61) = true := by rfl) :
+    parseTypeAtom (f + 1) bd
       { tbl := tbl, typeMarks := tm, aliases := [("S", tyS)], funs := funs, bookDeps := deps }
-      (83 :: 38 :: r) =
-      (do
-        let (rhs, st3, s3) ← parseTypeAnd (f + 1) bd
-          { tbl := tbl, typeMarks := tm + 1, aliases := [("S", tyS)], funs := funs, bookDeps := deps } r
-        some (.and tyS rhs, st3, s3)) := rfl
+      (83 :: c :: r) =
+    some (tyS, { tbl := tbl, typeMarks := tm, aliases := [("S", tyS)], funs := funs, bookDeps := deps },
+          c :: r) := by
+  rcases Bool.or_eq_true_iff.mp hc with h | h <;> have := eq_of_beq h <;> subst this <;> rfl
 
-private theorem parseTypeAnd_S_61 (f : Nat) (bd : Array BookEntryDesc) (tbl : TyTable)
-    (tm : Nat) (tyS : Ty) (funs : Array LocalFunSlot) (deps : List Nat) (r : List UInt8) :
-    parseTypeAnd (f + 2) bd
+private theorem parseTypeAtom_U64 (c : UInt8) {f : Nat} {bd : Array BookEntryDesc}
+    {tbl : TyTable} {tm : Nat} {tyS : Ty} {funs : Array LocalFunSlot} {deps : List Nat}
+    {r : List UInt8} (hc : (c == 38 || c == 124 || c == 61) = true := by rfl) :
+    parseTypeAtom (f + 1) bd
       { tbl := tbl, typeMarks := tm, aliases := [("S", tyS)], funs := funs, bookDeps := deps }
-      (83 :: 61 :: r) =
-      some (tyS, { tbl := tbl, typeMarks := tm, aliases := [("S", tyS)], funs := funs, bookDeps := deps },
-            61 :: r) := rfl
+      (85 :: 54 :: 52 :: c :: r) =
+    some (.u64, { tbl := tbl, typeMarks := tm, aliases := [("S", tyS)], funs := funs, bookDeps := deps },
+          c :: r) := by
+  rcases Bool.or_eq_true_iff.mp hc with h12 | h3
+  · rcases Bool.or_eq_true_iff.mp h12 with h | h <;> have := eq_of_beq h <;> subst this <;> rfl
+  · have := eq_of_beq h3; subst this; rfl
 
-private theorem parseTypeAnd_U64_and (f : Nat) (bd : Array BookEntryDesc) (tbl : TyTable)
-    (tm : Nat) (tyS : Ty) (funs : Array LocalFunSlot) (deps : List Nat) (r : List UInt8) :
-    parseTypeAnd (f + 2) bd
-      { tbl := tbl, typeMarks := tm, aliases := [("S", tyS)], funs := funs, bookDeps := deps }
-      (85 :: 54 :: 52 :: 38 :: r) =
+private theorem parseTypeAnd_and_of_atom {fuel : Nat} {bd : Array BookEntryDesc}
+    {st st1 : ParseState} {b0 : UInt8} {r rest : List UInt8} {a : Ty}
+    (hatom : parseTypeAtom fuel bd st (b0 :: r) = some (a, st1, 38 :: rest)) :
+    parseTypeAnd (fuel + 1) bd st (b0 :: r) =
       (do
-        let (rhs, st3, s3) ← parseTypeAnd (f + 1) bd
-          { tbl := tbl, typeMarks := tm + 1, aliases := [("S", tyS)], funs := funs, bookDeps := deps } r
-        some (.and .u64 rhs, st3, s3)) := rfl
+        let (rhs, st3, s3) ← parseTypeAnd fuel bd { st1 with typeMarks := st1.typeMarks + 1 } rest
+        some (.and a rhs, st3, s3)) := by
+  rw [parseTypeAnd, hatom]; rfl
+
+private theorem parseTypeAnd_end_of_atom {fuel : Nat} {bd : Array BookEntryDesc}
+    {st st1 : ParseState} {b0 c : UInt8} {r rest : List UInt8} {a : Ty}
+    (hatom : parseTypeAtom fuel bd st (b0 :: r) = some (a, st1, c :: rest))
+    (hws : isWsByte c = false := by rfl) (h47 : (c == 47) = false := by rfl)
+    (h38 : (c == 38) = false := by rfl) :
+    parseTypeAnd (fuel + 1) bd st (b0 :: r) = some (a, st1, c :: rest) := by
+  rw [parseTypeAnd, hatom]
+  dsimp only [bind, Option.bind]
+  rw [takeBytes_cons_ne c 38 rest hws h47 h38]
+
+private theorem parseExpTup_comma_of_exp {fuel : Nat} {bd : Array BookEntryDesc}
+    {vars : List String} {st st1 : ParseState} {b0 : UInt8} {r rest : List UInt8} {a : RawExp}
+    (hexp : parseExp fuel bd vars st (b0 :: r) = some (a, st1, 44 :: rest)) :
+    parseExpTup (fuel + 1) bd vars st (b0 :: r) =
+      (do
+        let (b, st2, s3) ← parseExpTup fuel bd vars st1 rest
+        some (.tup a b, st2, s3)) := by
+  rw [parseExpTup, hexp]; rfl
+
+private theorem parseExpTup_close_of_exp {fuel : Nat} {bd : Array BookEntryDesc}
+    {vars : List String} {st st1 : ParseState} {b0 : UInt8} {r rest : List UInt8} {a : RawExp}
+    (hexp : parseExp fuel bd vars st (b0 :: r) = some (a, st1, 41 :: rest)) :
+    parseExpTup (fuel + 1) bd vars st (b0 :: r) = some (a, st1, rest) := by
+  rw [parseExpTup, hexp]; rfl
 
 private theorem parseExpTup_hexComma (fuel : Nat) (bd : Array BookEntryDesc)
     (vars : List String) (st : ParseState) (u : UInt64) (rest : List UInt8) :
@@ -1387,70 +1394,28 @@ private theorem parseExpTup_hexComma (fuel : Nat) (bd : Array BookEntryDesc)
       (do
         let (b, st2, s3) ← parseExpTup (fuel + 1) bd vars st rest
         some (.tup (.num u) b, st2, s3)) := by
-  have hc : ∃ t, u64HexBytes u ++ 44 :: rest = 48 :: t := ⟨_, rfl⟩
-  rcases hc with ⟨t, ht⟩
-  rw [ht, parseExpTup, ← ht, parseExp_hexAt fuel bd vars st u 44 rfl rest]
-  rfl
+  rcases (⟨_, rfl⟩ : ∃ t, u64HexBytes u ++ 44 :: rest = 48 :: t) with ⟨t, ht⟩
+  rw [ht]; exact parseExpTup_comma_of_exp (ht ▸ parseExp_hexAt fuel bd vars st u 44 rfl rest)
 
 private theorem parseExpTup_hexClose (fuel : Nat) (bd : Array BookEntryDesc)
     (vars : List String) (st : ParseState) (u : UInt64) (rest : List UInt8) :
     parseExpTup (fuel + 2) bd vars st (u64HexBytes u ++ 41 :: rest) =
       some (.num u, st, rest) := by
-  have hc : ∃ t, u64HexBytes u ++ 41 :: rest = 48 :: t := ⟨_, rfl⟩
-  rcases hc with ⟨t, ht⟩
-  rw [ht, parseExpTup, ← ht, parseExp_hexAt fuel bd vars st u 41 rfl rest]
-  rfl
+  rcases (⟨_, rfl⟩ : ∃ t, u64HexBytes u ++ 41 :: rest = 48 :: t) with ⟨t, ht⟩
+  rw [ht]; exact parseExpTup_close_of_exp (ht ▸ parseExp_hexAt fuel bd vars st u 41 rfl rest)
 
-private theorem parseTree_get (f : Nat) (bd : Array BookEntryDesc) (vs : List String)
-    (st : ParseState) (r : List UInt8) :
-    parseTree (f + 1) bd vs st (206 :: 187 :: 33 :: r) =
-      (do let (body, st1, s2) ← parseTree f bd vs st r; some (.get body, st1, s2)) := rfl
+private theorem parseTree_lam_never (ch : UInt8) (nm : String) (vs : List String)
+    {f : Nat} {bd : Array BookEntryDesc} {st : ParseState} {r : List UInt8}
+    (h : (ch = 117 ∧ nm = "u" ∧ vs = []) ∨ (ch = 114 ∧ nm = "r" ∧ vs = ["u"])) :
+    parseTree (f + 1) bd vs st (206 :: 187 :: 45 :: ch :: 46 :: r) =
+      (do let (body, st1, s4) ← parseTree f bd (nm :: vs) st r; some (.lam .never body, st1, s4)) := by
+  rcases h with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ <;> rfl
 
-private theorem parseTree_mat (f : Nat) (bd : Array BookEntryDesc) (vs : List String)
-    (st : ParseState) (r : List UInt8) :
-    parseTree (f + 1) bd vs st (206 :: 187 :: 123 :: r) =
-      (do
-        let (neg?, st1, s2) ← parseArm f bd vs st r [45, 58]
-        let (pos?, st2, s3) ← parseArm f bd vs st1 s2 [43, 58]
-        let s4 ← takeBytes s3 [125]
-        bif neg?.isNone && pos?.isNone then none else some (.mat neg? pos?, st2, s4)) := rfl
-
-private theorem parseArm_neg (f : Nat) (bd : Array BookEntryDesc) (vs : List String)
-    (st : ParseState) (r : List UInt8) :
-    parseArm (f + 1) bd vs st (45 :: 58 :: r) [45, 58] =
-      (do
-        let (body, st1, s2) ← parseTree f bd vs st r
-        if let some s3 := takeBytes s2 [59] then
-          some (some body, st1, s3)
-        else
-          match skip s2 with
-          | 125 :: rest => some (some body, st1, 125 :: rest)
-          | _ => none) := rfl
-
-private theorem parseTree_lamNever_u (f : Nat) (bd : Array BookEntryDesc)
-    (st : ParseState) (r : List UInt8) :
-    parseTree (f + 1) bd [] st (206 :: 187 :: 45 :: 117 :: 46 :: r) =
-      (do let (body, st1, s4) ← parseTree f bd ["u"] st r; some (.lam .never body, st1, s4)) := rfl
-
-private theorem parseTree_lamNever_r (f : Nat) (bd : Array BookEntryDesc)
-    (st : ParseState) (r : List UInt8) :
-    parseTree (f + 1) bd ["u"] st (206 :: 187 :: 45 :: 114 :: 46 :: r) =
-      (do let (body, st1, s4) ← parseTree f bd ["r", "u"] st r; some (.lam .never body, st1, s4)) := rfl
-
-private theorem parseTree_bodyPos (f : Nat) (bd : Array BookEntryDesc) (vs : List String)
-    (st : ParseState) (r : List UInt8) :
-    parseTree (f + 1) bd vs st (43 :: r) =
-      (do let (e, st1, s1) ← parseExp f bd vs st (43 :: r); some (.body e, st1, s1)) := rfl
-
-private theorem parseExp_pos (f : Nat) (bd : Array BookEntryDesc) (vs : List String)
-    (st : ParseState) (r : List UInt8) :
-    parseExp (f + 1) bd vs st (43 :: r) =
-      (do let (sub, st1, s1) ← parseExp f bd vs st r; some (.inj true sub, st1, s1)) := rfl
-
-private theorem parseExp_neg (f : Nat) (bd : Array BookEntryDesc) (vs : List String)
-    (st : ParseState) (r : List UInt8) :
-    parseExp (f + 1) bd vs st (45 :: r) =
-      (do let (sub, st1, s1) ← parseExp f bd vs st r; some (.inj false sub, st1, s1)) := rfl
+private theorem parseExp_inj (c : UInt8) {f : Nat} {bd : Array BookEntryDesc} {vs : List String}
+    {st : ParseState} {r : List UInt8} (hc : (c == 43 || c == 45) = true := by rfl) :
+    parseExp (f + 1) bd vs st (c :: r) =
+      (do let (sub, st1, s1) ← parseExp f bd vs st r; some (.inj (c == 43) sub, st1, s1)) := by
+  rcases Bool.or_eq_true_iff.mp hc with h | h <;> have := eq_of_beq h <;> subst this <;> rfl
 
 private theorem parseExp_paren (f : Nat) (bd : Array BookEntryDesc) (vs : List String)
     (st : ParseState) (r : List UInt8) :
@@ -1461,12 +1426,44 @@ private theorem parseExpTup_open (f : Nat) (bd : Array BookEntryDesc) (vs : List
     parseExpTup (f + 1) bd vs st (b0 :: r) =
       (do
         let (a, st1, s1) ← parseExp f bd vs st (b0 :: r)
-        if let some s2 := takeBytes s1 [41] then
-          some (a, st1, s2)
+        if let some s2 := takeBytes s1 [41] then some (a, st1, s2)
         else do
           let s2 ← takeBytes s1 [44]
           let (b, st2, s3) ← parseExpTup f bd vs st1 s2
           some (.tup a b, st2, s3)) := rfl
+
+private theorem parseArm_pat {f : Nat} {bd : Array BookEntryDesc} {vs : List String}
+    {st : ParseState} {s r pat : List UInt8} (h : takeBytes s pat = some r := by rfl) :
+    parseArm (f + 1) bd vs st s pat =
+      (do
+        let (body, st1, s2) ← parseTree f bd vs st r
+        if let some s3 := takeBytes s2 [59] then some (some body, st1, s3)
+        else match skip s2 with | 125 :: rest => some (some body, st1, 125 :: rest) | _ => none) := by
+  rw [parseArm, h]
+
+private theorem parseTree_tokLam_one (c : UInt8) (wrap : RawFn → RawFn)
+    {f : Nat} {bd : Array BookEntryDesc} {vs : List String} {st : ParseState} {r : List UInt8}
+    (hc : (c = 33 ∧ wrap = RawFn.get) ∨ (c = 36 ∧ wrap = RawFn.uni)) :
+    parseTree (f + 1) bd vs st (206 :: 187 :: c :: r) =
+      (do let (body, st1, s2) ← parseTree f bd vs st r; some (wrap body, st1, s2)) := by
+  rcases hc with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rfl
+
+private theorem parseTree_mat (f : Nat) (bd : Array BookEntryDesc) (vs : List String)
+    (st : ParseState) (r : List UInt8) :
+    parseTree (f + 1) bd vs st (206 :: 187 :: 123 :: r) =
+      (do
+        let (neg?, st1, s2) ← parseArm f bd vs st r [45, 58]
+        let (pos?, st2, s3) ← parseArm f bd vs st1 s2 [43, 58]
+        let s4 ← takeBytes s3 [125]
+        bif neg?.isNone && pos?.isNone then none else some (.mat neg? pos?, st2, s4)) := rfl
+
+private theorem parseTree_body_nonLam (b0 : UInt8) {f : Nat} {bd : Array BookEntryDesc}
+    {vs : List String} {st : ParseState} {r : List UInt8}
+    (hws : isWsByte b0 = false := by rfl) (h47 : (b0 == 47) = false := by rfl)
+    (h206 : (b0 == 206) = false := by rfl) :
+    parseTree (f + 1) bd vs st (b0 :: r) =
+      (do let (e, st1, s1) ← parseExp f bd vs st (b0 :: r); some (.body e, st1, s1)) := by
+  simp only [parseTree, takeBytes, tokLam, skip, hws, h47, stripBytes, h206, Bool.cond_false]
 
 private theorem parseTransferTree_aux (bd : Array BookEntryDesc) (st : ParseState)
     (l0 l1 l2 l3 sendAmt : UInt64) :
@@ -1477,13 +1474,13 @@ private theorem parseTransferTree_aux (bd : Array BookEntryDesc) (st : ParseStat
     some (rawTransferMainFnLimbs l0 l1 l2 l3 sendAmt, st, [59]) := by
   unfold transferTailBytes transferSuffixBytes
   simp only [List.append_assoc, List.cons_append, List.nil_append]
-  rw [parseTree_get, parseTree_mat, parseArm_neg, parseTree_lamNever_u, parseTree_lamNever_r,
-      parseTree_bodyPos, parseExp_pos, parseExp_paren, parseExpTup_open,
-      parseExp_pos, parseExp_pos, parseExp_neg, parseExp_paren, parseExpTup_open, parseExp_paren,
-      parseExpTup_hexComma, parseExpTup_hexComma, parseExpTup_hexComma, parseExpTup_hexClose]
-  dsimp only [bind, Option.bind]
-  rw [takeBytes_44_41, takeBytes_44_44]
-  dsimp only [bind, Option.bind]
+  step_parser [parseTree_tokLam_one 33 RawFn.get (Or.inl ⟨rfl, rfl⟩), parseTree_mat, parseArm_pat,
+    parseTree_lam_never 117 "u" [] (Or.inl ⟨rfl, rfl, rfl⟩),
+    parseTree_lam_never 114 "r" ["u"] (Or.inr ⟨rfl, rfl, rfl⟩),
+    parseTree_body_nonLam 43, parseExp_inj 43, parseExp_paren, parseExpTup_open,
+    parseExp_inj 43, parseExp_inj 43, parseExp_inj 45, parseExp_paren, parseExpTup_open, parseExp_paren,
+    parseExpTup_hexComma, parseExpTup_hexComma, parseExpTup_hexComma, parseExpTup_hexClose]
+  step_parser [takeBytes_cons_ne 44 41, takeBytes_cons_self 44]
   rw [parseExpTup_hexComma]
   rfl
 
@@ -1492,11 +1489,8 @@ private theorem parseItemsLoop_S (f : Nat) (bd : Array BookEntryDesc) (tbl : TyT
       { tbl := tbl, typeMarks := 0, aliases := [], funs := #[], bookDeps := [] }
       (83 :: 61 :: 226 :: 138 :: 164 :: 124 :: 226 :: 138 :: 164 :: 59 :: r) =
     parseItemsLoop f 812 false bd [.tyAlias "S" tbl.size (.sum .top .top)] none
-      { tbl := tbl.push (.localDef (.sum .top .top)),
-        typeMarks := 3,
-        aliases := [("S", .ref tbl.size)],
-        funs := #[],
-        bookDeps := [] } r := rfl
+      { tbl := tbl.push (.localDef (.sum .top .top)), typeMarks := 3,
+        aliases := [("S", .ref tbl.size)], funs := #[], bookDeps := [] } r := rfl
 
 private theorem parseItemsLoop_mainHdr (f : Nat) (bd : Array BookEntryDesc) (tbl : TyTable)
     (slotS : Nat) (r : List UInt8) :
@@ -1514,21 +1508,21 @@ private theorem parseItemsLoop_mainHdr (f : Nat) (bd : Array BookEntryDesc) (tbl
          | some sArr => do
            let (t2, stR, sR) ← parseType 812 bd st1 sArr
            some (some t1, t2, stR, sR)
-         | none =>
-           some (none, t1, st1, s3)
+         | none => some (none, t1, st1, s3)
        let s5 ← takeBytes s4 [61]
        let (tree, st3, s6) ← parseTree 812 bd [] st2 s5
        let s7 ← takeBytes s6 [59]
-       let funs' := st3.funs.modify 0 fun slot => { slot with
-         defined := true, arg := arg?, ret := retTy, tree := tree, stmtIdx := 1
-       }
-       let st4 : ParseState := { st3 with tbl := st3.tbl, funs := funs' }
        parseItemsLoop f 812 false bd
-         [.funDef "main" 0, .tyAlias "S" slotS (.sum .top .top)] (some 0) st4 s7) := rfl
+         [.funDef "main" 0, .tyAlias "S" slotS (.sum .top .top)] (some 0)
+         { st3 with tbl := st3.tbl, funs := st3.funs.modify 0 fun slot =>
+             { slot with defined := true, arg := arg?, ret := retTy, tree := tree, stmtIdx := 1 } } s7) := rfl
 
 private theorem parseItemsLoop_nil (f sub : Nat) (align : Bool) (bd : Array BookEntryDesc)
     (acc : List TopItem) (lf : Option Nat) (st : ParseState) :
     parseItemsLoop (f + 1) sub align bd acc lf st [] = some (acc.reverse, lf, st) := rfl
+
+private theorem takeBytes_tokArrow (r : List UInt8) :
+    takeBytes (226 :: 134 :: 146 :: r) tokArrow = some r := rfl
 
 private theorem parseTransferBytes_aux {b : State.Book} (hb : b.HasGenesis)
     (l0 l1 l2 l3 sendAmt : UInt64) :
@@ -1553,49 +1547,24 @@ private theorem parseTransferBytes_aux {b : State.Book} (hb : b.HasGenesis)
   obtain ⟨hd0, hd1, hd2⟩ := bookDescsOf_hasGenesis hb
   unfold transferPrefixBytes
   dsimp only [List.cons_append, List.nil_append]
-  -- Item 1 (`S=⊤|⊤;`):
-  rw [parseItemsLoop_S, size_bookTyTable]
-  -- Item 2 (`main:`):
-  rw [parseItemsLoop_mainHdr]
-  dsimp only
-  -- Parse `argTy` (`S&@0&U64&U64&@1`):
-  rw [parseType, parseTypeAnd_S_and]
-  dsimp only [bind, Option.bind]
-  rw [parseTypeAnd_bookRef_and _ _ 48 _ 0 rfl rfl (by omega) hd0]
-  dsimp only [bind, Option.bind]
-  rw [parseTypeAnd_U64_and]
-  dsimp only [bind, Option.bind]
-  rw [parseTypeAnd_U64_and]
-  dsimp only [bind, Option.bind]
-  rw [parseTypeAnd_bookRef_226 _ _ 49 _ 1 rfl rfl (by omega) hd1]
-  dsimp only [bind, Option.bind]
-  rw [takeBytes_226_124]
-  dsimp only [bind, Option.bind]
-  have hArr : ∀ r, takeBytes (226 :: 134 :: 146 :: r) tokArrow = some r := fun _ => rfl
-  rw [hArr]
-  dsimp only [bind, Option.bind]
-  -- Parse `retTy` (`S&@1|@2&S`):
-  rw [parseType, parseTypeAnd_S_and]
-  dsimp only [bind, Option.bind]
-  rw [parseTypeAnd_bookRef_124 _ _ 49 _ 1 rfl rfl (by omega) hd1]
-  dsimp only [bind, Option.bind]
-  rw [takeBytes_124_124]
-  dsimp only
-  rw [parseType, parseTypeAnd_bookRef_and _ _ 50 _ 2 rfl rfl (by omega) hd2]
-  dsimp only [bind, Option.bind]
-  rw [parseTypeAnd_S_61]
-  dsimp only [bind, Option.bind]
-  rw [takeBytes_61_124]
-  dsimp only [bind, Option.bind]
-  have hEq : ∀ r, takeBytes (61 :: r) [61] = some r := fun _ => rfl
-  rw [hEq]
-  dsimp only [bind, Option.bind]
-  -- Parse `tree` (`λ!λ{-:...;+:...}`):
-  rw [parseTransferTree_aux]
-  dsimp only [bind, Option.bind]
-  have hSemi : takeBytes [59] [59] = some [] := rfl
-  rw [hSemi]
-  dsimp only [bind, Option.bind]
+  step_parser [parseItemsLoop_S, size_bookTyTable, parseItemsLoop_mainHdr]
+  step_parser [parseType, parseTypeAnd_and_of_atom (parseTypeAtom_S 38),
+    parseTypeAnd_and_of_atom (parseTypeAtom_bookRef _ _ 48 38 _ 0 (hlt := by omega) (hdesc := hd0)),
+    parseTypeAnd_and_of_atom (parseTypeAtom_U64 38),
+    parseTypeAnd_and_of_atom (parseTypeAtom_U64 38),
+    parseTypeAnd_end_of_atom (parseTypeAtom_bookRef _ _ 49 226 _ 1 (hlt := by omega) (hdesc := hd1))]
+  step_parser [takeBytes_cons_ne 226 124]
+  step_parser [takeBytes_tokArrow]
+  step_parser [parseType, parseTypeAnd_and_of_atom (parseTypeAtom_S 38),
+    parseTypeAnd_end_of_atom (parseTypeAtom_bookRef _ _ 49 124 _ 1 (hlt := by omega) (hdesc := hd1))]
+  rw [takeBytes_cons_self 124]; dsimp only
+  step_parser [parseType,
+    parseTypeAnd_and_of_atom (parseTypeAtom_bookRef _ _ 50 38 _ 2 (hlt := by omega) (hdesc := hd2)),
+    parseTypeAnd_end_of_atom (parseTypeAtom_S 61)]
+  step_parser [takeBytes_cons_ne 61 124]
+  step_parser [takeBytes_cons_self 61]
+  step_parser [parseTransferTree_aux]
+  step_parser [takeBytes_cons_self 59]
   rw [parseItemsLoop_nil]
   rfl
 

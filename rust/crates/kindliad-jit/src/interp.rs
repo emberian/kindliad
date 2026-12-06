@@ -6,7 +6,8 @@
 
 use crate::check::head_walk;
 use crate::runtime::{
-    val_peel, val_wrap, Heap, Val, Verdict, FULL, HIGH, MAX_RUN_CELLS, MAX_UNPAID_CELL_SLACK, UNIT,
+    exec_rollup_intrinsic, val_peel, val_wrap, Heap, RunInputSlices, Val, Verdict, FULL, HIGH,
+    MAX_RUN_CELLS, MAX_UNPAID_CELL_SLACK, UNIT,
 };
 use crate::types::{Book, CallTarget, LoadedFile, Op, TermKind, TypeNode, TypeTag, VarMark};
 
@@ -113,8 +114,35 @@ fn read_var_priced(
 }
 
 /// Evaluate a NanoBend function (in `body` if `book_entry` is `None`, or `Book[entry]`) on `arg`
-/// with exact `fuel` and `cold_left` limits.
+/// with exact `fuel` and `cold_left` limits (empty `(calldata, witness)` input slices).
+#[allow(clippy::too_many_arguments)]
 pub fn eval_function(
+    book: &Book,
+    body: Option<&LoadedFile>,
+    book_entry: Option<u32>,
+    fun_idx_in_body: Option<usize>,
+    arg: Option<Val>,
+    heap: &mut Heap,
+    fuel: u64,
+    cold_left: u64,
+) -> Verdict {
+    eval_function_with_inputs(
+        book,
+        body,
+        book_entry,
+        fun_idx_in_body,
+        arg,
+        heap,
+        fuel,
+        cold_left,
+        RunInputSlices::EMPTY,
+    )
+}
+
+/// Evaluate a NanoBend function with active immutable `(calldata, witness)` input slices
+/// (`[buf_sel ~@ idx]` and `@5`/`@7` in [`crate::SpecMode::Rollup`]).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_function_with_inputs(
     book: &Book,
     body: Option<&LoadedFile>,
     book_entry: Option<u32>,
@@ -123,6 +151,7 @@ pub fn eval_function(
     heap: &mut Heap,
     mut fuel: u64,
     mut cold_left: u64,
+    inputs: RunInputSlices<'_>,
 ) -> Verdict {
     let Some(needed) = heap
         .run_born
@@ -141,6 +170,19 @@ pub fn eval_function(
         };
         if d.alias_type != 0 {
             return Verdict::InvalidEntry;
+        }
+        if let Some(intr) = d.intrinsic {
+            let Some(a) = arg else {
+                return Verdict::InvalidEntry;
+            };
+            return match exec_rollup_intrinsic(intr, a, heap, &mut fuel, &mut cold_left, inputs) {
+                Ok(value) => Verdict::Ok {
+                    value,
+                    fuel_left: fuel,
+                    cold_left,
+                },
+                Err(()) => Verdict::OutOfWork,
+            };
         }
         (FileRef::BookFile(d.file_idx as usize), d.fun_idx as usize)
     } else {
@@ -337,7 +379,7 @@ pub fn eval_function(
         }
 
         // Evaluate body expression `cur_t` (with tail-call detection on top-level `Cal`)
-        let is_kindliad = book.spec_mode == crate::SpecMode::Kindliad;
+        let is_kindliad = book.spec_mode.is_kindliad_semantics();
         let mut expr_t = cur_t;
         let mut is_tail_pos = true;
 
@@ -465,7 +507,7 @@ pub fn eval_function(
                                 if is_kindliad {
                                     frame.pending_work += 2;
                                 }
-                                val_opt = Some(op.eval(av, rhs));
+                                val_opt = Some(op.eval_with_inputs(av, rhs, inputs));
                             } else {
                                 frame.conts.push(Cont::OprLitR { op, rhs });
                                 expr_t = a_id;
@@ -488,7 +530,7 @@ pub fn eval_function(
                                 if is_kindliad {
                                     frame.pending_work += 1;
                                 }
-                                val_opt = Some(op.eval(lhs, bv));
+                                val_opt = Some(op.eval_with_inputs(lhs, bv, inputs));
                             } else {
                                 frame.conts.push(Cont::OprLitL { op, lhs });
                                 expr_t = b_id;
@@ -515,7 +557,7 @@ pub fn eval_function(
                                     if is_kindliad {
                                         frame.pending_work += 1;
                                     }
-                                    val_opt = Some(op.eval(av, bv));
+                                    val_opt = Some(op.eval_with_inputs(av, bv, inputs));
                                 }
                                 (TermKind::Var { var_idx: va }, _) => {
                                     let va = *va;
@@ -709,13 +751,13 @@ pub fn eval_function(
                         if is_kindliad {
                             frame.pending_work += 2;
                         }
-                        val = op.eval(val, rhs);
+                        val = op.eval_with_inputs(val, rhs, inputs);
                     }
                     Some(Cont::OprLitL { op, lhs }) => {
                         if is_kindliad {
                             frame.pending_work += 1;
                         }
-                        val = op.eval(lhs, val);
+                        val = op.eval_with_inputs(lhs, val, inputs);
                     }
                     Some(Cont::OprLeft { op, b_term, b_var }) => {
                         if let Some(vb) = b_var {
@@ -728,7 +770,7 @@ pub fn eval_function(
                             if is_kindliad {
                                 frame.pending_work += 1;
                             }
-                            val = op.eval(val, bv);
+                            val = op.eval_with_inputs(val, bv, inputs);
                         } else {
                             frame.conts.push(Cont::OprRight { op, a_val: val });
                             expr_t = b_term;
@@ -740,7 +782,7 @@ pub fn eval_function(
                         if is_kindliad {
                             frame.pending_work += 1;
                         }
-                        val = op.eval(a_val, val);
+                        val = op.eval_with_inputs(a_val, val, inputs);
                     }
                     Some(Cont::CallArgs {
                         target,
@@ -769,7 +811,7 @@ pub fn eval_function(
                             continue 'eval_expr;
                         }
                         // All argument parts evaluated! Pay accumulated work BEFORE entering callee.
-                        let post_arg_work = if book.spec_mode == crate::SpecMode::Kindliad {
+                        let post_arg_work = if book.spec_mode.is_kindliad_semantics() {
                             (pair_count as u64) + u64::from(!tail)
                         } else {
                             0
@@ -781,7 +823,9 @@ pub fn eval_function(
                         fuel -= total_pay;
                         frame.pending_work = 0;
 
-                        if unboxed && pair_count > 0 && book.spec_mode == crate::SpecMode::Kindliad
+                        if unboxed
+                            && pair_count > 0
+                            && book.spec_mode.is_kindliad_semantics()
                         {
                             let Some(new_born) = heap.run_born.checked_add(pair_count as u64)
                             else {
@@ -791,6 +835,26 @@ pub fn eval_function(
                                 return Verdict::OutOfWork;
                             }
                             heap.run_born = new_born;
+                        }
+
+                        if let CallTarget::Book(bid) = target {
+                            if let Some(intr) = book.defs[bid as usize].intrinsic {
+                                if !tail && call_stack.len() + 2 > max_call_depth {
+                                    return Verdict::OutOfStack;
+                                }
+                                let Ok(res) = exec_rollup_intrinsic(
+                                    intr,
+                                    vals[0],
+                                    heap,
+                                    &mut fuel,
+                                    &mut cold_left,
+                                    inputs,
+                                ) else {
+                                    return Verdict::OutOfWork;
+                                };
+                                val = res;
+                                continue;
+                            }
                         }
 
                         let (next_file, next_fun) = resolve_target(book, frame.file, target);

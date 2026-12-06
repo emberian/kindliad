@@ -31,9 +31,9 @@ pub const KECCAK_RC: [u64; 24] = [
 /// SHA3-256 rate in bytes (1088 bits = 17 x u64 words).
 pub const SHA3_256_RATE: usize = 136;
 
-/// Register-friendly unrolled scalar Keccak-f[1600] permutation.
-#[inline]
-pub fn keccak_f1600_scalar(s: &mut [u64; 25]) {
+/// Register-friendly unrolled scalar Keccak-p[1600, n] over `rc_slice`.
+#[inline(always)]
+fn keccak_p1600_rounds_scalar(s: &mut [u64; 25], rc_slice: &[u64]) {
     let mut a0 = s[0];
     let mut a1 = s[1];
     let mut a2 = s[2];
@@ -60,7 +60,7 @@ pub fn keccak_f1600_scalar(s: &mut [u64; 25]) {
     let mut a23 = s[23];
     let mut a24 = s[24];
 
-    for &rc in &KECCAK_RC {
+    for &rc in rc_slice {
         // Theta
         let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
         let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
@@ -158,6 +158,18 @@ pub fn keccak_f1600_scalar(s: &mut [u64; 25]) {
     s[22] = a22;
     s[23] = a23;
     s[24] = a24;
+}
+
+/// Register-friendly unrolled scalar Keccak-f[1600] permutation (24 rounds).
+#[inline]
+pub fn keccak_f1600_scalar(s: &mut [u64; 25]) {
+    keccak_p1600_rounds_scalar(s, &KECCAK_RC);
+}
+
+/// Register-friendly unrolled scalar `Keccak-p[1600, 12]` (last 12 rounds: `KECCAK_RC[12..24]`).
+#[inline]
+pub fn keccak_p1600_12_scalar(s: &mut [u64; 25]) {
+    keccak_p1600_rounds_scalar(s, &KECCAK_RC[12..]);
 }
 
 /// Scalar FIPS-202 SHA3-256 over arbitrary byte slices.
@@ -480,6 +492,34 @@ pub fn keccak_f1600_8x_scalar(state: &mut [[u64; 8]; 25]) {
             s[i] = state[i][k];
         }
         keccak_f1600_scalar(&mut s);
+        for i in 0..25 {
+            state[i][k] = s[i];
+        }
+    }
+}
+
+/// Scalar fallback 4-way `Keccak-p[1600, 12]` (`RC[12..24]`) over transposed `[[u64; 4]; 25]`.
+pub fn keccak_p1600_12_4x_scalar(state: &mut [[u64; 4]; 25]) {
+    for k in 0..4 {
+        let mut s = [0u64; 25];
+        for i in 0..25 {
+            s[i] = state[i][k];
+        }
+        keccak_p1600_12_scalar(&mut s);
+        for i in 0..25 {
+            state[i][k] = s[i];
+        }
+    }
+}
+
+/// Scalar fallback 8-way `Keccak-p[1600, 12]` (`RC[12..24]`) over transposed `[[u64; 8]; 25]`.
+pub fn keccak_p1600_12_8x_scalar(state: &mut [[u64; 8]; 25]) {
+    for k in 0..8 {
+        let mut s = [0u64; 25];
+        for i in 0..25 {
+            s[i] = state[i][k];
+        }
+        keccak_p1600_12_scalar(&mut s);
         for i in 0..25 {
             state[i][k] = s[i];
         }

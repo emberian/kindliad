@@ -14,15 +14,25 @@ use kindliad_node::{
 };
 use kindliad_sha3::{
     diff_at, grind_tx_salt, hex_encode, mine_pow, mine_pow_parallel, sha3_256, sign_key, sign_make,
-    sign_open,
+    sign_open, SpecMode,
 };
+
+fn parse_spec_mode(s: &str) -> Option<SpecMode> {
+    match s {
+        "kindliad" => Some(SpecMode::Kindliad),
+        "kindelia-c" | "kindeliac" | "c" => Some(SpecMode::KindeliaC),
+        "rollup" => Some(SpecMode::Rollup),
+        _ => None,
+    }
+}
 
 fn usage() {
     eprintln!(
         "kindliad — SIMD SHA3 + 1-pass Native JIT Kindelia node\n\
          \n\
          Commands:\n\
-         \x20 kindliad check <file.nb>    Typecheck & linearity-check a NanoBend file against Genesis Book\n\
+         \x20 kindliad check <file.nb> [--mode kindliad|rollup|kindelia-c]\n\
+         \x20                             Typecheck & linearity-check a NanoBend file against Genesis Book\n\
          \x20 kindliad key <seed>         Derive WOTS public address from a seed string\n\
          \x20 kindliad bench              Run single-core SIMD SHA3/WOTS/PoW + 1-pass JIT 2^28 benchmark\n\
          \x20 kindliad node [options]     Run UDP P2P (:42000) + HTTP RPC (:8420) consensus node\n\
@@ -30,11 +40,35 @@ fn usage() {
          \x20   --udp <ip:port>           UDP P2P bind address (default: 0.0.0.0:42000)\n\
          \x20   --rpc <ip:port>           HTTP RPC bind address (default: 127.0.0.1:8420)\n\
          \x20   --start <unix_secs>       Genesis start timestamp (default: 1700000000)\n\
-         \x20   --level <u32>             Initial ASERT difficulty level (default: 21)\n"
+         \x20   --level <u32>             Initial ASERT difficulty level (default: 21)\n\
+         \x20   --mode <spec_mode>        Consensus mode: kindliad | rollup | kindelia-c (default: kindliad)\n"
     );
 }
 
-fn cmd_check(path: &str) -> i32 {
+fn cmd_check(args: &[String]) -> i32 {
+    let Some(path) = args.first() else {
+        usage();
+        return 1;
+    };
+    let mut mode = SpecMode::Kindliad;
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == "--mode" {
+            let Some(val) = args.get(i + 1) else {
+                usage();
+                return 1;
+            };
+            let Some(parsed) = parse_spec_mode(val) else {
+                eprintln!("kindliad: unknown --mode '{val}' (expected: kindliad, rollup, kindelia-c)");
+                return 1;
+            };
+            mode = parsed;
+            i += 2;
+        } else {
+            usage();
+            return 1;
+        }
+    }
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -42,7 +76,7 @@ fn cmd_check(path: &str) -> i32 {
             return 1;
         }
     };
-    let mut book = Book::new();
+    let mut book = Book::with_spec_mode(mode);
     let _vt = vm_init(&mut book);
     let mark = book.mark();
     match book_load_bytes(&mut book, &bytes) {
@@ -140,6 +174,7 @@ fn cmd_node(args: &[String]) -> i32 {
     let mut rpc_addr: SocketAddr = format!("127.0.0.1:{DEFAULT_RPC_PORT}").parse().unwrap();
     let mut start: u64 = 1_700_000_000;
     let mut level: u32 = 21;
+    let mut spec_mode = SpecMode::Kindliad;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -177,6 +212,13 @@ fn cmd_node(args: &[String]) -> i32 {
                     return 1;
                 }
             },
+            "--mode" => match parse_spec_mode(val) {
+                Some(m) => spec_mode = m,
+                None => {
+                    eprintln!("kindliad: unknown --mode '{val}' (expected: kindliad, rollup, kindelia-c)");
+                    return 1;
+                }
+            },
             _ => {
                 usage();
                 return 1;
@@ -189,7 +231,7 @@ fn cmd_node(args: &[String]) -> i32 {
         eprintln!("kindliad: cannot create {}: {e}", data_dir.display());
         return 1;
     }
-    let mut chain = Chain::new(start, level, ExecBackend::Jit);
+    let mut chain = Chain::with_spec_mode(start, level, ExecBackend::Jit, spec_mode);
     let store_path = data_dir.join("blocks.log");
     let (mut store, verified, truncated) = match BlockStore::open_and_verify(&store_path, &mut chain)
     {
@@ -216,7 +258,7 @@ fn cmd_node(args: &[String]) -> i32 {
     let bound_udp = endpoint.udp_local_addr().unwrap_or(udp_addr);
     let bound_rpc = endpoint.rpc_local_addr().unwrap_or(rpc_addr);
     eprintln!(
-        "kindliad node listening: udp={bound_udp} rpc=http://{bound_rpc} height={} verified={verified} truncated={truncated}B",
+        "kindliad node listening: mode={spec_mode:?} udp={bound_udp} rpc=http://{bound_rpc} height={} verified={verified} truncated={truncated}B",
         chain.height()
     );
 
@@ -263,7 +305,7 @@ fn cmd_node(args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let code = match args.get(1).map(String::as_str) {
-        Some("check") if args.len() == 3 => cmd_check(&args[2]),
+        Some("check") if args.len() >= 3 => cmd_check(&args[2..]),
         Some("key") if args.len() == 3 => {
             let secret = sha3_256(args[2].as_bytes());
             let pk = sign_key(secret);

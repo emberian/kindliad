@@ -7,13 +7,20 @@ pub mod scalar;
 pub mod simd_aarch64;
 #[cfg(target_arch = "x86_64")]
 pub mod simd_x86_64;
+pub mod turboshake;
 pub mod wots;
 
 pub use diff::{
     accumulate_work, diff_at, diff_at_with_mode, diff_meets, diff_work, diff_work_c,
     diff_work_u256, diff_work_with_mode, Diff, U256,
 };
-pub use scalar::{keccak_f1600_scalar, KECCAK_RC, SHA3_256_RATE};
+pub use scalar::{keccak_f1600_scalar, keccak_p1600_12_scalar, KECCAK_RC, SHA3_256_RATE};
+pub use turboshake::{
+    digest50_from_words, digest50_to_words, hash_leaf50, hash_node50, hash_node50_batch,
+    steiner_octopus_root50, turboshake256, BinTranscript, Digest50, TurboShake256Sponge,
+    DIGEST50_BYTES, DOMAIN_GATE_TABLE, DOMAIN_LEAF, DOMAIN_NODE, DOMAIN_TRANSCRIPT,
+    TURBOSHAKE256_RATE,
+};
 pub use wots::{
     grind_tx_salt, mine_pow, mine_pow_parallel, run_32_chains, sign_key, sign_make, sign_open,
     sign_part,
@@ -25,11 +32,30 @@ pub use wots::{
 ///   canonical fork-choice tie-break, and wide unclamped 256-bit ASERT difficulty & work).
 /// - [`SpecMode::KindeliaC`]: bug-for-bug parity with the Kindelia C reference client
 ///   (`clang/{nanobend.c,block.c,chain.c}`) for differential oracle testing.
+/// - [`SpecMode::Rollup`]: clean [`SpecMode::Kindliad`] semantics plus Rollup-only VM opcodes
+///   (`*~`, `*^~`, `~@`), built-in Genesis `@3 Digest50` & `@4..@7` SIMD crypto/Merkle intrinsics,
+///   and rollup L1 protocol upgrades.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SpecMode {
     #[default]
     Kindliad,
     KindeliaC,
+    Rollup,
+}
+
+impl SpecMode {
+    /// True for [`SpecMode::Kindliad`] and [`SpecMode::Rollup`] (clean Kindliad semantics,
+    /// distinct from [`SpecMode::KindeliaC`] C-client quirks).
+    #[inline]
+    pub const fn is_kindliad_semantics(self) -> bool {
+        matches!(self, SpecMode::Kindliad | SpecMode::Rollup)
+    }
+
+    /// True only for [`SpecMode::Rollup`].
+    #[inline]
+    pub const fn is_rollup(self) -> bool {
+        matches!(self, SpecMode::Rollup)
+    }
 }
 
 /// 32-byte SHA3-256 digest / address / key.
@@ -206,6 +232,86 @@ pub fn keccak_f1600_8x(state: &mut [[u64; 8]; 25]) {
         }
     }
     scalar::keccak_f1600_8x_scalar(state);
+}
+
+/// 1-way `Keccak-p[1600, 12]` (`RC[12..24]`, RFC 9861 `TurboSHAKE256`).
+#[inline]
+pub fn keccak_p1600_12(state: &mut [u64; 25]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if simd_aarch64::has_feat_sha3() {
+            unsafe {
+                simd_aarch64::keccak_p1600_12_1x_sha3(state);
+            }
+            return;
+        }
+    }
+    scalar::keccak_p1600_12_scalar(state);
+}
+
+/// 4-way SIMD `Keccak-p[1600, 12]` (`RC[12..24]`) over transposed `[[u64; 4]; 25]`.
+#[inline]
+pub fn keccak_p1600_12_4x(state: &mut [[u64; 4]; 25]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if simd_aarch64::has_feat_sha3() {
+            unsafe {
+                simd_aarch64::keccak_p1600_12_4x_sha3(state);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if simd_x86_64::has_avx2() {
+            unsafe {
+                simd_x86_64::keccak_p1600_12_4x_avx2(state);
+            }
+            return;
+        }
+    }
+    scalar::keccak_p1600_12_4x_scalar(state);
+}
+
+/// 8-way SIMD `Keccak-p[1600, 12]` (`RC[12..24]`) over transposed `[[u64; 8]; 25]`.
+#[inline]
+pub fn keccak_p1600_12_8x(state: &mut [[u64; 8]; 25]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if simd_aarch64::has_feat_sha3() {
+            unsafe {
+                simd_aarch64::keccak_p1600_12_8x_sha3(state);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if simd_x86_64::has_avx512() {
+            unsafe {
+                simd_x86_64::keccak_p1600_12_8x_avx512(state);
+            }
+            return;
+        }
+        if simd_x86_64::has_avx2() {
+            let mut lo = [[0u64; 4]; 25];
+            let mut hi = [[0u64; 4]; 25];
+            for i in 0..25 {
+                lo[i].copy_from_slice(&state[i][0..4]);
+                hi[i].copy_from_slice(&state[i][4..8]);
+            }
+            unsafe {
+                simd_x86_64::keccak_p1600_12_4x_avx2(&mut lo);
+                simd_x86_64::keccak_p1600_12_4x_avx2(&mut hi);
+            }
+            for i in 0..25 {
+                state[i][0..4].copy_from_slice(&lo[i]);
+                state[i][4..8].copy_from_slice(&hi[i]);
+            }
+            return;
+        }
+    }
+    scalar::keccak_p1600_12_8x_scalar(state);
 }
 
 /// Compute 4 independent SHA3-256 hashes of equal-length inputs using `keccak_f1600_4x`.

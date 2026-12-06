@@ -15,7 +15,7 @@ charges, constant-sum-4,080 signatures, nonce-free key rotation, 112-byte PoW he
 difficulty, and the 51-year halving curve—`kindliad` preserves it verbatim. Where mechanizing the
 protocol exposed consensus-splitting ambiguities, compiler-representation leaks, OTS/trie griefing
 hazards, or stale circa-2021 scaling assumptions, `kindliad` documents and resolves them under
-explicit `SpecMode::{Kindliad, KindeliaC}`:
+explicit `SpecMode::{Kindliad, KindeliaC, Rollup}`:
 - **[`PAIN.md`](PAIN.md)** dissects what is architecturally wrongheaded in Kindelia-as-received
   (*"ZKP can't fit in `< 10k` LOC"*, *"no Merkle trees—just trust an RPC like MetaMask"*, *"breaking
   Kindelia = P=NP"*, text-only `~6.0 KiB`/block calldata, no `clmul`) against the actual **late-2026
@@ -73,6 +73,18 @@ explicit `SpecMode::{Kindliad, KindeliaC}`:
      10,000 accounts; `O(1)` `GET /head` in `0.55 ns`), rollback-safe cross-block `IncrementalJit`,
      15-octave `2^j` snapshot thinning, `O(1)` WAL `WalletLatch` with inode anti-clone seal, and
      handshake-gated `/16`-subnet-bucketed UDP P2P.
+4. **Rollup-Native Settlement Variant (`SpecMode::Rollup`, `--mode rollup`):**
+   - Resolves Kindelia V1's `5.91 KiB`/block ASCII-calldata ceiling, missing carryless multiply,
+     and impure `Actn.Hash` continuation bounce: segregated binary `calldata` (`≤ 16 KiB` permanent)
+     + prunable `witness` (`≤ 512 KiB` ephemeral, checkpoint-prunable via `prune_witnesses_before`),
+     `DirectCall(@N)` without re-shipping source text, 1-work `*~`/`*^~` (`PMULL` / `PCLMULQDQ`),
+     zero-copy `[buf ~@ idx]` witness word reads, pure RFC 9861 12-round SIMD `TurboSHAKE256` +
+     50-byte Steiner/Octopus Merkle verification (`@3..@7`), `HashedTrie`, 8-leaf `XMSS-micro`
+     account roots + detached `FeeBump`, and 208-byte headers (`parent_state_root | effects_root | witness_root`).
+   - Verifies a 16-round `BinExt` ($\mathbb{F}_{2^{320}}$) + 40-path 50B Steiner/Octopus Binary-Spine
+     opening in **`24.7 µs` on Zen 5 `AVX-512` (`31.9 µs` on M2 Max, `75,489` work)**, and executes a
+     full `64 KiB` [`dsig-spine`](https://github.com/emberian/dsig-v2) `SPO1` settlement block in
+     **`782.7 µs` on Zen 5 (`845.6 µs` on M2 Max)**.
 
 ---
 
@@ -85,6 +97,7 @@ CONFUSIONS.md                  Educational CS/cryptography guide through 10 publ
 CONCERNS.md                    Protocol, metering, OTS, consensus & C-client vulnerability analysis
 DIVERGENCE.md                  Normative comparison table (D1-D7 divergences, H1-H5 hardenings)
 Kindliad/
+  Tactics.lean                 Proof-engineering macros (`unpack_fn`, `bv_bit_ext`, `step_parser`)
   Bytes.lean                   Little-endian UInt64 codecs, 32-byte Hash, LSB bit order & roundtrips
   Crypto/
     Sha3.lean                  Unboxed 25-lane Keccak-f[1600], FIPS-202 SHA3-256, kernel-checked KATs
@@ -120,15 +133,24 @@ Kindliad/
     Receipt.lean               Off-wire 169B WitnessedReceipt chain, collision extractor & Keccak SyncProof
     CoIntent.lean              Caller-authenticated 4-face Receipt -| Intent co-intents & N-party ring swaps
   Machine/
+    Ir.lean                    1-pass register IR (`IrOp`, `stepIr`, `evalIr`) & frame cost model
+    ParallelMoves.lean         Cycle-breaking parallel-move resolver (`resolveMoves`, `execMoves_spec`)
+    SpineUnbox.lean            Rightmost `λ!` spine unboxing (`unboxedCall_bumpCells_sound`)
+    Peephole.lean              Comparison-branch fusion (`fuseCmpBranchFile_refines`)
+    Lower.lean                 Full NanoBend → IR simulation (`evalIr_lowerFile_eq_evalDefFromFar`)
     CostedIsa.lean             W^X page table, explicit I-cache coherence, cache latency & MicroISA bridge
     JitSpec.lean               Fixed-ABI TargetMachine, spent-work JIT/SHA3 bounds & cold I-cache floor
+  Rollup/
+    Carryless.lean             `clmul128` laws, `GF(2^64)` (`X^64+X^4+X^3+X+1`) reduction & ring laws
+    Protocol.lean              8-leaf `XMSS-micro` retry security, `RollupEnvelope` & witness pruning
   Spec/
     Top.lean                   Vertical stack composition over real UTF-8 mkTransferSource & floors
   Cli.lean                     Differential TSV vector oracle (`lake exe kindliad-eval`)
 
-rust/                          Rust implementation (SpecMode::{Kindliad, KindeliaC})
+rust/                          Rust implementation (SpecMode::{Kindliad, KindeliaC, Rollup})
   crates/
-    kindliad-sha3/             SIMD Keccak-f[1600] (ARMv8.2 FEAT_SHA3, AVX2, AVX-512), WOTS & PoW miner
+    kindliad-sha3/             SIMD Keccak-f[1600] & RFC 9861 12-round TurboSHAKE256 (`FEAT_SHA3`, AVX2,
+                               AVX-512), WOTS, 50B Steiner/Octopus Merkle & PoW miner
     kindliad-jit/              O(N) iterative parser/checker/bisimulation, interpreter & 1-pass arm64/x86-64
                                JIT (paid-reach inliner, CmpBranch fusion, D6 spine BP bump)
     kindliad-node/             Wire codecs, COW MerkleArena, persistent IncrementalJit, 2^j snapshot
@@ -145,7 +167,8 @@ rust/                          Rust implementation (SpecMode::{Kindliad, Kindeli
 | **Winternitz OTS, Wallet & Sponsor** | 256-bit pigeonhole floor (`collision_is_free`), `verifies_sign`, `constantSum_incomparable`, explicit `extractBreak` & `extractBreakTwoSigs`, `twoSig_forward_forge_valid` & `twoSig_always_expands_forgeable_set`, 16B single-block tweak, crash-durable `durableWallet_never_double_signs`, `restore_dilemma`, `naiveRbf_dilemma` & 64B `FeeBump` `neverStranded_under_congestion`. | Parallel 32-chain `sign_key`/`sign_make`/`sign_open`, multi-core block verification, and 8-way `grind_tx_salt` verified byte-for-byte on all 1,024 signature bytes against Kindelia C; `KNDWLCK2`/`KNDWWAL1` WAL `WalletLatch` (`O_NOFOLLOW`, `flock`, `nlink == 1`, dual `(lock_inode, state_inode)` + monotonic `reserved_next_index` seal). | SHA3-256 preimage/collision resistance; OS `flock`/`F_FULLFSYNC`; full disk-image / VM snapshot rollback requires an external hardware/chain counter (`restore_dilemma`). |
 | **State & Merkle Trie** | Exact `20`/`40` sign-cell & `Origin.kept` rules, `@[csimp] injHasCell_eq_injHasCellFast` (`O(sign-depth)`), `get_insert`, `nodes_eq_entries_sub_one`, `sumBy_insert`, `root_collision_extractor`, `gap21_exact_229376_griefing`, and `hashedTrie_depth_extracts_prefix_preimage`. | Persistent COW `MerkleArena` (`3.37 µs` incremental update vs `6,880 µs` full walk at 10k accounts) verified bit-for-bit against full `Trie.rootHash` across multi-Tx rollbacks, failed Step-2 fee persistence, and 325-block `2^j`-thinned deep reorgs. | Lean 4.36 kernel; off-wire state/receipt roots keep the 112-byte PoW header unchanged on-wire (authenticated by replay). |
 | **NanoBend Frontend & Semantics** | Total UTF-8 `Parse.nanoBendFrontend` (`WellFormedFrontend`), finite-bisimulation `tyEq` & `@N` nominality, path linearity, 4-way progress (`typed_never_typeErr`) & preservation, exact `oneCost`, stack & cell bounds from work (`always_stack_and_cells_bounded_by_work`), linear handle conservation, `@[csimp] evalDefFromFar_eq_evalDefFromFarFast`, and `birthOrder_refutes_orderIndependence`. | Iterative `parser.rs`/`check.rs` (tested on a 256 KiB stack), Hopcroft–Karp sparse union-find `Book::type_one`, `D3`/`D6` regression suites, and 55 `EVAL` + 10 signed `TX` vectors cross-checked bit-for-bit between `lake exe kindliad-eval`, Rust `Interpreter`, and native `Jit`. | Byte-for-byte grammar equivalence between `Parse.lean` and Rust `parser.rs` outside the differential suite. |
-| **Native 1-Pass JIT** | `CostedIsa` W^X & I-cache theorems (`not_write_and_exec`, `mprotect_rwx_rejected`, `writeThenExecWithoutFlush_traps`, `after_preserves_dirty`), `TargetMachine.WellFormed.nonRwPages_immutable`, `emptyCode_fails_refines`, and `coldCache_refutes_naive_unit_step_bound` (`3.40 s` cold I-cache floor); formal `JitEngine.Claim.*` specs. | Paid-reach inliner (`512 + 4 * bytes` IR ops), `CmpBranch` fusion (`cbz`/`cbnz`, `test+jcc`), hot `+:` fallthrough, `D6` spine `BP += 2*k` bump, `±128 MiB` multi-file `aarch64` & `x86_64` emitters, `18M > 2^24` live cells, and rollback-safe `Chain.jit_cache`. | Concrete machine-code refinement of `emit_{aarch64,x86_64}.rs` against an upstream ISA decoder (L3 `arm8`/`x64`) is specified in `JitSpec.lean` and guarded empirically by `diff_against_lean` + `diff_against_c`. |
+| **Native 1-Pass JIT** | Full NanoBend → register-IR compiler verification (`evalIr_lowerFile_eq_evalDefFromFar`, `unboxedCall_bumpCells_sound`, `fuseCmpBranchFile_refines`, `execMoves_spec`, `lowerFile_ops_linear` in `Machine/{Ir,ParallelMoves,SpineUnbox,Peephole,Lower}.lean`); `CostedIsa` W^X & I-cache theorems (`not_write_and_exec`, `mprotect_rwx_rejected`, `writeThenExecWithoutFlush_traps`, `after_preserves_dirty`), `TargetMachine.WellFormed.nonRwPages_immutable`, `emptyCode_fails_refines`, and `coldCache_refutes_naive_unit_step_bound` (`3.40 s` cold I-cache floor). | Paid-reach inliner (`512 + 4 * bytes` IR ops), `CmpBranch` fusion (`cbz`/`cbnz`, `test+jcc`), hot `+:` fallthrough, `D6` spine `BP += 2*k` bump, 2-pass intra-function branch relaxation + `±128 MiB` multi-file `aarch64` & `x86_64` emitters, `18M > 2^24` live cells, and rollback-safe `Chain.jit_cache`. | Concrete machine-code emission (`emit_{aarch64,x86_64}.rs`) from verified `Ir.lean` to hardware bytes is specified in `JitSpec.lean` and guarded empirically by `diff_against_lean` + `diff_against_c`. |
+| **Rollup Mode (`SpecMode::Rollup`)** | `clmul128` bilinearity/associativity, Euclidean uniqueness `polyMod64_unique`, 2-`clmul` `gf2_64_mul` ring laws (`Carryless.lean`); 8-leaf `XMSS-micro` retry extractor (`xmssMicro8_retry_security`), `RollupEnvelope` wire sizing, `witnessCommitment_binding`, and `pruneWitness_preserves_headerChain_and_permanentBytes` (`≤ 517 GB/yr` archival bound, `Protocol.lean`). | `PMULL`/`PCLMULQDQ` `*~`/`*^~` (with scalar fallback), `[buf ~@ idx]`, 4×/8× SIMD RFC 9861 `TurboSHAKE256` + 50B Steiner/Octopus `@7`, `HashedTrie`, `KNDWWAL2`/`KNDWLCK3` `WalletLatch` epoch/leaf persistence, checkpointed `prune_witnesses_before`, Rollup P2P/HTTP `/tx`, and end-to-end `64 KiB` `SPO1` block execution. | RFC 9861 12-round `Keccak-p[1600, 12]` collision/preimage resistance (`TurboSHAKE256` `50 B` digests). |
 | **Ledger & Extensions** | `valid_iff_applyTx_isSome`, `failedBodyAtomicity`, `accountCustody` + `inst_account_takeover_collision`, `contractCustody` + `.busy` non-reentrancy, per-Tx `FarState`, `txFeeConservation`, `blockExactIssuance`, `chainIssuanceBound < 2^64`, `nonceFree_replayFreedom`, `neverStranded` over 195 UTF-8 NanoBend source bytes (`mkTransferSource`), caller-authenticated `CoIntent` + Shapley–Scarf ring swaps, and `headerCheckpointSync_sound`. | Genesis + `Defn` + `Inst` + `Send` + `Hash` + `.busy` reentrancy + OOM/coin rollback differential suites against both Kindelia C and `kindliad-eval`, plus `BlockStore::open_and_verify` startup replay. | SHA3-256 random-oracle heuristic for constant-sum-4,080 salt grinding (`hsalt`). |
 | **Chain & Consensus** | `asert_pos`, `asert_sibling_eq`, `asert_doubles`, `asert_mono_x`, `asert_lead_discount_tight`, `asert_one_block_recovery`, `asert_timestampJump_refutes_lengthForkChoice`, `totalIssued_lt_two_pow_53`, `ForkChoice` strict total order + IIA (`ValidBlockChain` in `Spec.Top`), `lead_quarantine_indep_and_breaks_dembo`, `headerChain_ancestry_or_collision`, and conditional `TypicalExecution` + GKL variable-difficulty `VarDiffDeltaTreeExec` (`varDiff_typical_implies_{workChainGrowth,workChainQuality,commonPrefix}`, `honestAsertLineExec_36Byear_typical`). | `SpecMode::Kindliad` 256-bit `U256` work & lowest-hash tie-break vs `SpecMode::KindeliaC` `u128` clamp & first-seen; pre-PoW `Head::from_raw_block`, `O(|tips|)` `active_tips`, OS-random rotating-cookie UDP (`0` global PoW/Tx tokens drained under 5,000 spoofed packets), and `/16`-subnet LRU `PeerManager`. | $\Delta$-synchronous network delay bound $\Delta_{\text{net}}$ and multi-epoch PoW concentration hypothesis. |
 
@@ -166,6 +189,9 @@ Measured head-to-head on **Apple M2 Max** (`aarch64`, `FEAT_SHA3` + `arm64` JIT)
 | **PoW `mine_pow` (1-core)** | **15.14 MH/s** | 1.76 MH/s | **8.62×** | **15.55 MH/s** | 1.37 MH/s | **11.38×** |
 | **PoW `mine_pow_parallel` (all-core)** | **123.66 MH/s** (12c) | 1.76 MH/s | **70.4×** | **177.76 MH/s** (24t) | 1.37 MH/s | **130.0×** |
 | **Incremental `state_root` (10k accounts)** | **3.37 µs** (`GET /head`: `0.55 ns`) | N/A | **`2,040×`** vs full walk | — | N/A | — |
+| **`GF(2^128)` × 2,000 muls (`SpecMode::Rollup` `clmul`)** | **33.2 µs** (`252,020` work) | 7,031.3 µs (no `clmul`) | **211.9×** (`145.9×` work) | **82.3 µs** (`252,020` work) | 5,903.2 µs (no `clmul`) | **71.7×** (`145.9×` work) |
+| **Binary-Spine `SPO1` Verify (`24.8 KiB`, 40 paths)** | **31.9 µs** (`75,489` work) | N/A (`> 6.0 KiB` cap) | — | **24.7 µs** (`75,489` work) | N/A (`> 6.0 KiB` cap) | — |
+| **Full `64 KiB` `SPO1` Rollup Block (`DirectCall` + `FeeBump`)** | **845.6 µs** (`280,577` work) | N/A | — | **782.7 µs** (`280,577` work) | N/A | — |
 
 ---
 
@@ -186,7 +212,9 @@ cargo test --release --manifest-path rust/Cargo.toml -p kindliad-node
 
 `SpecMode::Kindliad` is the default across all crates (`Book::new()`, `Chain::new()`, `diff_at()`).
 Pass `SpecMode::KindeliaC` (`Book::with_spec_mode`, `Chain::with_spec_mode`, `diff_at_with_mode`)
-when testing exact C-implementation quirk compatibility.
+when testing exact C-implementation quirk compatibility, or `--mode rollup` (`SpecMode::Rollup`)
+for segregated binary calldata/witnesses, `clmul`, 12-round `TurboSHAKE256` intrinsics, `HashedTrie`,
+8-leaf `XMSS-micro`, and `FeeBump`.
 
 ---
 

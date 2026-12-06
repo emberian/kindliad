@@ -155,6 +155,7 @@ jobs:
               "Kindliad.Spec.kindliad_vertical_stack",
               "Kindliad.Spec.ForkChoice.validBlockChain_supply_exact",
               "Kindliad.Spec.nanoBendVmRuntime_supportsTransferBody",
+              "Kindliad.Machine.evalIr_lowerFile_eq_evalDefFromFar",
           ]
           constructive_extractors = [
               "Kindliad.Crypto.extractBreak",
@@ -167,6 +168,9 @@ jobs:
               "Kindliad.Chain.headerChain_ancestry_or_collision",
               "Kindliad.Extensions.receiptChain_collision_extractor",
               "Kindliad.Extensions.headerCheckpointSync_sound",
+              "Kindliad.Rollup.xmssMicro_authPath_binding",
+              "Kindliad.Rollup.xmssMicro8_retry_security",
+              "Kindliad.Rollup.witnessCommitment_binding",
           ]
           all_decls = standard_theorems + constructive_extractors
 

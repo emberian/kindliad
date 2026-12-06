@@ -1,8 +1,255 @@
 //! Shared 64-bit `Val` encoding, flat 16-byte-cell bump + kept heap, far-read working-set
 //! model, and `val_pay` / `val_keep` / `val_size` / `val_show` matching `nanobend.c` and `SPEC.md`.
 
+use kindliad_sha3::{
+    digest50_from_words, digest50_to_words, hash_node50, sha3_256, steiner_octopus_root50,
+    turboshake256, Digest50, Hash, DIGEST50_BYTES, TURBOSHAKE256_RATE,
+};
+
 use crate::jit_mem::MmapArena;
-use crate::types::{Book, TypeNode, TypeTag};
+use crate::types::{Book, RollupIntrinsic, TypeNode, TypeTag};
+
+/// Immutable per-run `(calldata, witness)` byte slices exposed to [`kindliad_sha3::SpecMode::Rollup`]
+/// via `[buf_sel ~@ idx]` (`Op::Rdb`) and `@5` / `@7` built-in intrinsics.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunInputSlices<'a> {
+    pub calldata: &'a [u8],
+    pub witness: &'a [u8],
+}
+
+impl<'a> RunInputSlices<'a> {
+    pub const EMPTY: Self = Self {
+        calldata: &[],
+        witness: &[],
+    };
+
+    #[inline]
+    pub const fn new(calldata: &'a [u8], witness: &'a [u8]) -> Self {
+        Self { calldata, witness }
+    }
+
+    /// Select immutable slice (`0 = calldata`, `1 = witness`, else empty).
+    #[inline]
+    pub const fn slice(&self, buf_sel: u64) -> &'a [u8] {
+        match buf_sel {
+            0 => self.calldata,
+            1 => self.witness,
+            _ => &[],
+        }
+    }
+
+    /// Exact total `[buf_sel ~@ idx]` evaluation:
+    /// - `idx == u64::MAX`: returns `slice.len() as u64`.
+    /// - Otherwise reads little-endian `u64` at byte offset `idx * 8`, zero-padded on partial
+    ///   `1..7` byte tails, returning `0` on overflow or out-of-bounds offset.
+    #[inline]
+    pub fn read_word(&self, buf_sel: u64, idx: u64) -> u64 {
+        let slice = self.slice(buf_sel);
+        if idx == u64::MAX {
+            return slice.len() as u64;
+        }
+        let Some(byte_off) = idx.checked_mul(8) else {
+            return 0;
+        };
+        let Ok(off) = usize::try_from(byte_off) else {
+            return 0;
+        };
+        if off >= slice.len() {
+            return 0;
+        }
+        let rem = slice.len() - off;
+        if rem >= 8 {
+            u64::from_le_bytes(slice[off..off + 8].try_into().unwrap())
+        } else {
+            let mut buf = [0u8; 8];
+            buf[..rem].copy_from_slice(&slice[off..]);
+            u64::from_le_bytes(buf)
+        }
+    }
+}
+
+#[inline]
+fn charge_fuel(fuel: &mut u64, amount: u64) -> Result<(), ()> {
+    if *fuel < amount {
+        *fuel = 0;
+        Err(())
+    } else {
+        *fuel -= amount;
+        Ok(())
+    }
+}
+
+#[inline]
+fn read_hash_priced(
+    heap: &mut Heap,
+    v: Val,
+    fuel: &mut u64,
+    cold_left: &mut u64,
+) -> Result<[u64; 4], ()> {
+    let [w0, p1] = heap.read_cell_priced(v, fuel, cold_left)?;
+    let [w1, p2] = heap.read_cell_priced(p1, fuel, cold_left)?;
+    let [w2, w3] = heap.read_cell_priced(p2, fuel, cold_left)?;
+    Ok([w0, w1, w2, w3])
+}
+
+#[inline]
+fn alloc_hash_val(heap: &mut Heap, h: Hash) -> Result<Val, ()> {
+    let w0 = u64::from_le_bytes(h[0..8].try_into().unwrap());
+    let w1 = u64::from_le_bytes(h[8..16].try_into().unwrap());
+    let w2 = u64::from_le_bytes(h[16..24].try_into().unwrap());
+    let w3 = u64::from_le_bytes(h[24..32].try_into().unwrap());
+    let p2 = heap.try_alloc_run_pair(w2, w3).ok_or(())?;
+    let p1 = heap.try_alloc_run_pair(w1, p2).ok_or(())?;
+    heap.try_alloc_run_pair(w0, p1).ok_or(())
+}
+
+#[inline]
+fn read_digest50_words_priced(
+    heap: &mut Heap,
+    v: Val,
+    fuel: &mut u64,
+    cold_left: &mut u64,
+) -> Result<[u64; 7], ()> {
+    let [w0, p1] = heap.read_cell_priced(v, fuel, cold_left)?;
+    let [w1, p2] = heap.read_cell_priced(p1, fuel, cold_left)?;
+    let [w2, p3] = heap.read_cell_priced(p2, fuel, cold_left)?;
+    let [w3, p4] = heap.read_cell_priced(p3, fuel, cold_left)?;
+    let [w4, p5] = heap.read_cell_priced(p4, fuel, cold_left)?;
+    let [w5, w6] = heap.read_cell_priced(p5, fuel, cold_left)?;
+    Ok([w0, w1, w2, w3, w4, w5, w6])
+}
+
+#[inline]
+fn alloc_digest50_val(heap: &mut Heap, d: &Digest50) -> Result<Val, ()> {
+    let w = digest50_to_words(d);
+    let p5 = heap.try_alloc_run_pair(w[5], w[6]).ok_or(())?;
+    let p4 = heap.try_alloc_run_pair(w[4], p5).ok_or(())?;
+    let p3 = heap.try_alloc_run_pair(w[3], p4).ok_or(())?;
+    let p2 = heap.try_alloc_run_pair(w[2], p3).ok_or(())?;
+    let p1 = heap.try_alloc_run_pair(w[1], p2).ok_or(())?;
+    heap.try_alloc_run_pair(w[0], p1).ok_or(())
+}
+
+/// Deterministic execution of built-in [`RollupIntrinsic`] (`@4..@7`), shared bit-for-bit
+/// between the AST reference interpreter (`interp.rs`) and native `aarch64`/`x86_64` JIT.
+pub fn exec_rollup_intrinsic(
+    intrinsic: RollupIntrinsic,
+    arg: Val,
+    heap: &mut Heap,
+    fuel: &mut u64,
+    cold_left: &mut u64,
+    inputs: RunInputSlices<'_>,
+) -> Result<Val, ()> {
+    match intrinsic {
+        RollupIntrinsic::Sha3_64 => {
+            let [left_v, right_v] = heap.read_cell_priced(arg, fuel, cold_left)?;
+            let lw = read_hash_priced(heap, left_v, fuel, cold_left)?;
+            let rw = read_hash_priced(heap, right_v, fuel, cold_left)?;
+            charge_fuel(fuel, 128)?;
+            let mut buf = [0u8; 64];
+            for i in 0..4 {
+                buf[8 * i..8 * i + 8].copy_from_slice(&lw[i].to_le_bytes());
+                buf[32 + 8 * i..32 + 8 * i + 8].copy_from_slice(&rw[i].to_le_bytes());
+            }
+            let h = sha3_256(&buf);
+            alloc_hash_val(heap, h)
+        }
+        RollupIntrinsic::Tshake256Slice => {
+            let [buf_and_domain, rest] = heap.read_cell_priced(arg, fuel, cold_left)?;
+            let [byte_off, byte_len] = heap.read_cell_priced(rest, fuel, cold_left)?;
+            let blocks = (byte_len / (TURBOSHAKE256_RATE as u64)).saturating_add(1);
+            let work = blocks.saturating_mul(64);
+            charge_fuel(fuel, work)?;
+            let slice = inputs.slice(buf_and_domain & 0xff);
+            let domain = (((buf_and_domain >> 8) & 0x7f) as u8).max(1);
+            let start = usize::try_from(byte_off)
+                .unwrap_or(slice.len())
+                .min(slice.len());
+            let end = byte_off
+                .checked_add(byte_len)
+                .and_then(|e| usize::try_from(e).ok())
+                .unwrap_or(slice.len())
+                .min(slice.len());
+            let mut out50 = [0u8; DIGEST50_BYTES];
+            turboshake256(&slice[start..end], domain, &mut out50);
+            alloc_digest50_val(heap, &out50)
+        }
+        RollupIntrinsic::TshakeNode50 => {
+            // Total algebraic 50-byte internal-node compression over `@3 Digest50` 7-tuples:
+            // `words[6]` is projected mod 2^16 (`words[6] as u16`) via `digest50_from_words`
+            // so `@6` remains total on every NanoBend `@3` inhabitant (`P2-1`).
+            let [left_v, right_v] = heap.read_cell_priced(arg, fuel, cold_left)?;
+            let lw = read_digest50_words_priced(heap, left_v, fuel, cold_left)?;
+            let rw = read_digest50_words_priced(heap, right_v, fuel, cold_left)?;
+            charge_fuel(fuel, 64)?;
+            let left = digest50_from_words(&lw);
+            let right = digest50_from_words(&rw);
+            let out50 = hash_node50(&left, &right);
+            alloc_digest50_val(heap, &out50)
+        }
+        RollupIntrinsic::OctopusVerify50 => {
+            // Boolean Steiner/Octopus proof verifier (`+$ = 3` valid, `-$ = 2` invalid):
+            // charges at least 64 work even on `(nl = 0, ns = 0)` (`P1-2`) and strictly rejects
+            // non-canonical root tuples with `expected_words[6] > 0xFFFF` (`P2-1`).
+            let [root_v, r1] = heap.read_cell_priced(arg, fuel, cold_left)?;
+            let [height, r2] = heap.read_cell_priced(r1, fuel, cold_left)?;
+            let [num_leaves, witness_byte_off] = heap.read_cell_priced(r2, fuel, cold_left)?;
+            let expected_words = read_digest50_words_priced(heap, root_v, fuel, cold_left)?;
+            let witness = inputs.witness;
+            let parsed = (|| -> Option<(usize, usize, usize, usize)> {
+                let off = usize::try_from(witness_byte_off).ok()?;
+                let nl = usize::try_from(num_leaves).ok()?;
+                let leaves_bytes = nl.checked_mul(58)?;
+                let sib_cnt_off = off.checked_add(leaves_bytes)?;
+                let sib_data_off = sib_cnt_off.checked_add(4)?;
+                if sib_data_off > witness.len() {
+                    return None;
+                }
+                let ns = u32::from_le_bytes(
+                    witness[sib_cnt_off..sib_data_off].try_into().unwrap(),
+                ) as usize;
+                let sib_bytes = ns.checked_mul(DIGEST50_BYTES)?;
+                let total_end = sib_data_off.checked_add(sib_bytes)?;
+                if total_end > witness.len() {
+                    return None;
+                }
+                Some((off, nl, sib_data_off, ns))
+            })();
+            let Some((off, nl, sib_data_off, ns)) = parsed else {
+                charge_fuel(fuel, 64)?;
+                return Ok(2);
+            };
+            let work = 64u64.saturating_mul((nl as u64).saturating_add(ns as u64).max(1));
+            charge_fuel(fuel, work)?;
+            if expected_words[6] > 0xFFFF || height >= usize::BITS as u64 {
+                return Ok(2);
+            }
+            let mut leaves: Vec<(usize, Digest50)> = Vec::with_capacity(nl);
+            for i in 0..nl {
+                let entry_off = off + i * 58;
+                let idx_u64 = u64::from_le_bytes(
+                    witness[entry_off..entry_off + 8].try_into().unwrap(),
+                );
+                let Ok(idx) = usize::try_from(idx_u64) else {
+                    return Ok(2);
+                };
+                let mut d = [0u8; DIGEST50_BYTES];
+                d.copy_from_slice(&witness[entry_off + 8..entry_off + 58]);
+                leaves.push((idx, d));
+            }
+            let mut siblings: Vec<Digest50> = Vec::with_capacity(ns);
+            for i in 0..ns {
+                let s_off = sib_data_off + i * DIGEST50_BYTES;
+                let mut d = [0u8; DIGEST50_BYTES];
+                d.copy_from_slice(&witness[s_off..s_off + DIGEST50_BYTES]);
+                siblings.push(d);
+            }
+            let expected = digest50_from_words(&expected_words);
+            let computed = steiner_octopus_root50(height as usize, &leaves, &siblings);
+            Ok(if computed == Some(expected) { 3 } else { 2 })
+        }
+    }
+}
 
 /// Packed 64-bit NanoBend value (identical layout across interpreter, JIT, and ledger).
 pub type Val = u64;

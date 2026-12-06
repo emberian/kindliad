@@ -20,10 +20,11 @@ use std::collections::HashMap;
 
 use crate::jit::{
     CTX_OFF_ARG0, CTX_OFF_BOOK_DISPATCH, CTX_OFF_BOOK_DISPATCH_LEN, CTX_OFF_BUMP,
-    CTX_OFF_FLAGS_PTR, CTX_OFF_FLOW_BASE, CTX_OFF_FLOW_LIMIT, CTX_OFF_FUEL, CTX_OFF_HALT_FUN,
-    CTX_OFF_HALT_SIDE, CTX_OFF_KEPT_PTR, CTX_OFF_LEFT, CTX_OFF_RESULT, CTX_OFF_RING_POS,
-    CTX_OFF_RING_PTR, CTX_OFF_RUN_HP, CTX_OFF_VERDICT, VERDICT_INVALID_ENTRY, VERDICT_NO_ARM,
-    VERDICT_OK, VERDICT_OUT_OF_STACK, VERDICT_OUT_OF_WORK,
+    CTX_OFF_CALLDATA_LEN, CTX_OFF_CALLDATA_PTR, CTX_OFF_FLAGS_PTR, CTX_OFF_FLOW_BASE,
+    CTX_OFF_FLOW_LIMIT, CTX_OFF_FUEL, CTX_OFF_HALT_FUN, CTX_OFF_HALT_SIDE, CTX_OFF_INTRINSIC_FN,
+    CTX_OFF_KEPT_PTR, CTX_OFF_LEFT, CTX_OFF_RESULT, CTX_OFF_RING_POS, CTX_OFF_RING_PTR,
+    CTX_OFF_RUN_HP, CTX_OFF_VERDICT, CTX_OFF_WITNESS_LEN, CTX_OFF_WITNESS_PTR,
+    VERDICT_INVALID_ENTRY, VERDICT_NO_ARM, VERDICT_OK, VERDICT_OUT_OF_STACK, VERDICT_OUT_OF_WORK,
 };
 use crate::lower::{IrFile, IrFun, IrOp, IrTarget};
 use crate::runtime::{CELL_PAGE, COLD_WORK, FULL, HOT, KEPT_WORK, ROW, ROW2, RUN_BASE_CELL, WINDOW};
@@ -55,6 +56,7 @@ const COND_EQ: u32 = 0;
 const COND_NE: u32 = 1;
 const COND_HS: u32 = 2;
 const COND_LO: u32 = 3;
+const COND_MI: u32 = 4;
 const COND_HI: u32 = 8;
 const COND_LS: u32 = 9;
 
@@ -63,6 +65,8 @@ pub struct Aarch64CompiledUnit {
     pub bytes: Vec<u8>,
     /// Byte offset of `extern "C" fn(ctx: *mut JitContext, entry_offset: usize)`.
     pub trampoline_off: usize,
+    /// Byte offsets of native built-in Rollup intrinsic stubs (`@4..@7`).
+    pub intrinsic_offs: [usize; 4],
     /// `(boxed_entry_off, unboxed_entry_off)` for each function in each compiled file.
     pub file_entries: Vec<Vec<(usize, usize)>>,
     /// Map from `BookDef` index to its compiled boxed entry byte offset.
@@ -74,15 +78,29 @@ struct Aarch64Asm {
     oow_label: usize,
     oos_label: usize,
     invalid_entry_label: usize,
+    use_hw_clmul: bool,
+}
+
+#[inline]
+pub fn host_has_aarch64_pmull() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
 }
 
 impl Aarch64Asm {
-    fn new() -> Self {
+    fn new(use_hw_clmul: bool) -> Self {
         Self {
             buf: Vec::with_capacity(16384),
             oow_label: 0,
             oos_label: 0,
             invalid_entry_label: 0,
+            use_hw_clmul,
         }
     }
 
@@ -485,7 +503,7 @@ impl Aarch64Asm {
     /// 4. `rt_read_old` (native kept + far-read working-set resolver)
     /// 5. `rt_signs` (native sign-chain boxing loop)
     /// 6. `trampoline` (`extern "C" fn(ctx: *mut JitContext, entry_ptr: *const u8)`)
-    fn emit_runtime(&mut self) -> Result<usize, String> {
+    fn emit_runtime(&mut self) -> Result<(usize, [usize; 4]), String> {
         // ---- Shared epilogue ----
         // Expects `ctx.verdict` already set (`VERDICT_OK` on normal return, or set by error path).
         let epilogue_common = self.here();
@@ -672,7 +690,39 @@ impl Aarch64Asm {
         self.str_u64(X1, CTX, CTX_OFF_VERDICT);
         self.br(EXIT_REG);
 
-        Ok(trampoline_off)
+        // ---- Rollup Built-in Intrinsic Stubs (`@4..@7`) ----
+        // Entry ABI: `SLOT_REGS[0]` (`x9`) = boxed `arg`, `LR` = caller return address.
+        let mut intrinsic_offs = [0usize; 4];
+        let mut stub_jumps = [0usize; 4];
+        for i in 0..4usize {
+            intrinsic_offs[i] = self.here();
+            self.mov_imm(X1, i as u64);
+            stub_jumps[i] = self.b();
+        }
+        let rt_rollup_intrinsic = self.here();
+        for site in stub_jumps {
+            self.patch_branch(site, rt_rollup_intrinsic)?;
+        }
+        // STP x29, x30, [sp, #-16]!  (save LR with 16-byte stack alignment)
+        self.emit(0xA9BF_7BFD);
+        self.str_u64(BP, CTX, CTX_OFF_BUMP);
+        self.str_u64(FL, CTX, CTX_OFF_FUEL);
+        self.mov(X0, CTX);
+        // X1 already holds intrinsic_id (0..=3)
+        self.mov(X2, SLOT_REGS[0]);
+        self.ldr_u64(X16, CTX, CTX_OFF_INTRINSIC_FN);
+        self.blr(X16);
+        // LDP x29, x30, [sp], #16  (restore LR & sp BEFORE checking verdict!)
+        self.emit(0xA8C1_7BFD);
+        self.ldr_u64(HP, CTX, CTX_OFF_RUN_HP);
+        self.ldr_u64(BP, CTX, CTX_OFF_BUMP);
+        self.ldr_u64(FL, CTX, CTX_OFF_FUEL);
+        self.ldr_u64(X1, CTX, CTX_OFF_VERDICT);
+        self.cbz_skip_one(X1);
+        self.br(EXIT_REG);
+        self.ret();
+
+        Ok((trampoline_off, intrinsic_offs))
     }
 
     fn emit_opr(&mut self, op: Op, d: u32, x: u32, y: u32) {
@@ -729,6 +779,138 @@ impl Aarch64Asm {
                 self.cmp_reg(x, y);
                 self.mov_imm(d, 2);
                 self.emit(0x9A80_0400 | (d << 16) | (COND_HS << 12) | (d << 5) | d);
+            }
+            Op::Clm => {
+                if self.use_hw_clmul {
+                    // fmov d0, x; fmov d1, y; pmull v0.1q, v0.1d, v1.1d; fmov d, d0
+                    self.emit(0x9E67_0000 | (x << 5));
+                    self.emit(0x9E67_0000 | (y << 5) | 1);
+                    self.emit(0x0EE1_E000);
+                    self.emit(0x9E66_0000 | d);
+                } else {
+                    // Constant-time 64-step base ARMv8.0-A scalar fallback (`P1-1`).
+                    self.mov(X16, x);
+                    self.mov(X17, y);
+                    self.mov_imm(X1, 0);
+                    self.mov_imm(X2, 64);
+                    let loop_at = self.here();
+                    // eor x8, x1, x16
+                    self.emit(0xCA00_0000 | (X16 << 16) | (X1 << 5) | X8);
+                    // tst x17, #1  (ands xzr, x17, #1)
+                    self.emit(0xF240_001F | (X17 << 5));
+                    // csel x1, x8, x1, NE
+                    self.emit(0x9A80_0000 | (X1 << 16) | (COND_NE << 12) | (X8 << 5) | X1);
+                    self.lsl_imm(X16, X16, 1);
+                    self.lsr_imm(X17, X17, 1);
+                    self.sub_imm(X2, X2, 1);
+                    let back = self.cbnz(X2);
+                    self.patch_branch(back, loop_at).unwrap();
+                    self.mov(d, X1);
+                }
+            }
+            Op::Clh => {
+                if self.use_hw_clmul {
+                    // fmov d0, x; fmov d1, y; pmull v0.1q, v0.1d, v1.1d; umov d, v0.d[1]
+                    self.emit(0x9E67_0000 | (x << 5));
+                    self.emit(0x9E67_0000 | (y << 5) | 1);
+                    self.emit(0x0EE1_E000);
+                    self.emit(0x4E18_3C00 | d);
+                } else {
+                    // Constant-time 63-step base ARMv8.0-A scalar fallback (`P1-1`):
+                    // clmul_hi(x, y) = XOR_{m=1..63} ((y >> (64 - m)) & 1) * (x >> m).
+                    self.lsr_imm(X16, x, 1);
+                    self.mov(X17, y);
+                    self.mov_imm(X1, 0);
+                    self.mov_imm(X2, 63);
+                    let loop_at = self.here();
+                    // eor x8, x1, x16
+                    self.emit(0xCA00_0000 | (X16 << 16) | (X1 << 5) | X8);
+                    // cmp x17, #0  (sets N = bit 63 of x17)
+                    self.cmp_imm(X17, 0);
+                    // csel x1, x8, x1, MI
+                    self.emit(0x9A80_0000 | (X1 << 16) | (COND_MI << 12) | (X8 << 5) | X1);
+                    self.lsr_imm(X16, X16, 1);
+                    self.lsl_imm(X17, X17, 1);
+                    self.sub_imm(X2, X2, 1);
+                    let back = self.cbnz(X2);
+                    self.patch_branch(back, loop_at).unwrap();
+                    self.mov(d, X1);
+                }
+            }
+            Op::Rdb => {
+                // Zero-copy inline bounds-checked (calldata, witness) word read (`[buf_sel ~@ idx]`).
+                // Save inputs before touching `d`, `X1`, `X8`, `X16`, `X17` (`X1` is never `d` or a `SLOT_REG`).
+                self.mov(X16, x); // buf_sel
+                self.mov(X17, y); // idx
+                let check_wit = self.cbnz(X16);
+                // buf_sel == 0 -> calldata
+                self.ldr_u64(X16, CTX, CTX_OFF_CALLDATA_PTR);
+                self.ldr_u64(X8, CTX, CTX_OFF_CALLDATA_LEN);
+                let have_slice_cd = self.b();
+
+                let check_wit_at = self.here();
+                self.patch_branch(check_wit, check_wit_at).unwrap();
+                self.cmp_imm(X16, 1);
+                let bad_sel = self.b_cond(COND_NE);
+                // buf_sel == 1 -> witness
+                self.ldr_u64(X16, CTX, CTX_OFF_WITNESS_PTR);
+                self.ldr_u64(X8, CTX, CTX_OFF_WITNESS_LEN);
+
+                let have_slice_at = self.here();
+                self.patch_branch(have_slice_cd, have_slice_at).unwrap();
+                // idx == u64::MAX  <=>  idx.wrapping_add(1) == 0
+                self.add_imm(d, X17, 1);
+                let is_len_query = self.cbz(d);
+                // Guard idx * 8 overflow: reject (idx >> 61) != 0
+                self.lsr_imm(d, X17, 61);
+                let idx_ovf = self.cbnz(d);
+                // byte_off = idx << 3; reject if byte_off >= len
+                self.lsl_imm(X17, X17, 3);
+                self.cmp_reg(X17, X8);
+                let oob = self.b_cond(COND_HS);
+                // X8 = rem = len - byte_off; X16 = ptr + byte_off
+                self.emit(0xCB00_0000 | (X17 << 16) | (X8 << 5) | X8);
+                self.emit(0x8B00_0000 | (X17 << 16) | (X16 << 5) | X16);
+                self.cmp_imm(X8, 8);
+                let is_tail = self.b_cond(COND_LO);
+                // Fast 8-byte unaligned LE load
+                self.ldr_u64(d, X16, 0);
+                let done_fast = self.b();
+
+                // Partial 1..7 byte LE zero-padded tail loop
+                let tail_at = self.here();
+                self.patch_branch(is_tail, tail_at).unwrap();
+                self.mov_imm(d, 0);
+                self.mov_imm(X17, 0); // bit shift
+                let tail_loop = self.here();
+                // LDRB W1, [X16, #0]
+                self.emit(0x3940_0000 | (X16 << 5) | X1);
+                // LSLV X1, X1, X17
+                self.emit(0x9AC0_2000 | (X17 << 16) | (X1 << 5) | X1);
+                // ORR d, d, X1
+                self.emit(0xAA00_0000 | (X1 << 16) | (d << 5) | d);
+                self.add_imm(X16, X16, 1);
+                self.add_imm(X17, X17, 8);
+                self.subs_imm(X8, X8, 1);
+                let loop_back = self.b_cond(COND_NE);
+                self.patch_branch(loop_back, tail_loop).unwrap();
+                let done_tail = self.b();
+
+                let ret_len_at = self.here();
+                self.patch_branch(is_len_query, ret_len_at).unwrap();
+                self.mov(d, X8);
+                let done_len = self.b();
+
+                let ret_zero_at = self.here();
+                self.patch_branch(bad_sel, ret_zero_at).unwrap();
+                self.patch_branch(idx_ovf, ret_zero_at).unwrap();
+                self.patch_branch(oob, ret_zero_at).unwrap();
+                self.mov_imm(d, 0);
+
+                let done_at = self.here();
+                self.patch_branch(done_fast, done_at).unwrap();
+                self.patch_branch(done_tail, done_at).unwrap();
+                self.patch_branch(done_len, done_at).unwrap();
             }
         }
     }
@@ -1098,7 +1280,7 @@ impl Aarch64Asm {
                 IrOp::OprIR { op, dst, imm, rhs } => {
                     let ry = self.load_slot(rhs, X2);
                     let rd = self.dst_slot(dst, X0);
-                    let rx = if imm == 0 {
+                    let rx = if imm == 0 && !op.is_rollup_only() {
                         SP_ZR
                     } else {
                         self.mov_imm(X1, imm);
@@ -1244,8 +1426,16 @@ pub fn compile_aarch64(
     files: &[IrFile],
     book_map: &[(u32, usize, usize)],
 ) -> Result<Aarch64CompiledUnit, String> {
-    let mut asm = Aarch64Asm::new();
-    let trampoline_off = asm.emit_runtime()?;
+    compile_aarch64_with_options(files, book_map, host_has_aarch64_pmull())
+}
+
+pub fn compile_aarch64_with_options(
+    files: &[IrFile],
+    book_map: &[(u32, usize, usize)],
+    use_hw_clmul: bool,
+) -> Result<Aarch64CompiledUnit, String> {
+    let mut asm = Aarch64Asm::new(use_hw_clmul);
+    let (trampoline_off, intrinsic_offs) = asm.emit_runtime()?;
 
     let mut file_entries: Vec<Vec<(usize, usize)>> = Vec::with_capacity(files.len());
     let mut call_patches: Vec<(usize, usize, IrTarget)> = Vec::new();
@@ -1278,6 +1468,7 @@ pub fn compile_aarch64(
     Ok(Aarch64CompiledUnit {
         bytes: asm.buf,
         trampoline_off,
+        intrinsic_offs,
         file_entries,
         book_entries,
     })

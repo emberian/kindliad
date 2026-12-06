@@ -16,10 +16,11 @@ use std::collections::HashMap;
 
 use crate::jit::{
     CTX_OFF_ARG0, CTX_OFF_BOOK_DISPATCH, CTX_OFF_BOOK_DISPATCH_LEN, CTX_OFF_BUMP,
-    CTX_OFF_FLAGS_PTR, CTX_OFF_FLOW_BASE, CTX_OFF_FLOW_LIMIT, CTX_OFF_FUEL, CTX_OFF_HALT_FUN,
-    CTX_OFF_HALT_SIDE, CTX_OFF_KEPT_PTR, CTX_OFF_LEFT, CTX_OFF_RESULT, CTX_OFF_RING_POS,
-    CTX_OFF_RING_PTR, CTX_OFF_RUN_HP, CTX_OFF_VERDICT, VERDICT_INVALID_ENTRY, VERDICT_NO_ARM,
-    VERDICT_OK, VERDICT_OUT_OF_STACK, VERDICT_OUT_OF_WORK,
+    CTX_OFF_CALLDATA_LEN, CTX_OFF_CALLDATA_PTR, CTX_OFF_FLAGS_PTR, CTX_OFF_FLOW_BASE,
+    CTX_OFF_FLOW_LIMIT, CTX_OFF_FUEL, CTX_OFF_HALT_FUN, CTX_OFF_HALT_SIDE, CTX_OFF_INTRINSIC_FN,
+    CTX_OFF_KEPT_PTR, CTX_OFF_LEFT, CTX_OFF_RESULT, CTX_OFF_RING_POS, CTX_OFF_RING_PTR,
+    CTX_OFF_RUN_HP, CTX_OFF_VERDICT, CTX_OFF_WITNESS_LEN, CTX_OFF_WITNESS_PTR,
+    VERDICT_INVALID_ENTRY, VERDICT_NO_ARM, VERDICT_OK, VERDICT_OUT_OF_STACK, VERDICT_OUT_OF_WORK,
 };
 use crate::lower::{IrFile, IrFun, IrOp, IrTarget};
 use crate::runtime::{CELL_PAGE, COLD_WORK, FULL, HOT, KEPT_WORK, ROW, ROW2, RUN_BASE_CELL, WINDOW};
@@ -55,6 +56,8 @@ const CC_A: u8 = 0x7; // unsigned >  (CF=0 && ZF=0)
 pub struct X86CompiledUnit {
     pub bytes: Vec<u8>,
     pub trampoline_off: usize,
+    /// Byte offsets of native built-in Rollup intrinsic stubs (`@4..@7`).
+    pub intrinsic_offs: [usize; 4],
     pub file_entries: Vec<Vec<(usize, usize)>>,
     pub book_entries: HashMap<u32, usize>,
 }
@@ -67,10 +70,24 @@ struct X86Asm {
     invalid_entry_off: usize,
     rt_old_off: usize,
     rt_signs_off: usize,
+    use_hw_clmul: bool,
+}
+
+#[inline]
+pub fn host_has_x86_64_pclmulqdq() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 impl X86Asm {
-    fn new() -> Self {
+    fn new(use_hw_clmul: bool) -> Self {
         Self {
             buf: Vec::with_capacity(16384),
             epilogue_off: 0,
@@ -79,6 +96,7 @@ impl X86Asm {
             invalid_entry_off: 0,
             rt_old_off: 0,
             rt_signs_off: 0,
+            use_hw_clmul,
         }
     }
 
@@ -499,7 +517,7 @@ impl X86Asm {
         self.patch_rel32(done, done_at)
     }
 
-    fn emit_runtime(&mut self) -> Result<usize, String> {
+    fn emit_runtime(&mut self) -> Result<(usize, [usize; 4]), String> {
         // ---- Common epilogue ----
         self.epilogue_off = self.here();
         self.str_u64(RAX, RBX, CTX_OFF_RESULT as i32);
@@ -712,7 +730,52 @@ impl X86Asm {
         self.str_u64(RDX, RBX, CTX_OFF_VERDICT as i32);
         self.jmp_to(self.epilogue_off)?;
 
-        Ok(trampoline_off)
+        // ---- Rollup Built-in Intrinsic Stubs (`@4..@7`) ----
+        // Entry ABI: `SLOT_REGS[0]` (`R8`) = boxed `arg`, `[R12 + 0]` = return address.
+        // Note: `rsp % 16 == 8` inside JIT execution (8B call ret + 6*8B pushes), so subtract 8
+        // before `call rax` for 16-byte System V AMD64 stack alignment and restore before exit!
+        let mut intrinsic_offs = [0usize; 4];
+        let mut stub_jmps = [0usize; 4];
+        for i in 0..4usize {
+            intrinsic_offs[i] = self.here();
+            self.mov_imm64(RSI, i as u64);
+            stub_jmps[i] = self.jmp_placeholder();
+        }
+        let rt_rollup_intrinsic = self.here();
+        for site in stub_jmps {
+            self.patch_rel32(site, rt_rollup_intrinsic)?;
+        }
+        self.str_u64(R15, RBX, CTX_OFF_BUMP as i32);
+        self.str_u64(R14, RBX, CTX_OFF_FUEL as i32);
+        self.mov_rr(RDI, RBX);
+        // RSI already holds intrinsic_id (0..=3)
+        self.mov_rr(RDX, SLOT_REGS[0]);
+        self.ldr_u64(RAX, RBX, CTX_OFF_INTRINSIC_FN as i32);
+        // sub rsp, 8
+        self.rex(true, 0, 0, 4);
+        self.b(0x83);
+        self.modrm_rr(5, 4);
+        self.b(8);
+        // call rax
+        self.b(0xFF);
+        self.modrm_rr(2, RAX);
+        // add rsp, 8 (restore rsp BEFORE checking verdict / epilogue jump!)
+        self.rex(true, 0, 0, 4);
+        self.b(0x83);
+        self.modrm_rr(0, 4);
+        self.b(8);
+        self.ldr_u64(R13, RBX, CTX_OFF_RUN_HP as i32);
+        self.ldr_u64(R15, RBX, CTX_OFF_BUMP as i32);
+        self.ldr_u64(R14, RBX, CTX_OFF_FUEL as i32);
+        self.ldr_u64(RDX, RBX, CTX_OFF_VERDICT as i32);
+        self.test_rr(RDX, RDX);
+        self.jcc_to(CC_NE, self.epilogue_off)?;
+        // jmp qword ptr [r12 + 0] (RAX already holds return Val)
+        self.rex(false, 0, 0, R12);
+        self.b(0xFF);
+        self.modrm_mem_disp32(4, R12, 0);
+
+        Ok((trampoline_off, intrinsic_offs))
     }
 
     fn emit_opr(&mut self, op: Op, d: u8, x: u8, y: u8) {
@@ -815,6 +878,152 @@ impl X86Asm {
                 self.b(0xB6);
                 self.modrm_rr(RAX, RAX);
                 self.add_imm(RAX, 2);
+                self.mov_rr(d, RAX);
+            }
+            Op::Clm | Op::Clh => {
+                if self.use_hw_clmul {
+                    // movq xmm0, x
+                    self.b(0x66);
+                    self.rex(true, 0, 0, x);
+                    self.b(0x0F);
+                    self.b(0x6E);
+                    self.modrm_rr(0, x);
+                    // movq xmm1, y
+                    self.b(0x66);
+                    self.rex(true, 0, 0, y);
+                    self.b(0x0F);
+                    self.b(0x6E);
+                    self.modrm_rr(1, y);
+                    // pclmulqdq xmm0, xmm1, 0x00
+                    self.buf
+                        .extend_from_slice(&[0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00]);
+                    if op == Op::Clm {
+                        // movq d, xmm0
+                        self.b(0x66);
+                        self.rex(true, 0, 0, d);
+                        self.b(0x0F);
+                        self.b(0x7E);
+                        self.modrm_rr(0, d);
+                    } else {
+                        // pextrq d, xmm0, 1
+                        self.b(0x66);
+                        self.rex(true, 0, 0, d);
+                        self.b(0x0F);
+                        self.b(0x3A);
+                        self.b(0x16);
+                        self.modrm_rr(0, d);
+                        self.b(0x01);
+                    }
+                } else {
+                    // Constant-time base x86-64 scalar carryless mul fallback (`P1-1`).
+                    self.mov_rr(RDI, x);
+                    self.mov_rr(RSI, y);
+                    if op == Op::Clh {
+                        self.shr_imm(RDI, 1);
+                    }
+                    self.mov_imm64(RAX, 0);
+                    self.mov_imm64(RCX, if op == Op::Clm { 64 } else { 63 });
+                    let loop_at = self.here();
+                    self.mov_rr(RDX, RAX);
+                    self.xor_rr(RDX, RDI);
+                    self.bt_imm(RSI, if op == Op::Clm { 0 } else { 63 });
+                    // cmovb rax, rdx  (move if CF == 1)
+                    self.rex(true, RAX, 0, RDX);
+                    self.b(0x0F);
+                    self.b(0x42);
+                    self.modrm_rr(RAX, RDX);
+                    if op == Op::Clm {
+                        self.shl_imm(RDI, 1);
+                        self.shr_imm(RSI, 1);
+                    } else {
+                        self.shr_imm(RDI, 1);
+                        self.shl_imm(RSI, 1);
+                    }
+                    self.sub_imm(RCX, 1);
+                    self.jcc_to(CC_NE, loop_at).unwrap();
+                    self.mov_rr(d, RAX);
+                }
+            }
+            Op::Rdb => {
+                // Zero-copy inline bounds-checked (calldata, witness) word read (`[buf_sel ~@ idx]`).
+                // Save inputs first (`x` is never `RAX`, `y` is never `RDX`).
+                self.mov_rr(RAX, x); // buf_sel
+                self.mov_rr(RDX, y); // idx
+                self.test_rr(RAX, RAX);
+                let check_wit = self.jcc_placeholder(CC_NE);
+                // buf_sel == 0 -> calldata
+                self.ldr_u64(RDI, RBX, CTX_OFF_CALLDATA_PTR as i32);
+                self.ldr_u64(RSI, RBX, CTX_OFF_CALLDATA_LEN as i32);
+                let have_slice_cd = self.jmp_placeholder();
+
+                let check_wit_at = self.here();
+                self.patch_rel32(check_wit, check_wit_at).unwrap();
+                self.cmp_imm32(RAX, 1);
+                let bad_sel = self.jcc_placeholder(CC_NE);
+                // buf_sel == 1 -> witness
+                self.ldr_u64(RDI, RBX, CTX_OFF_WITNESS_PTR as i32);
+                self.ldr_u64(RSI, RBX, CTX_OFF_WITNESS_LEN as i32);
+
+                let have_slice_at = self.here();
+                self.patch_rel32(have_slice_cd, have_slice_at).unwrap();
+                // idx == u64::MAX -> return len
+                self.cmp_imm32(RDX, -1);
+                let is_len_query = self.jcc_placeholder(CC_E);
+                // Guard idx * 8 overflow: reject (idx >> 61) != 0
+                self.mov_rr(RAX, RDX);
+                self.shr_imm(RAX, 61);
+                self.test_rr(RAX, RAX);
+                let idx_ovf = self.jcc_placeholder(CC_NE);
+                // byte_off = idx << 3; reject if byte_off >= len
+                self.shl_imm(RDX, 3);
+                self.cmp_rr(RDX, RSI);
+                let oob = self.jcc_placeholder(CC_AE);
+                // RSI = rem = len - byte_off; RDI = ptr + byte_off
+                self.sub_rr(RSI, RDX);
+                self.add_rr(RDI, RDX);
+                self.cmp_imm32(RSI, 8);
+                let is_tail = self.jcc_placeholder(CC_B);
+                // Fast 8-byte unaligned LE load
+                self.ldr_u64(RAX, RDI, 0);
+                let done_fast = self.jmp_placeholder();
+
+                // Partial 1..7 byte LE zero-padded tail loop
+                let tail_at = self.here();
+                self.patch_rel32(is_tail, tail_at).unwrap();
+                self.mov_imm64(RAX, 0);
+                self.mov_imm64(RCX, 0); // bit shift
+                let tail_loop = self.here();
+                // movzx rdx, byte ptr [rdi]
+                self.rex(true, RDX, 0, RDI);
+                self.b(0x0F);
+                self.b(0xB6);
+                self.modrm_mem_disp32(RDX, RDI, 0);
+                // shl rdx, cl
+                self.rex(true, 0, 0, RDX);
+                self.b(0xD3);
+                self.modrm_rr(4, RDX);
+                self.or_rr(RAX, RDX);
+                self.add_imm(RDI, 1);
+                self.add_imm(RCX, 8);
+                self.sub_imm(RSI, 1);
+                self.jcc_to(CC_NE, tail_loop).unwrap();
+                let done_tail = self.jmp_placeholder();
+
+                let ret_len_at = self.here();
+                self.patch_rel32(is_len_query, ret_len_at).unwrap();
+                self.mov_rr(RAX, RSI);
+                let done_len = self.jmp_placeholder();
+
+                let ret_zero_at = self.here();
+                self.patch_rel32(bad_sel, ret_zero_at).unwrap();
+                self.patch_rel32(idx_ovf, ret_zero_at).unwrap();
+                self.patch_rel32(oob, ret_zero_at).unwrap();
+                self.mov_imm64(RAX, 0);
+
+                let done_at = self.here();
+                self.patch_rel32(done_fast, done_at).unwrap();
+                self.patch_rel32(done_tail, done_at).unwrap();
+                self.patch_rel32(done_len, done_at).unwrap();
                 self.mov_rr(d, RAX);
             }
         }
@@ -1268,8 +1477,16 @@ pub fn compile_x86_64(
     files: &[IrFile],
     book_map: &[(u32, usize, usize)],
 ) -> Result<X86CompiledUnit, String> {
-    let mut asm = X86Asm::new();
-    let trampoline_off = asm.emit_runtime()?;
+    compile_x86_64_with_options(files, book_map, host_has_x86_64_pclmulqdq())
+}
+
+pub fn compile_x86_64_with_options(
+    files: &[IrFile],
+    book_map: &[(u32, usize, usize)],
+    use_hw_clmul: bool,
+) -> Result<X86CompiledUnit, String> {
+    let mut asm = X86Asm::new(use_hw_clmul);
+    let (trampoline_off, intrinsic_offs) = asm.emit_runtime()?;
 
     let mut file_entries: Vec<Vec<(usize, usize)>> = Vec::with_capacity(files.len());
     let mut call_patches: Vec<(usize, usize, IrTarget)> = Vec::new();
@@ -1302,6 +1519,7 @@ pub fn compile_x86_64(
     Ok(X86CompiledUnit {
         bytes: asm.buf,
         trampoline_off,
+        intrinsic_offs,
         file_entries,
         book_entries,
     })

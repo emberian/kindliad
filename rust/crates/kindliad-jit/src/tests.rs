@@ -607,7 +607,7 @@ fn heap_with_run_capacity_panics_cleanly_on_overflow() {
 
 #[test]
 fn multi_file_jit_exceeding_1_2_mib_emitted_code_compiles_and_executes() {
-    // Reproduces Opus P0-6: compile multiple <64 KiB Book files into a single JIT unit
+    // Compile multiple <64 KiB Book files into a single JIT unit
     // exceeding 1.2 MiB (> ±1 MiB 19-bit ARM64 `b.cond` range from `oow_label` at offset 0)
     // and verify both `aarch64` and `x86_64` backends emit and execute cleanly!
     let mut book = Book::new();
@@ -1615,7 +1615,7 @@ fn frontend_and_incremental_jit_linear_scaling_and_small_stack_safety() {
 
 #[test]
 fn aarch64_mat_branch_relaxation_over_32kib_with_12_live_slots() {
-    // 1. End-to-end NanoBend repro (Opus P0-1): a function with `Mat` (`λ{ -: ...; +: ... }`)
+    // 1. End-to-end NanoBend repro: a function with `Mat` (`λ{ -: ...; +: ... }`)
     //    and >= 12 live `U64` register slots whose first (`-:`) arm makes 220 (and 300) non-tail
     //    `@0(...)` calls (> 32 KiB of emitted AArch64 code between `MatBranch` and `else_label`).
     let mut book = Book::new();
@@ -1830,7 +1830,7 @@ fn aarch64_mat_branch_relaxation_over_32kib_with_12_live_slots() {
 
 #[test]
 fn incremental_jit_history_independent_flow_limit_and_per_unit_fun_names() {
-    // 1. Opus P0-2: compiling a huge-frame `BookFile` (`max_slot >= 6000 > 4096`) into
+    // 1. Compiling a huge-frame `BookFile` (`max_slot >= 6000 > 4096`) into
     //    `IncrementalJit` MUST NOT alter `flow_limit` or change the `Ok` vs `OutOfStack` verdict
     //    of an unrelated function!
     let mut book = Book::new();
@@ -1890,7 +1890,7 @@ fn incremental_jit_history_independent_flow_limit_and_per_unit_fun_names() {
         }
     }
 
-    // 2. Opus P1-5: compiling `File 1` BEFORE `File 0` and then rolling back `File 1` (removing
+    // 2. Compiling `File 1` BEFORE `File 0` and then rolling back `File 1` (removing
     //    from the front/middle of `book_units` while `File 0` survives at the back) must drop
     //    `File 1`'s function names immediately and keep `File 0`'s `NoArm` name exact!
     let mut book2 = Book::new();
@@ -1937,7 +1937,7 @@ fn incremental_jit_history_independent_flow_limit_and_per_unit_fun_names() {
 
 #[test]
 fn interpreter_and_jit_deep_non_tail_recursion_above_2p20() {
-    // Opus P0-3: `Eval.lean` bounds `peakStack <= spent + 1` with no `2^20` cap.
+    // `Eval.lean` bounds `peakStack <= spent + 1` with no `2^20` cap.
     // Non-tail `f(n) = [1 + f([n - 1])]` at `n = (1 << 20) + 5 = 1_048_581` (`> 2^20`) with
     // `fuel = 1 << 24` must succeed identically in BOTH `Interpreter` and `CompiledJit`!
     let deep_src = r#"
@@ -1994,7 +1994,7 @@ fn interpreter_and_jit_deep_non_tail_recursion_above_2p20() {
 #[test]
 fn kindliad_post_order_work_timing_seen_first_var_any_and_multiline_tup_line() {
     // 1. Exact post-subexpression work timing (`f1..f5`) and `VarMark::Any` (`λ+x.`) `seen_first`
-    //    charging under `SpecMode::Kindliad` (`neon_eye_lean_stack` P0-5):
+    //    charging under `SpecMode::Kindliad`:
     //    - `fail : (⊤ | ⊤) → U64 = λ{ -: λ$ 0; };` called with `+$` (`1` = right arm) fails with
     //      `NoArm` after paying:
     //        call(1) + mat(1) = 2 work inside `fail`.
@@ -2123,5 +2123,1436 @@ fn kindliad_post_order_work_timing_seen_first_var_any_and_multiline_tup_line() {
     assert!(
         err_msg.contains("line 3"),
         "multiline tuple element error should report line 3, got: {err_msg}"
+    );
+}
+
+// ============================================================================
+// SpecMode::Rollup VM + arm64/x86_64 PMULL/PCLMULQDQ + Rdb + @4..@7 Tests & Bench
+// ============================================================================
+
+fn gf2_64_mul_ref(a: u64, b: u64) -> u64 {
+    let (lo, hi) = clmul_128(a, b);
+    let (r1, ov) = clmul_128(hi, 0x1b);
+    let (r2, ov2) = clmul_128(ov, 0x1b);
+    debug_assert_eq!(ov2, 0);
+    lo ^ r1 ^ r2
+}
+
+fn gf2_128_mul_ref(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    // GF(2^128) mod X^128 + X^7 + X^2 + X + 1 (0x87, GHASH/GCM irreducible pentanomial)
+    let (p0_lo, p0_hi) = clmul_128(a_lo, b_lo);
+    let (p1_lo, p1_hi) = clmul_128(a_hi, b_hi);
+    let (pm_lo, pm_hi) = clmul_128(a_lo ^ a_hi, b_lo ^ b_hi);
+    let mid_lo = pm_lo ^ p0_lo ^ p1_lo;
+    let mid_hi = pm_hi ^ p0_hi ^ p1_hi;
+    let t0 = p0_lo;
+    let t1 = p0_hi ^ mid_lo;
+    let t2 = p1_lo ^ mid_hi;
+    let t3 = p1_hi;
+    // Reduce (t2, t3) * X^128 mod (X^128 + 0x87):
+    // X^128 ≡ 0x87, X^192 ≡ 0x87 * X^64
+    let (r3_lo, r3_hi) = clmul_128(t3, 0x87); // r3_lo at X^64, r3_hi at X^128 (deg <= 6)
+    let (r2_lo, r2_hi) = clmul_128(t2 ^ r3_hi, 0x87); // r2_lo at X^0, r2_hi at X^64
+    (t0 ^ r2_lo, t1 ^ r3_lo ^ r2_hi)
+}
+
+fn unpack_hash_val(heap: &Heap, v: Val) -> kindliad_sha3::Hash {
+    let (w0, p1) = heap.val_open(v);
+    let (w1, p2) = heap.val_open(p1);
+    let (w2, w3) = heap.val_open(p2);
+    kindliad_sha3::hash_from(&[w0, w1, w2, w3])
+}
+
+fn pack_hash_val(heap: &mut Heap, h: kindliad_sha3::Hash) -> Val {
+    let w0 = kindliad_sha3::hash_numb(h, 0);
+    let w1 = kindliad_sha3::hash_numb(h, 1);
+    let w2 = kindliad_sha3::hash_numb(h, 2);
+    let w3 = kindliad_sha3::hash_numb(h, 3);
+    let p2 = heap.val_pair(w2, w3);
+    let p1 = heap.val_pair(w1, p2);
+    heap.val_pair(w0, p1)
+}
+
+fn unpack_digest50_val(heap: &Heap, v: Val) -> kindliad_sha3::Digest50 {
+    let (w0, p1) = heap.val_open(v);
+    let (w1, p2) = heap.val_open(p1);
+    let (w2, p3) = heap.val_open(p2);
+    let (w3, p4) = heap.val_open(p3);
+    let (w4, p5) = heap.val_open(p4);
+    let (w5, w6) = heap.val_open(p5);
+    assert!(w6 <= 0xFFFF, "Digest50 tail word must fit in u16, got {w6:#x}");
+    kindliad_sha3::digest50_from_words(&[w0, w1, w2, w3, w4, w5, w6])
+}
+
+fn pack_digest50_val(heap: &mut Heap, d: &kindliad_sha3::Digest50) -> Val {
+    let w = kindliad_sha3::digest50_to_words(d);
+    let p5 = heap.val_pair(w[5], w[6]);
+    let p4 = heap.val_pair(w[4], p5);
+    let p3 = heap.val_pair(w[3], p4);
+    let p2 = heap.val_pair(w[2], p3);
+    let p1 = heap.val_pair(w[1], p2);
+    heap.val_pair(w[0], p1)
+}
+
+fn build_octopus_witness_blob(
+    height: usize,
+    all_leaves: &[kindliad_sha3::Digest50],
+    query_indices: &[usize],
+) -> (kindliad_sha3::Digest50, Vec<u8>, usize) {
+    let n = 1usize << height;
+    assert_eq!(all_leaves.len(), n);
+    let mut nodes = vec![[0u8; 50]; 2 * n];
+    nodes[n..].copy_from_slice(all_leaves);
+    let mut width = n;
+    while width > 1 {
+        let half = width / 2;
+        let (upper, lower) = nodes.split_at_mut(width);
+        let pairs: Vec<(kindliad_sha3::Digest50, kindliad_sha3::Digest50)> = (0..half)
+            .map(|j| (lower[2 * j], lower[2 * j + 1]))
+            .collect();
+        kindliad_sha3::hash_node50_batch(&pairs, &mut upper[half..width]);
+        width = half;
+    }
+    let root = nodes[1];
+
+    let mut siblings = Vec::new();
+    let mut level: Vec<usize> = query_indices.iter().map(|&i| n + i).collect();
+    while level[0] > 1 {
+        let mut next = Vec::with_capacity(level.len());
+        let mut k = 0;
+        while k < level.len() {
+            let node = level[k];
+            if k + 1 < level.len() && level[k + 1] == (node ^ 1) {
+                k += 2;
+            } else {
+                siblings.push(nodes[node ^ 1]);
+                k += 1;
+            }
+            next.push(node >> 1);
+        }
+        level = next;
+    }
+
+    let mut blob = Vec::with_capacity(query_indices.len() * 58 + 4 + siblings.len() * 50);
+    for &idx in query_indices {
+        blob.extend_from_slice(&(idx as u64).to_le_bytes());
+        blob.extend_from_slice(&all_leaves[idx]);
+    }
+    blob.extend_from_slice(&(siblings.len() as u32).to_le_bytes());
+    for s in &siblings {
+        blob.extend_from_slice(s);
+    }
+    (root, blob, siblings.len())
+}
+
+#[test]
+fn rollup_opcodes_gating_clmul_and_rdb_parity() {
+    // 1. Parser MUST reject `*~`, `*^~`, `~@` in SpecMode::Kindliad and SpecMode::KindeliaC!
+    let rollup_only_snippets = [
+        "f : U64 & U64 → U64 = λ! λa. λb. [a *~ b];",
+        "f : U64 & U64 → U64 = λ! λa. λb. [a *^~ b];",
+        "f : U64 & U64 → U64 = λ! λa. λb. [a ~@ b];",
+    ];
+    for mode in [SpecMode::Kindliad, SpecMode::KindeliaC] {
+        for src in rollup_only_snippets {
+            let mut b = Book::with_spec_mode(mode);
+            assert!(
+                body_load(&mut b, src).is_err(),
+                "mode {mode:?} MUST reject Rollup-only syntax: {src}"
+            );
+        }
+    }
+
+    // 2. Comprehensive `*~` / `*^~` / `GF(2^64)` / `~@` parity across Interpreter, CompiledJit,
+    //    and IncrementalJit (including OprRR, OprRI, OprIR with imm=0, and >12 spilled slots!).
+    let src = "\
+clm_rr : U64 & U64 → U64 = λ! λa. λb. [a *~ b];
+clh_rr : U64 & U64 → U64 = λ! λa. λb. [a *^~ b];
+clm_ri : U64 → U64 = λa. [a *~ 0x1b];
+clh_ri : U64 → U64 = λa. [a *^~ 0x1b];
+clm_ir0 : U64 → U64 = λb. [0 *~ b];
+clh_ir1 : U64 → U64 = λb. [0x8000000000000000 *^~ b];
+gf64_mul : U64 & U64 → U64 = λ! λ+a. λ+b.
+  gf64_reduce(([a *~ b], [a *^~ b]));
+gf64_reduce : U64 & U64 → U64 = λ! λlo. λ+hi.
+  gf64_reduce2((lo, [hi *~ 0x1b], [hi *^~ 0x1b]));
+gf64_reduce2 : U64 & U64 & U64 → U64 = λ! λlo. λ! λr1. λov.
+  [[lo ^ r1] ^ [ov *~ 0x1b]];
+rdb_rr : U64 & U64 → U64 = λ! λsel. λidx. [sel ~@ idx];
+rdb_cd : U64 → U64 = λidx. [0 ~@ idx];
+rdb_wit : U64 → U64 = λidx. [1 ~@ idx];
+rdb_cd_len : ⊤ → U64 = λ$ [0 ~@ 0xffffffffffffffff];
+rdb_wit_len : ⊤ → U64 = λ$ [1 ~@ 0xffffffffffffffff];
+rdb_spilled : U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 → U64 =
+  λ! λa0. λ! λa1. λ! λa2. λ! λa3. λ! λa4. λ! λa5. λ! λa6.
+  λ! λa7. λ! λa8. λ! λa9. λ! λa10. λ! λa11. λ! λsel. λidx.
+  [[[[[[[[[[[[a0 ^ a1] ^ a2] ^ a3] ^ a4] ^ a5] ^ a6] ^ a7] ^ a8] ^ a9] ^ a10] ^ a11] ^ [sel ~@ idx]];
+";
+    let mut book = Book::with_spec_mode(SpecMode::Rollup);
+    let body = body_load(&mut book, src).expect("Rollup body must load");
+
+    // Cross-arch codegen sanity check (verifies both aarch64 and x86_64 encoders emit cleanly)
+    let (arm_bytes, x86_bytes) = crate::jit::compile_both_arches_for_test(&book, &body);
+    assert!(!arm_bytes.is_empty() && !x86_bytes.is_empty());
+
+    let jit = CompiledJit::compile(&book, Some(&body), &[]).expect("compile");
+    let mut inc = IncrementalJit::new();
+    inc.ensure_body_compiled(&book, &body).expect("inc compile");
+
+    let run_pair_all = |fun_idx: usize, a: u64, b: u64, inputs: RunInputSlices<'_>| -> u64 {
+        let fuel = 10_000u64;
+        let mut hi = Heap::new();
+        let p_i = hi.val_pair(a, b);
+        let vi = eval_function_with_inputs(
+            &book,
+            Some(&body),
+            None,
+            Some(fun_idx),
+            Some(p_i),
+            &mut hi,
+            fuel,
+            fuel,
+            inputs,
+        );
+        let mut hj = Heap::new();
+        let p_j = hj.val_pair(a, b);
+        let vj = jit.run_with_inputs(
+            jit.body_entry_offset(fun_idx).unwrap(),
+            p_j,
+            &mut hj,
+            fuel,
+            fuel,
+            inputs,
+        );
+        let mut hinc = Heap::new();
+        let p_inc = hinc.val_pair(a, b);
+        let vinc = inc.run_body_with_inputs(fun_idx, p_inc, &mut hinc, fuel, fuel, inputs);
+        assert_eq!(vj, vi, "CompiledJit != Interp on fun#{fun_idx} ({a:#x}, {b:#x})");
+        assert_eq!(vinc, vi, "IncrementalJit != Interp on fun#{fun_idx} ({a:#x}, {b:#x})");
+        assert_eq!(hj.run_born, hi.run_born);
+        assert_eq!(hinc.run_born, hi.run_born);
+        match vi {
+            Verdict::Ok { value, .. } => value,
+            other => panic!("unexpected verdict: {other:?}"),
+        }
+    };
+
+    let run_u64_all = |fun_idx: usize, a: u64, inputs: RunInputSlices<'_>| -> u64 {
+        let fuel = 10_000u64;
+        let mut hi = Heap::new();
+        let vi = eval_function_with_inputs(
+            &book,
+            Some(&body),
+            None,
+            Some(fun_idx),
+            Some(a),
+            &mut hi,
+            fuel,
+            fuel,
+            inputs,
+        );
+        let mut hj = Heap::new();
+        let vj = jit.run_with_inputs(
+            jit.body_entry_offset(fun_idx).unwrap(),
+            a,
+            &mut hj,
+            fuel,
+            fuel,
+            inputs,
+        );
+        let mut hinc = Heap::new();
+        let vinc = inc.run_body_with_inputs(fun_idx, a, &mut hinc, fuel, fuel, inputs);
+        assert_eq!(vj, vi, "CompiledJit != Interp on fun#{fun_idx} ({a:#x})");
+        assert_eq!(vinc, vi, "IncrementalJit != Interp on fun#{fun_idx} ({a:#x})");
+        match vi {
+            Verdict::Ok { value, .. } => value,
+            other => panic!("unexpected verdict: {other:?}"),
+        }
+    };
+
+    // Edge cases + PRNG pairs for clmul_lo, clmul_hi, GF(2^64) mul
+    let edges: [u64; 10] = [
+        0,
+        1,
+        2,
+        0x1b,
+        0x8000_0000_0000_0000,
+        0x8000_0000_0000_0001,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x5555_5555_5555_5555,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0x0123_4567_89AB_CDEF,
+    ];
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut vals: Vec<u64> = edges.to_vec();
+    for _ in 0..16 {
+        vals.push(next_u64());
+    }
+    for &a in &vals {
+        assert_eq!(run_u64_all(2, a, RunInputSlices::EMPTY), clmul_lo(a, 0x1b));
+        assert_eq!(run_u64_all(3, a, RunInputSlices::EMPTY), clmul_hi(a, 0x1b));
+        assert_eq!(run_u64_all(4, a, RunInputSlices::EMPTY), 0);
+        assert_eq!(
+            run_u64_all(5, a, RunInputSlices::EMPTY),
+            clmul_hi(0x8000_0000_0000_0000, a)
+        );
+        for &b in &edges {
+            let (want_lo, want_hi) = clmul_128(a, b);
+            assert_eq!(run_pair_all(0, a, b, RunInputSlices::EMPTY), want_lo);
+            assert_eq!(run_pair_all(1, a, b, RunInputSlices::EMPTY), want_hi);
+            assert_eq!(
+                run_pair_all(6, a, b, RunInputSlices::EMPTY),
+                gf2_64_mul_ref(a, b)
+            );
+            // Bit 63 of clmul_hi is ALWAYS 0 (degree <= 126)
+            assert_eq!(want_hi >> 63, 0);
+        }
+    }
+
+    // Algebraic laws of GF(2^64) mod X^64 + X^4 + X^3 + X + 1
+    let (x, y, z) = (0xDEAD_BEEF_CAFE_BABEu64, 0x1357_9BDF_2468_ACE0u64, 0xF00D_F00D_1234_5678u64);
+    let xy = run_pair_all(6, x, y, RunInputSlices::EMPTY);
+    let yx = run_pair_all(6, y, x, RunInputSlices::EMPTY);
+    assert_eq!(xy, yx, "GF(2^64) mul must commute");
+    let xy_z = run_pair_all(6, xy, z, RunInputSlices::EMPTY);
+    let yz = run_pair_all(6, y, z, RunInputSlices::EMPTY);
+    let x_yz = run_pair_all(6, x, yz, RunInputSlices::EMPTY);
+    assert_eq!(xy_z, x_yz, "GF(2^64) mul must associate");
+    let x_ypz = run_pair_all(6, x, y ^ z, RunInputSlices::EMPTY);
+    let xz = run_pair_all(6, x, z, RunInputSlices::EMPTY);
+    assert_eq!(x_ypz, xy ^ xz, "GF(2^64) mul must distribute over XOR");
+
+    // Zero-copy `~@` buffer read across all partial tail lengths 0..=17, OOB, overflow, and selectors!
+    for len in 0usize..=17 {
+        let cd: Vec<u8> = (0..len).map(|i| (0xA0u8).wrapping_add((i * 7) as u8)).collect();
+        let wit: Vec<u8> = (0..len.saturating_add(3))
+            .map(|i| (0x31u8).wrapping_add((i * 11) as u8))
+            .collect();
+        let inputs = RunInputSlices::new(&cd, &wit);
+
+        // Length queries (`idx == u64::MAX`)
+        assert_eq!(run_u64_all(12, UNIT, inputs), cd.len() as u64);
+        assert_eq!(run_u64_all(13, UNIT, inputs), wit.len() as u64);
+        assert_eq!(run_pair_all(9, 0, u64::MAX, inputs), cd.len() as u64);
+        assert_eq!(run_pair_all(9, 1, u64::MAX, inputs), wit.len() as u64);
+        assert_eq!(run_pair_all(9, 2, u64::MAX, inputs), 0);
+        assert_eq!(run_pair_all(9, u64::MAX, u64::MAX, inputs), 0);
+
+        for idx in [0u64, 1, 2, 3, 4, 100, 1u64 << 61, u64::MAX - 1] {
+            let want_cd = inputs.read_word(0, idx);
+            let want_wit = inputs.read_word(1, idx);
+            assert_eq!(run_u64_all(10, idx, inputs), want_cd, "cd len={len} idx={idx}");
+            assert_eq!(run_u64_all(11, idx, inputs), want_wit, "wit len={len} idx={idx}");
+            assert_eq!(run_pair_all(9, 0, idx, inputs), want_cd);
+            assert_eq!(run_pair_all(9, 1, idx, inputs), want_wit);
+            assert_eq!(run_pair_all(9, 2, idx, inputs), 0);
+        }
+    }
+
+    // Spilled-slot (>12 slots) `~@` read check (exercises stack-spilled dst/src registers!)
+    {
+        let cd = b"01234567abcdef"; // 14 bytes (word 1 = 6-byte tail "abcdef")
+        let wit = b"W0123456789"; // 11 bytes (word 1 = 3-byte tail "89" -> wait "789")
+        let inputs = RunInputSlices::new(cd, wit);
+        let mk_arg = |h: &mut Heap, sel: u64, idx: u64| -> Val {
+            let mut v = h.val_pair(sel, idx);
+            for k in (0..12u64).rev() {
+                v = h.val_pair(k + 1, v);
+            }
+            v
+        };
+        for (sel, idx) in [(0u64, 1u64), (1, 1), (1, u64::MAX), (0, 0), (2, 0)] {
+            let mut hi = Heap::new();
+            let a_i = mk_arg(&mut hi, sel, idx);
+            let vi = eval_function_with_inputs(
+                &book,
+                Some(&body),
+                None,
+                Some(14),
+                Some(a_i),
+                &mut hi,
+                50_000,
+                50_000,
+                inputs,
+            );
+            let mut hj = Heap::new();
+            let a_j = mk_arg(&mut hj, sel, idx);
+            let vj = jit.run_with_inputs(
+                jit.body_entry_offset(14).unwrap(),
+                a_j,
+                &mut hj,
+                50_000,
+                50_000,
+                inputs,
+            );
+            assert_eq!(vj, vi);
+            let xor12 = (1..=12u64).fold(0u64, |acc, x| acc ^ x);
+            assert_eq!(
+                match vi {
+                    Verdict::Ok { value, .. } => value,
+                    other => panic!("spilled rdb failed: {other:?}"),
+                },
+                xor12 ^ inputs.read_word(sel, idx)
+            );
+        }
+    }
+}
+
+#[test]
+fn rollup_genesis_intrinsics_sha3_turboshake_octopus_parity() {
+    let mut book = Book::with_spec_mode(SpecMode::Rollup);
+    assert_eq!(book.defs.len(), 8);
+    assert_eq!(book.defs[0].name, "Hash");
+    assert_eq!(book.defs[1].name, "Data");
+    assert_eq!(book.defs[2].name, "Actn");
+    assert_eq!(book.defs[3].name, "Digest50");
+    assert_eq!(book.defs[4].name, "sha3_64");
+    assert_eq!(book.defs[5].name, "tshake256_slice");
+    assert_eq!(book.defs[6].name, "tshake_node50");
+    assert_eq!(book.defs[7].name, "octopus_verify50");
+
+    // Nominality of `@0 Hash` and `@3 Digest50` MUST still reject structural spoofing!
+    let spoof_hash = "bad : (U64 & U64 & U64 & U64) & @0 → @0 = λ! λa. λb. @4((a, b));";
+    assert!(body_load(&mut book, spoof_hash).is_err());
+    let spoof_d50 =
+        "bad : (U64 & U64 & U64 & U64 & U64 & U64 & U64) & @3 → @3 = λ! λa. λb. @6((a, b));";
+    assert!(body_load(&mut book, spoof_d50).is_err());
+
+    let src = "\
+call_sha3_tail : (@0 & @0) → @0 = λp. @4(p);
+call_sha3_nontail : @0 & @0 → @0 = λ! λ+a. λb. @4((@4((a, b)), a));
+call_ts_slice : U64 & U64 & U64 → @3 = λ! λbd. λ! λoff. λlen. @5((bd, off, len));
+call_ts_node : @3 & @3 → @3 = λ! λl. λr. @6((l, r));
+call_octopus_tail : @3 & U64 & U64 & U64 → (⊤ | ⊤) = λ! λr. λ! λh. λ! λn. λoff. @7((r, h, n, off));
+call_octopus_branch : @3 & U64 & U64 & U64 → U64 = λ! λr. λ! λh. λ! λn. λoff.
+  bool_to_u64(@7((r, h, n, off)));
+bool_to_u64 : (⊤ | ⊤) → U64 = λ{ -: λ$ 100; +: λ$ 200 };
+";
+    let mark_before_user = book.mark();
+    book_load(&mut book, src).expect("Rollup intrinsic user file must load");
+    // Book defs 8..=14
+    let mut reached = std::collections::HashSet::new();
+    let mut reach_fuel = 1_000_000u64;
+    let newly = CompiledJit::reach_book_files(&book, &mut reached, &[8, 9, 10, 11, 12, 13], &mut reach_fuel)
+        .expect("reach must succeed");
+    // Genesis file 0 should NOT be reached via `@4..@7` (only user file 1!)
+    assert_eq!(newly, vec![1]);
+
+    let jit = CompiledJit::compile(&book, None, &newly).expect("compile");
+    let mut inc = IncrementalJit::new();
+    inc.ensure_book_file_compiled(&book, 1).expect("inc compile");
+
+    // 1. Test `@4 sha3_64` (tail, non-tail, direct book call, kept cell pricing, and exact OOW!)
+    let h_a = kindliad_sha3::sha3_256(b"left-hash");
+    let h_b = kindliad_sha3::sha3_256(b"right-hash");
+    let mut cat64 = [0u8; 64];
+    cat64[..32].copy_from_slice(&h_a);
+    cat64[32..].copy_from_slice(&h_b);
+    let want_ab = kindliad_sha3::sha3_256(&cat64);
+    let mut cat64_2 = [0u8; 64];
+    cat64_2[..32].copy_from_slice(&want_ab);
+    cat64_2[32..].copy_from_slice(&h_a);
+    let want_aba = kindliad_sha3::sha3_256(&cat64_2);
+
+    {
+        let mut hi = Heap::new();
+        let pa_i = pack_hash_val(&mut hi, h_a);
+        let pb_i = pack_hash_val(&mut hi, h_b);
+        let arg_i = hi.val_pair(pa_i, pb_i);
+        let born_before = hi.run_born;
+        // Direct call to `@4`: exact 128 work + 3 fresh pair cells!
+        let vi = eval_function_with_inputs(
+            &book,
+            None,
+            Some(BOOK_SHA3_64),
+            None,
+            Some(arg_i),
+            &mut hi,
+            128,
+            1000,
+            RunInputSlices::EMPTY,
+        );
+        let mut hj = Heap::new();
+        let pa_j = pack_hash_val(&mut hj, h_a);
+        let pb_j = pack_hash_val(&mut hj, h_b);
+        let arg_j = hj.val_pair(pa_j, pb_j);
+        let vj = jit.run_with_inputs(
+            jit.book_entry_offset(BOOK_SHA3_64).unwrap(),
+            arg_j,
+            &mut hj,
+            128,
+            1000,
+            RunInputSlices::EMPTY,
+        );
+        let mut hinc = Heap::new();
+        let pa_inc = pack_hash_val(&mut hinc, h_a);
+        let pb_inc = pack_hash_val(&mut hinc, h_b);
+        let arg_inc = hinc.val_pair(pa_inc, pb_inc);
+        let vinc = inc.run_book_with_inputs(
+            BOOK_SHA3_64,
+            arg_inc,
+            &mut hinc,
+            128,
+            1000,
+            RunInputSlices::EMPTY,
+        );
+        assert_eq!(vj, vi);
+        assert_eq!(vinc, vi);
+        assert_eq!(hi.run_born - born_before, 3, "@4 sha3_64 must allocate exactly 3 pair cells");
+        assert_eq!(hj.run_born, hi.run_born);
+        assert_eq!(hinc.run_born, hi.run_born);
+        let Verdict::Ok { value, fuel_left, .. } = vi else {
+            panic!("expected Ok, got {vi:?}");
+        };
+        assert_eq!(fuel_left, 0);
+        assert_eq!(unpack_hash_val(&hi, value), want_ab);
+
+        // Fuel = 127 MUST hit OutOfWork in all 3 engines!
+        let vi_oow = eval_function_with_inputs(&book, None, Some(BOOK_SHA3_64), None, Some(arg_i), &mut hi, 127, 1000, RunInputSlices::EMPTY);
+        let vj_oow = jit.run_with_inputs(jit.book_entry_offset(BOOK_SHA3_64).unwrap(), arg_j, &mut hj, 127, 1000, RunInputSlices::EMPTY);
+        let vinc_oow = inc.run_book_with_inputs(BOOK_SHA3_64, arg_inc, &mut hinc, 127, 1000, RunInputSlices::EMPTY);
+        assert_eq!(vi_oow, Verdict::OutOfWork);
+        assert_eq!(vj_oow, Verdict::OutOfWork);
+        assert_eq!(vinc_oow, Verdict::OutOfWork);
+    }
+
+    // Non-tail nested `@4((@4((a, b)), a))` (def 9) with KEPT input `h_a`!
+    {
+        let ty_hash = book.defs[BOOK_HASH as usize].alias_type;
+        let run_nested = |engine: u8| -> (Verdict, kindliad_sha3::Hash, u64) {
+            let mut h = Heap::new();
+            let mut kept_a = pack_hash_val(&mut h, h_a);
+            h.val_keep(&mut kept_a, ty_hash, &book, &[]);
+            let run_b = pack_hash_val(&mut h, h_b);
+            let arg = h.val_pair(kept_a, run_b);
+            let v = match engine {
+                0 => eval_function_with_inputs(&book, None, Some(9), None, Some(arg), &mut h, 50_000, 50_000, RunInputSlices::EMPTY),
+                1 => jit.run_with_inputs(jit.book_entry_offset(9).unwrap(), arg, &mut h, 50_000, 50_000, RunInputSlices::EMPTY),
+                _ => inc.run_book_with_inputs(9, arg, &mut h, 50_000, 50_000, RunInputSlices::EMPTY),
+            };
+            let Verdict::Ok { value, .. } = v else {
+                panic!("engine {engine} failed: {v:?}");
+            };
+            let out_h = unpack_hash_val(&h, value);
+            (v, out_h, h.run_born)
+        };
+        let (vi, hi_out, bi) = run_nested(0);
+        let (vj, hj_out, bj) = run_nested(1);
+        let (vinc, hinc_out, binc) = run_nested(2);
+        assert_eq!(hi_out, want_aba);
+        assert_eq!(hj_out, want_aba);
+        assert_eq!(hinc_out, want_aba);
+        assert_eq!(vj, vi);
+        assert_eq!(vinc, vi);
+        assert_eq!(bj, bi);
+        assert_eq!(binc, bi);
+    }
+
+    // 2. Test `@5 tshake256_slice` (def 10) across calldata/witness, multi-block (>136B), and domain tags
+    let cd_payload: Vec<u8> = (0..300usize).map(|i| ((i * 37 + 5) & 0xff) as u8).collect();
+    let wit_payload: Vec<u8> = (0..420usize).map(|i| ((i * 53 + 19) & 0xff) as u8).collect();
+    let slice_inputs = RunInputSlices::new(&cd_payload, &wit_payload);
+    for (buf_sel, domain, off, len) in [
+        (0u64, kindliad_sha3::DOMAIN_LEAF, 0u64, 50u64),
+        (0u64, kindliad_sha3::DOMAIN_TRANSCRIPT, 17u64, 280u64),
+        (1u64, kindliad_sha3::DOMAIN_GATE_TABLE, 100u64, 300u64),
+        (1u64, kindliad_sha3::DOMAIN_LEAF, 400u64, 100u64), // clamped to [400..420]
+    ] {
+        let bd = buf_sel | ((domain as u64) << 8);
+        let mut want = [0u8; 50];
+        let sl = slice_inputs.slice(buf_sel);
+        let s = (off as usize).min(sl.len());
+        let e = ((off + len) as usize).min(sl.len());
+        kindliad_sha3::turboshake256(&sl[s..e], domain, &mut want);
+
+        let mut hi = Heap::new();
+        let a_i = {
+            let p = hi.val_pair(off, len);
+            hi.val_pair(bd, p)
+        };
+        let vi = eval_function_with_inputs(&book, None, Some(10), None, Some(a_i), &mut hi, 50_000, 50_000, slice_inputs);
+        let mut hj = Heap::new();
+        let a_j = {
+            let p = hj.val_pair(off, len);
+            hj.val_pair(bd, p)
+        };
+        let vj = jit.run_with_inputs(jit.book_entry_offset(10).unwrap(), a_j, &mut hj, 50_000, 50_000, slice_inputs);
+        let mut hinc = Heap::new();
+        let a_inc = {
+            let p = hinc.val_pair(off, len);
+            hinc.val_pair(bd, p)
+        };
+        let vinc = inc.run_book_with_inputs(10, a_inc, &mut hinc, 50_000, 50_000, slice_inputs);
+        assert_eq!(vj, vi);
+        assert_eq!(vinc, vi);
+        let Verdict::Ok { value, .. } = vi else { panic!() };
+        assert_eq!(unpack_digest50_val(&hi, value), want);
+        assert_eq!(hj.run_born, hi.run_born);
+    }
+
+    // 3. Test `@6 tshake_node50` (def 11)
+    {
+        let dl = kindliad_sha3::hash_leaf50(b"node-left");
+        let dr = kindliad_sha3::hash_leaf50(b"node-right");
+        let want_node = kindliad_sha3::hash_node50(&dl, &dr);
+
+        let mut hi = Heap::new();
+        let al = pack_digest50_val(&mut hi, &dl);
+        let ar = pack_digest50_val(&mut hi, &dr);
+        let arg_i = hi.val_pair(al, ar);
+        let vi = eval_function_with_inputs(&book, None, Some(11), None, Some(arg_i), &mut hi, 50_000, 50_000, RunInputSlices::EMPTY);
+
+        let mut hj = Heap::new();
+        let jl = pack_digest50_val(&mut hj, &dl);
+        let jr = pack_digest50_val(&mut hj, &dr);
+        let arg_j = hj.val_pair(jl, jr);
+        let vj = jit.run_with_inputs(jit.book_entry_offset(11).unwrap(), arg_j, &mut hj, 50_000, 50_000, RunInputSlices::EMPTY);
+        assert_eq!(vj, vi);
+        let Verdict::Ok { value, .. } = vi else { panic!() };
+        assert_eq!(unpack_digest50_val(&hi, value), want_node);
+    }
+
+    // 4. Test `@7 octopus_verify50` (def 12 tail & def 13 non-tail + branch) with 40 depth-10 leaves!
+    {
+        let height = 10usize; // 1024 leaves
+        let all_leaves: Vec<kindliad_sha3::Digest50> = (0u32..(1 << height))
+            .map(|i| kindliad_sha3::hash_leaf50(&i.to_le_bytes()))
+            .collect();
+        let mut query_indices: Vec<usize> = (0..40).map(|k| (k * 23 + 7) % (1 << height)).collect();
+        query_indices.sort_unstable();
+        query_indices.dedup();
+        let (root, blob, num_sibs) = build_octopus_witness_blob(height, &all_leaves, &query_indices);
+        let prefix_pad = [0xEEu8; 32];
+        let mut witness = Vec::new();
+        witness.extend_from_slice(&prefix_pad);
+        witness.extend_from_slice(&blob);
+        let wit_off = prefix_pad.len() as u64;
+        let inputs = RunInputSlices::new(&[], &witness);
+
+        let mk_oct_arg = |h: &mut Heap, r: &kindliad_sha3::Digest50, nl: u64, off: u64| -> Val {
+            let rv = pack_digest50_val(h, r);
+            let p2 = h.val_pair(nl, off);
+            let p1 = h.val_pair(height as u64, p2);
+            h.val_pair(rv, p1)
+        };
+
+        // Direct `@7`: exact work = 64 * (nl + num_sibs), ZERO heap cells allocated!
+        let want_work = 64 * ((query_indices.len() + num_sibs) as u64);
+        let mut hi = Heap::new();
+        let arg_i = mk_oct_arg(&mut hi, &root, query_indices.len() as u64, wit_off);
+        let born_before = hi.run_born;
+        let vi = eval_function_with_inputs(
+            &book,
+            None,
+            Some(BOOK_OCTOPUS_VERIFY50),
+            None,
+            Some(arg_i),
+            &mut hi,
+            want_work,
+            1000,
+            inputs,
+        );
+        assert_eq!(hi.run_born, born_before, "@7 octopus_verify50 MUST allocate 0 heap cells!");
+        assert_eq!(
+            vi,
+            Verdict::Ok {
+                value: 3, // +$
+                fuel_left: 0,
+                cold_left: 1000,
+            }
+        );
+
+        let mut hj = Heap::new();
+        let arg_j = mk_oct_arg(&mut hj, &root, query_indices.len() as u64, wit_off);
+        let vj = jit.run_with_inputs(
+            jit.book_entry_offset(BOOK_OCTOPUS_VERIFY50).unwrap(),
+            arg_j,
+            &mut hj,
+            want_work,
+            1000,
+            inputs,
+        );
+        assert_eq!(vj, vi);
+        assert_eq!(hj.run_born, born_before);
+
+        // Non-tail call + match on `(⊤ | ⊤)` (def 13 -> returns 200 on valid, 100 on tampered!)
+        let mut h1 = Heap::new();
+        let a1 = mk_oct_arg(&mut h1, &root, query_indices.len() as u64, wit_off);
+        let v1 = inc.run_book_with_inputs(13, a1, &mut h1, 100_000, 100_000, inputs);
+        let mut h1i = Heap::new();
+        let a1i = mk_oct_arg(&mut h1i, &root, query_indices.len() as u64, wit_off);
+        let v1i = eval_function_with_inputs(&book, None, Some(13), None, Some(a1i), &mut h1i, 100_000, 100_000, inputs);
+        assert_eq!(v1, v1i);
+        assert!(matches!(v1, Verdict::Ok { value: 200, .. }));
+
+        // Tampered sibling -> returns 100 (`-$`)
+        let mut bad_wit = witness.clone();
+        bad_wit[witness.len() - 3] ^= 1;
+        let bad_inputs = RunInputSlices::new(&[], &bad_wit);
+        let mut h2 = Heap::new();
+        let a2 = mk_oct_arg(&mut h2, &root, query_indices.len() as u64, wit_off);
+        let v2 = inc.run_book_with_inputs(13, a2, &mut h2, 100_000, 100_000, bad_inputs);
+        assert!(matches!(v2, Verdict::Ok { value: 100, .. }));
+
+        // Truncated witness -> returns 100 (`-$`), zero panic
+        let trunc_inputs = RunInputSlices::new(&[], &witness[..40]);
+        let mut h3 = Heap::new();
+        let a3 = mk_oct_arg(&mut h3, &root, query_indices.len() as u64, wit_off);
+        let v3 = inc.run_book_with_inputs(13, a3, &mut h3, 100_000, 100_000, trunc_inputs);
+        let mut h3i = Heap::new();
+        let a3i = mk_oct_arg(&mut h3i, &root, query_indices.len() as u64, wit_off);
+        let v3i = eval_function_with_inputs(&book, None, Some(13), None, Some(a3i), &mut h3i, 100_000, 100_000, trunc_inputs);
+        assert_eq!(v3, v3i);
+        assert!(matches!(v3, Verdict::Ok { value: 100, .. }));
+
+        // IncrementalJit rollback + Tx reset MUST keep `@4..@7` intrinsics alive and valid!
+        inc.reset_for_next_tx();
+        inc.truncate_to_book_mark(mark_before_user);
+        let mut h_after = Heap::new();
+        let a_after = mk_oct_arg(&mut h_after, &root, query_indices.len() as u64, wit_off);
+        let v_after = inc.run_book_with_inputs(
+            BOOK_OCTOPUS_VERIFY50,
+            a_after,
+            &mut h_after,
+            want_work,
+            1000,
+            inputs,
+        );
+        assert_eq!(
+            v_after,
+            Verdict::Ok {
+                value: 3,
+                fuel_left: 0,
+                cold_left: 1000,
+            }
+        );
+    }
+}
+
+#[test]
+fn rollup_clmul_gf2_64_and_merkle_bench() {
+    use std::time::Instant;
+
+    // ========================================================================
+    // 1. Software bit-loop GF(2^128) multiply in SpecMode::Kindliad
+    //    vs. native `*~`/`*^~` GF(2^128) multiply in SpecMode::Rollup
+    //    (GF(2^128) mod X^128 + X^7 + X^2 + X + 1 = 0x87)
+    // ========================================================================
+    let sw_gf128_src = "\
+// Software bit-by-bit 128x128 -> 128 GF(2^128) multiply mod (X^128 + 0x87)
+gf128_bit : U64 & U64 & U64 & U64 & U64 & U64 & U64 → U64 & U64 =
+  λ! λ+i. λ! λ+alo. λ! λ+ahi. λ! λ+blo. λ! λ+bhi. λ! λzlo. λzhi.
+  gf128_bit_step(([i == 128], i, alo, ahi, blo, bhi, zlo, zhi));
+gf128_bit_step : (⊤ | ⊤) & U64 & U64 & U64 & U64 & U64 & U64 & U64 → U64 & U64 =
+  λ! λ{
+    -: λ$ λ! λi. λ! λ+alo. λ! λ+ahi. λ! λ+blo. λ! λ+bhi. λ! λzlo. λzhi.
+       gf128_bit_add(
+         ([[blo & 1] == 1], i, alo, ahi, blo, bhi, zlo, zhi)
+       );
+    +: λ$ λ! λ-i. λ! λ-alo. λ! λ-ahi. λ! λ-blo. λ! λ-bhi. λ! λzlo. λzhi. (zlo, zhi);
+  };
+gf128_bit_add : (⊤ | ⊤) & U64 & U64 & U64 & U64 & U64 & U64 & U64 → U64 & U64 =
+  λ! λ{
+    -: λ$ λ! λi. λ! λalo. λ! λahi. λ! λblo. λ! λbhi. λ! λzlo. λzhi.
+       gf128_shift((i, alo, ahi, blo, bhi, zlo, zhi));
+    +: λ$ λ! λi. λ! λ+alo. λ! λ+ahi. λ! λblo. λ! λbhi. λ! λzlo. λzhi.
+       gf128_shift((i, alo, ahi, blo, bhi, [zlo ^ alo], [zhi ^ ahi]));
+  };
+gf128_shift : U64 & U64 & U64 & U64 & U64 & U64 & U64 → U64 & U64 =
+  λ! λi. λ! λ+alo. λ! λ+ahi. λ! λblo. λ! λ+bhi. λ! λzlo. λzhi.
+  gf128_shift_red((
+    [[ahi >> 63] == 1],
+    [i + 1],
+    [alo << 1],
+    [[ahi << 1] | [alo >> 63]],
+    [[blo >> 1] | [[bhi & 1] << 63]],
+    [bhi >> 1],
+    zlo,
+    zhi
+  ));
+gf128_shift_red : (⊤ | ⊤) & U64 & U64 & U64 & U64 & U64 & U64 & U64 → U64 & U64 =
+  λ! λ{
+    -: λ$ λ! λni. λ! λnalo. λ! λnahi. λ! λnblo. λ! λnbhi. λ! λzlo. λzhi.
+       gf128_bit((ni, nalo, nahi, nblo, nbhi, zlo, zhi));
+    +: λ$ λ! λni. λ! λnalo. λ! λnahi. λ! λnblo. λ! λnbhi. λ! λzlo. λzhi.
+       gf128_bit((ni, [nalo ^ 0x87], nahi, nblo, nbhi, zlo, zhi));
+  };
+bench_sw : U64 & U64 & U64 → U64 & U64 =
+  λ! λ+n. λ! λlo. λhi.
+  bench_sw_go(([n == 0], n, lo, hi));
+bench_sw_go : (⊤ | ⊤) & U64 & U64 & U64 → U64 & U64 =
+  λ! λ{
+    -: λ$ λ! λn. λ! λ+lo. λ+hi.
+       bench_sw_next((
+         [n - 1],
+         gf128_bit((0, lo, hi, [lo ^ 0x9e3779b97f4a7c15], [hi ^ 0xbf58476d1ce4e5b9], 0, 0))
+       ));
+    +: λ$ λ! λ-n. λ! λlo. λhi. (lo, hi);
+  };
+bench_sw_next : U64 & (U64 & U64) → U64 & U64 =
+  λ! λn. λ! λlo. λhi. bench_sw((n, lo, hi));
+";
+
+    let hw_gf128_src = "\
+// Hardware PMULL/PCLMULQDQ GF(2^128) multiply mod (X^128 + 0x87) via Karatsuba `*~`/`*^~`
+gf128_hw : U64 & U64 & U64 & U64 → U64 & U64 =
+  λ! λ+alo. λ! λ+ahi. λ! λ+blo. λ+bhi.
+  gf128_hw_k((
+    [alo *~ blo],
+    [alo *^~ blo],
+    [ahi *~ bhi],
+    [ahi *^~ bhi],
+    [[alo ^ ahi] *~ [blo ^ bhi]],
+    [[alo ^ ahi] *^~ [blo ^ bhi]]
+  ));
+gf128_hw_k : U64 & U64 & U64 & U64 & U64 & U64 → U64 & U64 =
+  λ! λ+p0lo. λ! λ+p0hi. λ! λ+p1lo. λ! λ+p1hi. λ! λpmlo. λpmhi.
+  gf128_hw_red((
+    p0lo,
+    [p0hi ^ [[pmlo ^ p0lo] ^ p1lo]],
+    [p1lo ^ [[pmhi ^ p0hi] ^ p1hi]],
+    p1hi
+  ));
+gf128_hw_red : U64 & U64 & U64 & U64 → U64 & U64 =
+  λ! λt0. λ! λt1. λ! λt2. λ+t3.
+  gf128_hw_red2((t0, [t1 ^ [t3 *~ 0x87]], [t2 ^ [t3 *^~ 0x87]]));
+gf128_hw_red2 : U64 & U64 & U64 → U64 & U64 =
+  λ! λt0. λ! λt1. λ+t2r.
+  ([t0 ^ [t2r *~ 0x87]], [t1 ^ [t2r *^~ 0x87]]);
+bench_hw : U64 & U64 & U64 → U64 & U64 =
+  λ! λ+n. λ! λlo. λhi.
+  bench_hw_go(([n == 0], n, lo, hi));
+bench_hw_go : (⊤ | ⊤) & U64 & U64 & U64 → U64 & U64 =
+  λ! λ{
+    -: λ$ λ! λn. λ! λ+lo. λ+hi.
+       bench_hw_next((
+         [n - 1],
+         gf128_hw((lo, hi, [lo ^ 0x9e3779b97f4a7c15], [hi ^ 0xbf58476d1ce4e5b9]))
+       ));
+    +: λ$ λ! λ-n. λ! λlo. λhi. (lo, hi);
+  };
+bench_hw_next : U64 & (U64 & U64) → U64 & U64 =
+  λ! λn. λ! λlo. λhi. bench_hw((n, lo, hi));
+";
+
+    let mut book_k = Book::with_spec_mode(SpecMode::Kindliad);
+    let body_sw = body_load(&mut book_k, sw_gf128_src).expect("sw gf128 load");
+    let jit_sw = CompiledJit::compile(&book_k, Some(&body_sw), &[]).expect("sw gf128 compile");
+
+    let mut book_r = Book::with_spec_mode(SpecMode::Rollup);
+    let body_hw = body_load(&mut book_r, hw_gf128_src).expect("hw gf128 load");
+    let jit_hw = CompiledJit::compile(&book_r, Some(&body_hw), &[]).expect("hw gf128 compile");
+
+    let iters = 2_000u64;
+    let seed_lo = 0x0123_4567_89AB_CDEFu64;
+    let seed_hi = 0xFEDC_BA98_7654_3210u64;
+    let mut want_lo = seed_lo;
+    let mut want_hi = seed_hi;
+    for _ in 0..iters {
+        (want_lo, want_hi) = gf2_128_mul_ref(
+            want_lo,
+            want_hi,
+            want_lo ^ 0x9e37_79b9_7f4a_7c15,
+            want_hi ^ 0xbf58_476d_1ce4_e5b9,
+        );
+    }
+
+    let fuel_budget = 200_000_000u64;
+    let sw_off = jit_sw.body_entry_offset(5).unwrap(); // bench_sw
+    let hw_off = jit_hw.body_entry_offset(4).unwrap(); // bench_hw
+
+    // Warmup + measure SW
+    let mut h_sw = Heap::new();
+    let p_sw = {
+        let p = h_sw.val_pair(seed_lo, seed_hi);
+        h_sw.val_pair(iters, p)
+    };
+    let t_sw0 = Instant::now();
+    let v_sw = jit_sw.run(sw_off, p_sw, &mut h_sw, fuel_budget, fuel_budget);
+    let dt_sw = t_sw0.elapsed();
+    let Verdict::Ok {
+        value: val_sw,
+        fuel_left: fl_sw,
+        ..
+    } = v_sw
+    else {
+        panic!("SW GF128 failed: {v_sw:?}");
+    };
+    let (got_sw_lo, got_sw_hi) = h_sw.val_open(val_sw);
+    let sw_work = fuel_budget - fl_sw;
+    assert_eq!((got_sw_lo, got_sw_hi), (want_lo, want_hi));
+
+    // Measure HW (run 20x for stable sub-ms timing)
+    let hw_reps = 20u32;
+    let mut h_hw = Heap::new();
+    let mut hw_work = 0u64;
+    let t_hw0 = Instant::now();
+    for _ in 0..hw_reps {
+        h_hw.heap_back();
+        let p_hw = {
+            let p = h_hw.val_pair(seed_lo, seed_hi);
+            h_hw.val_pair(iters, p)
+        };
+        let v_hw = jit_hw.run(hw_off, p_hw, &mut h_hw, fuel_budget, fuel_budget);
+        let Verdict::Ok {
+            value: val_hw,
+            fuel_left: fl_hw,
+            ..
+        } = v_hw
+        else {
+            panic!("HW GF128 failed: {v_hw:?}");
+        };
+        let (got_hw_lo, got_hw_hi) = h_hw.val_open(val_hw);
+        assert_eq!((got_hw_lo, got_hw_hi), (want_lo, want_hi));
+        hw_work = fuel_budget - fl_hw;
+    }
+    let dt_hw_us = t_hw0.elapsed().as_secs_f64() * 1e6 / (hw_reps as f64);
+    let dt_sw_us = dt_sw.as_secs_f64() * 1e6;
+    let work_speedup = (sw_work as f64) / (hw_work as f64);
+    let time_speedup = dt_sw_us / dt_hw_us;
+
+    eprintln!(
+        "[Rollup GF(2^128) x{iters}] SW: {sw_work} work ({dt_sw_us:.1} us) | HW (*~/*^~): {hw_work} work ({dt_hw_us:.1} us) | speedup: {work_speedup:.1}x work, {time_speedup:.1}x wall-time"
+    );
+    assert!(
+        work_speedup > 25.0,
+        "expected >25x work speedup for GF(2^128) mul, got {work_speedup:.1}x"
+    );
+    assert!(
+        time_speedup > 25.0,
+        "expected >25x wall-time speedup for GF(2^128) mul, got {time_speedup:.1}x"
+    );
+
+    // ========================================================================
+    // 2. Full simulated Binary-Spine / BaseFold L1 Verifier Kernel in SpecMode::Rollup:
+    //    - Zero-copy `[1 ~@ idx]` witness reads (degree-5 BinExt sumcheck polynomials + challenges)
+    //    - Exact GF(2^64) (`X^64 + X^4 + X^3 + X + 1`) + BinExt (`GF(2^64)[u] / (u^5 + u^2 + 1)`)
+    //      arithmetic over 16 sumcheck rounds
+    //    - `@5 tshake256_slice` leaf hashing + `@7 octopus_verify50` over 40 depth-16 Merkle paths!
+    // ========================================================================
+    let height = 16usize; // 65,536 leaves!
+    let num_queries = 40usize;
+    let sumcheck_rounds = 16usize;
+
+    // Degree-5 BinExt arithmetic: GF(2^64)[u] / (u^5 + u^2 + 1)
+    let ext5_add = |a: [u64; 5], b: [u64; 5]| -> [u64; 5] {
+        [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3], a[4] ^ b[4]]
+    };
+    let ext5_mul = |a: [u64; 5], b: [u64; 5]| -> [u64; 5] {
+        let mut t = [0u64; 9];
+        for i in 0..5 {
+            for j in 0..5 {
+                t[i + j] ^= gf2_64_mul_ref(a[i], b[j]);
+            }
+        }
+        // Reduce u^5 ≡ u^2 + 1 (from high down: u^8 -> u^5 + u^3 -> u^3 + u^2 + 1, etc.)
+        for k in (5..9).rev() {
+            let c = t[k];
+            t[k - 5] ^= c;
+            t[k - 3] ^= c;
+        }
+        [t[0], t[1], t[2], t[3], t[4]]
+    };
+    let ext5_eval_deg3 = |c0: [u64; 5], c1: [u64; 5], c2: [u64; 5], c3: [u64; 5], r: [u64; 5]| -> [u64; 5] {
+        // Horner: c0 + r*(c1 + r*(c2 + r*c3))
+        let s1 = ext5_add(c2, ext5_mul(r, c3));
+        let s2 = ext5_add(c1, ext5_mul(r, s1));
+        ext5_add(c0, ext5_mul(r, s2))
+    };
+
+    // Build deterministic transcript + 16 valid degree-3 BinExt sumcheck rounds
+    let mut tr = kindliad_sha3::BinTranscript::new(b"kindliad-rollup-basefold-v1");
+    let mut claim = tr.challenge_ext();
+    let init_claim = claim;
+
+    // Witness layout (all 8-byte aligned):
+    // - [0..8*20*16]: 16 rounds * 4 BinExt coeffs (c0,c1,c2,c3) = 16 * 20 = 320 u64s (2560 B)
+    // - [2560..2560+8*5*16]: 16 round challenges r_i = 80 u64s (640 B)
+    // - [3200..3200+64]: leaf 0 raw payload (64 B) checked via `@5 tshake256_slice`
+    // - [3264..]: Steiner/Octopus binary blob for 40 depth-16 Merkle paths!
+    let mut witness_bytes = Vec::new();
+    let mut round_rs = Vec::with_capacity(sumcheck_rounds);
+    for round in 0..sumcheck_rounds {
+        let c1 = tr.challenge_ext();
+        let c2 = tr.challenge_ext();
+        let c3 = tr.challenge_ext();
+        // In char 2, p(0) + p(1) = c0 + (c0 + c1 + c2 + c3) = c1 + c2 + c3!
+        // Choose c1' = claim ^ c2 ^ c3 so p(0) ^ p(1) == claim identically!
+        let c0 = tr.challenge_ext();
+        let c1_adj = ext5_add(claim, ext5_add(c2, c3));
+        // Sanity: p(0) ^ p(1) == claim
+        assert_eq!(ext5_add(c0, ext5_add(c0, ext5_add(c1_adj, ext5_add(c2, c3)))), claim);
+        for coeff in [c0, c1_adj, c2, c3] {
+            for w in coeff {
+                witness_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let r = tr.challenge_ext();
+        round_rs.push(r);
+        claim = ext5_eval_deg3(c0, c1_adj, c2, c3, r);
+        let _ = (round, c1);
+    }
+    let final_claim = claim;
+    assert_eq!(witness_bytes.len(), sumcheck_rounds * 20 * 8);
+    let r_word_base = (witness_bytes.len() / 8) as u64;
+    for r in &round_rs {
+        for w in r {
+            witness_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    // Build 65,536-leaf Merkle tree (depth 16), opening 40 sorted unique queries
+    let leaf0_payload_off = witness_bytes.len() as u64;
+    let leaf0_payload = [0x5Au8; 64];
+    witness_bytes.extend_from_slice(&leaf0_payload);
+    let all_leaves: Vec<kindliad_sha3::Digest50> = (0u32..(1 << height))
+        .map(|i| {
+            if i == 0 {
+                kindliad_sha3::hash_leaf50(&leaf0_payload)
+            } else {
+                kindliad_sha3::hash_leaf50(&i.to_le_bytes())
+            }
+        })
+        .collect();
+    let mut q_indices = vec![0usize];
+    while q_indices.len() < num_queries {
+        let q = tr.challenge_index(height);
+        if !q_indices.contains(&q) {
+            q_indices.push(q);
+        }
+    }
+    q_indices.sort_unstable();
+    let (merkle_root, oct_blob, num_sibs) =
+        build_octopus_witness_blob(height, &all_leaves, &q_indices);
+    let oct_byte_off = witness_bytes.len() as u64;
+    witness_bytes.extend_from_slice(&oct_blob);
+
+    // Calldata carries the public statement: init_claim (5 u64) || final_claim (5 u64)
+    let mut calldata_bytes = Vec::with_capacity(80);
+    for w in init_claim {
+        calldata_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    for w in final_claim {
+        calldata_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let verifier_src = "\
+Ext5 = U64 & U64 & U64 & U64 & U64;
+gf64 : U64 & U64 → U64 = λ! λ+a. λ+b.
+  gf64_r(([a *~ b], [a *^~ b]));
+gf64_r : U64 & U64 → U64 = λ! λlo. λ+hi.
+  gf64_r2((lo, [hi *~ 0x1b], [hi *^~ 0x1b]));
+gf64_r2 : U64 & U64 & U64 → U64 = λ! λlo. λ! λr1. λov.
+  [[lo ^ r1] ^ [ov *~ 0x1b]];
+
+ext5_add : Ext5 & Ext5 → Ext5 =
+  λ! λ! λa0. λ! λa1. λ! λa2. λ! λa3. λa4.
+  λ! λb0. λ! λb1. λ! λb2. λ! λb3. λb4.
+  ([a0 ^ b0], [a1 ^ b1], [a2 ^ b2], [a3 ^ b3], [a4 ^ b4]);
+
+// Schoolbook BinExt mul mod (u^5 + u^2 + 1)
+ext5_mul : Ext5 & Ext5 → Ext5 =
+  λ! λ! λ+a0. λ! λ+a1. λ! λ+a2. λ! λ+a3. λ+a4.
+  λ! λ+b0. λ! λ+b1. λ! λ+b2. λ! λ+b3. λ+b4.
+  ext5_red((
+    gf64((a0, b0)),
+    [gf64((a0, b1)) ^ gf64((a1, b0))],
+    [[gf64((a0, b2)) ^ gf64((a1, b1))] ^ gf64((a2, b0))],
+    [[[gf64((a0, b3)) ^ gf64((a1, b2))] ^ gf64((a2, b1))] ^ gf64((a3, b0))],
+    [[[[gf64((a0, b4)) ^ gf64((a1, b3))] ^ gf64((a2, b2))] ^ gf64((a3, b1))] ^ gf64((a4, b0))],
+    [[[gf64((a1, b4)) ^ gf64((a2, b3))] ^ gf64((a3, b2))] ^ gf64((a4, b1))],
+    [[gf64((a2, b4)) ^ gf64((a3, b3))] ^ gf64((a4, b2))],
+    [gf64((a3, b4)) ^ gf64((a4, b3))],
+    gf64((a4, b4))
+  ));
+
+ext5_red : U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 → Ext5 =
+  λ! λt0. λ! λt1. λ! λt2. λ! λt3. λ! λt4. λ! λt5. λ! λt6. λ! λt7. λ+t8.
+  ext5_red_hi((
+    t0,
+    t1,
+    t2,
+    [t3 ^ t8],
+    t4,
+    [t5 ^ t8],
+    t6,
+    t7
+  ));
+
+ext5_red_hi : U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 → Ext5 =
+  λ! λt0. λ! λt1. λ! λt2. λ! λt3. λ! λt4. λ! λ+t5. λ! λ+t6. λ+t7.
+  (
+    [t0 ^ t5],
+    [t1 ^ t6],
+    [[t2 ^ t5] ^ t7],
+    [t3 ^ t6],
+    [t4 ^ t7]
+  );
+
+load_ext5_cd : U64 → Ext5 = λ+w.
+  ([0 ~@ w], [0 ~@ [w + 1]], [0 ~@ [w + 2]], [0 ~@ [w + 3]], [0 ~@ [w + 4]]);
+
+load_ext5_wit : U64 → Ext5 = λ+w.
+  ([1 ~@ w], [1 ~@ [w + 1]], [1 ~@ [w + 2]], [1 ~@ [w + 3]], [1 ~@ [w + 4]]);
+
+ext5_eq_u64 : Ext5 & Ext5 → U64 =
+  λ! λ! λa0. λ! λa1. λ! λa2. λ! λa3. λa4.
+  λ! λb0. λ! λb1. λ! λb2. λ! λb3. λb4.
+  [[[[[a0 ^ b0] | [a1 ^ b1]] | [a2 ^ b2]] | [a3 ^ b3]] | [a4 ^ b4]];
+
+// One degree-3 BinExt sumcheck round reading c0..c3 & r directly from witness via `[1 ~@ idx]`
+sc_loop : U64 & U64 & U64 & Ext5 & U64 → Ext5 & U64 =
+  λ! λ+round. λ! λ+rounds. λ! λ+r_base. λ! λclaim. λok_acc.
+  sc_step(([round == rounds], round, rounds, r_base, claim, ok_acc));
+
+sc_step : (⊤ | ⊤) & U64 & U64 & U64 & Ext5 & U64 → Ext5 & U64 =
+  λ! λ{
+    -: λ$ λ! λ+round. λ! λrounds. λ! λ+r_base. λ! λclaim. λok_acc.
+       sc_eval((
+         round,
+         rounds,
+         r_base,
+         claim,
+         ok_acc,
+         load_ext5_wit([round * 20]),
+         load_ext5_wit([[round * 20] + 5]),
+         load_ext5_wit([[round * 20] + 10]),
+         load_ext5_wit([[round * 20] + 15]),
+         load_ext5_wit([r_base + [round * 5]])
+       ));
+    +: λ$ λ! λ-round. λ! λ-rounds. λ! λ-r_base. λ! λclaim. λok_acc. (claim, ok_acc);
+  };
+
+sc_eval : U64 & U64 & U64 & Ext5 & U64 & Ext5 & Ext5 & Ext5 & Ext5 & Ext5 → Ext5 & U64 =
+  λ! λround. λ! λrounds. λ! λr_base. λ! λclaim. λ! λok_acc.
+  λ! λc0. λ! λ+c1. λ! λ+c2. λ! λ+c3. λ+r.
+  sc_loop((
+    [round + 1],
+    rounds,
+    r_base,
+    ext5_add((c0, ext5_mul((r, ext5_add((c1, ext5_mul((r, ext5_add((c2, ext5_mul((r, c3)))))))))))),
+    [ok_acc | ext5_eq_u64((claim, ext5_add((c1, ext5_add((c2, c3))))))]
+  ));
+
+d50_word0 : @3 → U64 = λ! λw0. λ-rest. w0;
+
+verify_basefold : @3 & U64 & U64 & U64 → (⊤ | ⊤) =
+  λ! λroot. λ! λr_base. λ! λleaf0_off. λ+oct_off.
+  verify_finish((
+    sc_loop((0, 16, r_base, load_ext5_cd(0), 0)),
+    d50_word0(@5((0x1a01, leaf0_off, 64))),
+    [1 ~@ [[oct_off >> 3] + 1]],
+    @7((root, 16, 40, oct_off))
+  ));
+
+verify_finish : (Ext5 & U64) & U64 & U64 & (⊤ | ⊤) → (⊤ | ⊤) =
+  λ! λ! λfinal_c. λok_acc. λ! λl0_w0. λ! λwit_l0_w0. λoct_ok.
+  verify_check_oct((
+    oct_ok,
+    [[ok_acc | ext5_eq_u64((final_c, load_ext5_cd(5)))] | [l0_w0 ^ wit_l0_w0]]
+  ));
+
+verify_check_oct : (⊤ | ⊤) & U64 → (⊤ | ⊤) =
+  λ! λ{
+    -: λ$ λ-err. -$;
+    +: λ$ λerr. [err == 0];
+  };
+";
+
+    let mut book_v = Book::with_spec_mode(SpecMode::Rollup);
+    let body_v = body_load(&mut book_v, verifier_src).expect("basefold verifier must load");
+    let jit_v = CompiledJit::compile(&book_v, Some(&body_v), &[]).expect("verifier compile");
+    let verify_idx = body_v
+        .funs
+        .iter()
+        .position(|f| f.name == "verify_basefold")
+        .unwrap();
+    let verify_off = jit_v.body_entry_offset(verify_idx).unwrap();
+    let inputs = RunInputSlices::new(&calldata_bytes, &witness_bytes);
+    let mk_v_arg = |h: &mut Heap| -> Val {
+        let rv = pack_digest50_val(h, &merkle_root);
+        let p2 = h.val_pair(leaf0_payload_off, oct_byte_off);
+        let p1 = h.val_pair(r_word_base, p2);
+        h.val_pair(rv, p1)
+    };
+
+    // Exact Interpreter vs JIT parity check!
+    let mut h_vi = Heap::new();
+    let arg_vi = mk_v_arg(&mut h_vi);
+    let res_vi = eval_function_with_inputs(
+        &book_v,
+        Some(&body_v),
+        None,
+        Some(verify_idx),
+        Some(arg_vi),
+        &mut h_vi,
+        10_000_000,
+        10_000_000,
+        inputs,
+    );
+    let mut h_vj = Heap::new();
+    let arg_vj = mk_v_arg(&mut h_vj);
+    let res_vj = jit_v.run_with_inputs(verify_off, arg_vj, &mut h_vj, 10_000_000, 10_000_000, inputs);
+    assert_eq!(res_vj, res_vi, "BaseFold verifier JIT != Interp");
+    let Verdict::Ok {
+        value: v_out,
+        fuel_left,
+        ..
+    } = res_vj
+    else {
+        panic!("BaseFold verifier failed: {res_vj:?}");
+    };
+    assert_eq!(v_out, 3, "BaseFold verifier must return +$ (3)");
+    let verify_work = 10_000_000 - fuel_left;
+
+    // Benchmark 200 full L1 BaseFold verifications!
+    let bench_reps = 200u32;
+    let t_v0 = Instant::now();
+    for _ in 0..bench_reps {
+        h_vj.heap_back();
+        let a = mk_v_arg(&mut h_vj);
+        let r = jit_v.run_with_inputs(verify_off, a, &mut h_vj, 10_000_000, 10_000_000, inputs);
+        assert!(matches!(r, Verdict::Ok { value: 3, .. }));
+    }
+    let verify_us = t_v0.elapsed().as_secs_f64() * 1e6 / (bench_reps as f64);
+    eprintln!(
+        "[Rollup BaseFold/Spine L1 Verifier ({} arch)] 16x deg-3 BinExt sumcheck + leaf @5 + 40x depth-16 Octopus @7 ({num_sibs} dedup sibs, {} B witness): {verify_work} work | {verify_us:.1} us/verify",
+        std::env::consts::ARCH,
+        witness_bytes.len()
+    );
+}
+
+#[test]
+fn rollup_clmul_software_fallback_and_octopus_zero_leaf_floor() {
+    use crate::emit_aarch64::compile_aarch64_with_options;
+    use crate::emit_x86_64::compile_x86_64_with_options;
+    use crate::lower::lower_file;
+
+    // 1. P1-1: Verify `use_hw_clmul = false` emits ZERO `PMULL` / `PCLMULQDQ` / `PEXTRQ` opcodes,
+    //    and executes bit-for-bit identically to `use_hw_clmul = true`, `Interpreter`, and
+    //    `clmul_lo` / `clmul_hi` across OprRR, OprRI, OprIR, and spilled (>= 14 live) slots!
+    let src = "\
+        spilled_clmul : U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 & U64 → U64 & U64 =\n\
+          λ! λa0. λ! λa1. λ! λa2. λ! λa3. λ! λa4. λ! λa5. λ! λa6.\n\
+          λ! λa7. λ! λa8. λ! λa9. λ! λa10. λ! λa11. λ! λ+x. λ+y.\n\
+          ([[[x *~ y] ^ [[x *~ 0x8000000000000005] ^ [0x8000000000000003 *~ y]]] ^ [[[0 *~ y] + [x *~ 0]] ^ [[[[[[[[[[[[a0 ^ a1] ^ a2] ^ a3] ^ a4] ^ a5] ^ a6] ^ a7] ^ a8] ^ a9] ^ a10] ^ a11] & 0]]],\n\
+           [[[x *^~ y] ^ [[x *^~ 0x8000000000000005] ^ [0x8000000000000003 *^~ y]]] ^ [[0 *^~ y] + [x *^~ 0]]]);\n\
+        mix : U64 & U64 → U64 & U64 = λ! λ+x. λ+y.\n\
+          spilled_clmul([x + 1], [y + 2], [x ^ 3], [y ^ 4], [x + 5], [y + 6], [x ^ 7], [y ^ 8], [x + 9], [y + 10], [x ^ 11], [y ^ 12], x, y);\n";
+
+    let mut book = Book::with_spec_mode(SpecMode::Rollup);
+    book_load(&mut book, ROLLUP_GENESIS_SOURCE).expect("rollup genesis");
+    let body = body_load(&mut book, src).expect("clmul fallback body");
+    let ir = lower_file(&book, &body, 0);
+
+    let arm_sw = compile_aarch64_with_options(std::slice::from_ref(&ir), &[], false).unwrap();
+    for chunk in arm_sw.bytes.chunks_exact(4) {
+        let w = u32::from_le_bytes(chunk.try_into().unwrap());
+        assert_ne!(
+            w, 0x0EE1_E000,
+            "aarch64 software fallback must not emit FEAT_PMULL instruction!"
+        );
+    }
+    let x86_sw = compile_x86_64_with_options(std::slice::from_ref(&ir), &[], false).unwrap();
+    assert!(
+        !x86_sw.bytes.windows(4).any(|w| w == [0x66, 0x0F, 0x3A, 0x44]),
+        "x86_64 software fallback must not emit PCLMULQDQ instruction!"
+    );
+
+    let jit_sw = CompiledJit::compile_with_hw_clmul(&book, Some(&body), &[], false).unwrap();
+    let jit_hw = CompiledJit::compile_with_hw_clmul(&book, Some(&body), &[], true).unwrap();
+    let entry_sw = jit_sw.body_entry_offset(1).unwrap();
+    let entry_hw = jit_hw.body_entry_offset(1).unwrap();
+
+    let cases: [(u64, u64); 12] = [
+        (0, 0),
+        (1, 1),
+        (1, u64::MAX),
+        (u64::MAX, 1),
+        (1u64 << 63, 1),
+        (1u64 << 63, 2),
+        (2, 1u64 << 63),
+        (1u64 << 63, 1u64 << 63),
+        (u64::MAX, u64::MAX),
+        (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+        (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+        (0xdead_beef_cafe_babe, 0x0001_0002_0004_0008),
+    ];
+
+    for (x, y) in cases {
+        let want_lo = clmul_lo(x, y) ^ clmul_lo(x, 0x8000_0000_0000_0005) ^ clmul_lo(0x8000_0000_0000_0003, y);
+        let want_hi = clmul_hi(x, y) ^ clmul_hi(x, 0x8000_0000_0000_0005) ^ clmul_hi(0x8000_0000_0000_0003, y);
+
+        let mut hi = Heap::new();
+        let arg_i = hi.val_pair(x, y);
+        let vi = eval_function_with_inputs(
+            &book,
+            Some(&body),
+            None,
+            Some(1),
+            Some(arg_i),
+            &mut hi,
+            50_000,
+            50_000,
+            RunInputSlices::EMPTY,
+        );
+
+        let mut h_sw = Heap::new();
+        let arg_sw = h_sw.val_pair(x, y);
+        let v_sw = jit_sw.run_with_inputs(entry_sw, arg_sw, &mut h_sw, 50_000, 50_000, RunInputSlices::EMPTY);
+
+        let mut h_hw = Heap::new();
+        let arg_hw = h_hw.val_pair(x, y);
+        let v_hw = jit_hw.run_with_inputs(entry_hw, arg_hw, &mut h_hw, 50_000, 50_000, RunInputSlices::EMPTY);
+
+        assert_eq!(v_sw, vi, "software clmul mismatch at ({x:#x}, {y:#x})");
+        assert_eq!(v_hw, vi, "hardware clmul mismatch at ({x:#x}, {y:#x})");
+        let Verdict::Ok { value, .. } = v_sw else {
+            panic!("expected Ok verdict, got {v_sw:?}");
+        };
+        let [got_lo, got_hi] = h_sw.read_cell_raw(value);
+        assert_eq!(got_lo, want_lo, "clmul_lo mismatch at ({x:#x}, {y:#x})");
+        assert_eq!(got_hi, want_hi, "clmul_hi mismatch at ({x:#x}, {y:#x})");
+    }
+
+    // 2. P1-2: `@7 octopus_verify50` with `(nl = 0, ns = 0)` MUST charge at least 64 work!
+    let zero_sib_wit = [0u8; 4]; // ns = 0
+    let oct_inputs = RunInputSlices::new(&[], &zero_sib_wit);
+    let dummy_root = [0x42u8; 50];
+    let mk_oct0 = |h: &mut Heap, extra_hi_bits: u64| -> Val {
+        let mut w = kindliad_sha3::digest50_to_words(&dummy_root);
+        w[6] |= extra_hi_bits;
+        let p5 = h.val_pair(w[5], w[6]);
+        let p4 = h.val_pair(w[4], p5);
+        let p3 = h.val_pair(w[3], p4);
+        let p2 = h.val_pair(w[2], p3);
+        let p1 = h.val_pair(w[1], p2);
+        let rv = h.val_pair(w[0], p1);
+        let q2 = h.val_pair(0, 0); // nl = 0, witness_byte_off = 0
+        let q1 = h.val_pair(1, q2); // height = 1
+        h.val_pair(rv, q1)
+    };
+
+    for fuel_63 in [63u64] {
+        let mut h1 = Heap::new();
+        let a1 = mk_oct0(&mut h1, 0);
+        let r1 = eval_function_with_inputs(
+            &book,
+            None,
+            Some(BOOK_OCTOPUS_VERIFY50),
+            None,
+            Some(a1),
+            &mut h1,
+            fuel_63,
+            1000,
+            oct_inputs,
+        );
+        let mut h2 = Heap::new();
+        let a2 = mk_oct0(&mut h2, 0);
+        let r2 = jit_sw.run_with_inputs(
+            jit_sw.book_entry_offset(BOOK_OCTOPUS_VERIFY50).unwrap(),
+            a2,
+            &mut h2,
+            fuel_63,
+            1000,
+            oct_inputs,
+        );
+        assert_eq!(r1, Verdict::OutOfWork, "@7 (nl=0, ns=0) must OOW at fuel=63");
+        assert_eq!(r2, Verdict::OutOfWork, "@7 JIT (nl=0, ns=0) must OOW at fuel=63");
+    }
+    {
+        let mut h1 = Heap::new();
+        let a1 = mk_oct0(&mut h1, 0);
+        let r1 = eval_function_with_inputs(
+            &book,
+            None,
+            Some(BOOK_OCTOPUS_VERIFY50),
+            None,
+            Some(a1),
+            &mut h1,
+            64,
+            1000,
+            oct_inputs,
+        );
+        let mut h2 = Heap::new();
+        let a2 = mk_oct0(&mut h2, 0);
+        let r2 = jit_sw.run_with_inputs(
+            jit_sw.book_entry_offset(BOOK_OCTOPUS_VERIFY50).unwrap(),
+            a2,
+            &mut h2,
+            64,
+            1000,
+            oct_inputs,
+        );
+        assert_eq!(
+            r1,
+            Verdict::Ok {
+                value: 2,
+                fuel_left: 0,
+                cold_left: 1000,
+            }
+        );
+        assert_eq!(r2, r1);
+    }
+
+    // 3. P2-1: Height-0 valid single-leaf proof accepts canonical `words[6] <= 0xFFFF` (`+$ = 3`)
+    //    and rejects non-canonical `words[6] > 0xFFFF` (`-$ = 2`), while `@6` projects mod 2^16.
+    let mut h0_wit = Vec::with_capacity(62);
+    h0_wit.extend_from_slice(&0u64.to_le_bytes()); // leaf_idx = 0
+    h0_wit.extend_from_slice(&dummy_root);
+    h0_wit.extend_from_slice(&0u32.to_le_bytes()); // ns = 0
+    let h0_inputs = RunInputSlices::new(&[], &h0_wit);
+    let mk_h0 = |h: &mut Heap, extra_hi_bits: u64| -> Val {
+        let mut w = kindliad_sha3::digest50_to_words(&dummy_root);
+        w[6] |= extra_hi_bits;
+        let p5 = h.val_pair(w[5], w[6]);
+        let p4 = h.val_pair(w[4], p5);
+        let p3 = h.val_pair(w[3], p4);
+        let p2 = h.val_pair(w[2], p3);
+        let p1 = h.val_pair(w[1], p2);
+        let rv = h.val_pair(w[0], p1);
+        let q2 = h.val_pair(1, 0); // nl = 1, off = 0
+        let q1 = h.val_pair(0, q2); // height = 0
+        h.val_pair(rv, q1)
+    };
+    let mut hc = Heap::new();
+    let ac = mk_h0(&mut hc, 0);
+    assert_eq!(
+        jit_sw.run_with_inputs(
+            jit_sw.book_entry_offset(BOOK_OCTOPUS_VERIFY50).unwrap(),
+            ac,
+            &mut hc,
+            64,
+            1000,
+            h0_inputs,
+        ),
+        Verdict::Ok {
+            value: 3,
+            fuel_left: 0,
+            cold_left: 1000,
+        }
+    );
+    let mut hnc = Heap::new();
+    let anc = mk_h0(&mut hnc, 1u64 << 16);
+    assert_eq!(
+        jit_sw.run_with_inputs(
+            jit_sw.book_entry_offset(BOOK_OCTOPUS_VERIFY50).unwrap(),
+            anc,
+            &mut hnc,
+            64,
+            1000,
+            h0_inputs,
+        ),
+        Verdict::Ok {
+            value: 2,
+            fuel_left: 0,
+            cold_left: 1000,
+        }
     );
 }

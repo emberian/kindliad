@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use kindliad_jit::FILE_MOST;
 use kindliad_sha3::{hash_numb, hex_decode, hex_encode, sha3_256, Hash};
 
-use crate::chain::{AddResult, Chain};
-use crate::state::Entry;
+use crate::chain::{AddResult, Chain, ZERO_HASH};
+use crate::state::{effects_root, Entry};
 use crate::storage::BlockStore;
 use crate::wire::{
-    max_fragments_for_kind, NetMsg, PeerReassembler, Tx, BLOCK_SIZE, BLOCK_WORK, CHUNK_MAX,
-    MAX_PACKET_COUNT, PACKET_MAX,
+    is_jumbo_rollup_kind, max_fragments_for_kind, witness_root, NetMsg, PeerReassembler,
+    RollupEnvelope, RollupHead, RollupTarget, RollupTx, Tx, BLOCK_SIZE, BLOCK_WORK, CHUNK_MAX,
+    MAX_PACKET_COUNT, MAX_ROLLUP_PACKET_COUNT, PACKET_MAX, ROLLUP_CHUNK_MAX, ROLLUP_WITNESS_MAX,
 };
 
 pub const DEFAULT_UDP_PORT: u16 = 42_000;
@@ -532,6 +533,43 @@ impl PeerManager {
         if max_count == 0 {
             return None;
         }
+        if is_jumbo_rollup_kind(kind) {
+            if pkt.len() < 9 || !self.is_handshake_proved(&addr) {
+                return None;
+            }
+            let index = u16::from_le_bytes([pkt[5], pkt[6]]);
+            let count = u16::from_le_bytes([pkt[7], pkt[8]]);
+            if count == 0 || (count as usize) > max_count || index >= count {
+                return None;
+            }
+            if index + 1 < count && pkt.len() != PACKET_MAX {
+                return None;
+            }
+            let (class, frag_cost) = if kind == b'T' {
+                // Allow a full 512 KiB RollupTx (`<= 540` fragments) within `TX_BUCKET_CAP = 16.0`
+                // while bounding sustained unproved witness bandwidth (`<= ~9` max-size txs/s).
+                (TrafficClass::TxGossip, 1.0 / 64.0)
+            } else {
+                // Allow multiple full 512 KiB RollupBlocks within `POW_BUCKET_CAP = 256.0`.
+                (TrafficClass::PowSync, 1.0 / 32.0)
+            };
+            if !self.admit_message(addr, class, frag_cost, now) {
+                return None;
+            }
+            if count == 1 {
+                return NetMsg::decode_payload(kind, &pkt[9..]);
+            }
+            let entry = self.peers.get_mut(&addr)?;
+            if !entry.proved_handshake {
+                return None;
+            }
+            let (akind, owned_payload) = entry
+                .reassembler
+                .get_or_insert_with(PeerReassembler::new)
+                .ingest_at(pkt, true, now)?;
+            return NetMsg::decode_payload_owned(akind, owned_payload);
+        }
+
         let index = pkt[5];
         let count = pkt[6];
         if count == 0 || (count as usize) > max_count || index >= count {
@@ -541,7 +579,7 @@ impl PeerManager {
             return None;
         }
         if !self.is_handshake_proved(&addr) {
-            if kind != b'h' || count != 1 {
+            if (kind != b'h' && kind != b'H') || count != 1 {
                 return None;
             }
             if self.is_graylisted(&addr) {
@@ -555,7 +593,7 @@ impl PeerManager {
             }
             self.subnet_hello_budgets[s_idx].debit_unchecked(1.0);
             self.global_hello_budget.debit_unchecked(1.0);
-            return NetMsg::decode_payload(b'h', &pkt[7..]);
+            return NetMsg::decode_payload(kind, &pkt[7..]);
         }
 
         let class = if kind == b't' {
@@ -778,6 +816,90 @@ pub fn validate_mempool_tx(chain: &Chain, tx: &Tx) -> Result<Hash, MempoolReject
     Ok(tx.hash())
 }
 
+fn validate_rollup_mempool_keys(
+    chain: &Chain,
+    env: &RollupEnvelope,
+) -> Result<(Hash, Option<Hash>, u64), MempoolReject> {
+    if !chain.spec_mode.is_rollup() {
+        return Err(MempoolReject::ConsensusLimitExceeded);
+    }
+    let tx = env.tx();
+    let code_too_long = matches!(&tx.target, RollupTarget::Code(c) if c.len() >= FILE_MOST);
+    if tx.work > BLOCK_WORK
+        || env.budget_size() > BLOCK_SIZE
+        || tx.witness_len > ROLLUP_WITNESS_MAX
+        || code_too_long
+    {
+        return Err(MempoolReject::ConsensusLimitExceeded);
+    }
+    if tx.size < tx.permanent_wire_bytes() {
+        return Err(MempoolReject::SizeBelowWireBytes);
+    }
+    let Some(total_fee) = env.total_fee() else {
+        return Err(MempoolReject::ConsensusLimitExceeded);
+    };
+    if let RollupEnvelope::Sponsored { sponsor, .. } = env {
+        if *sponsor == tx.from {
+            return Err(MempoolReject::ConsensusLimitExceeded);
+        }
+    }
+    let Entry::User {
+        key: sender_key,
+        coin: sender_coin,
+    } = chain.entry(tx.from)
+    else {
+        return Err(MempoolReject::AccountCannotPayFee);
+    };
+    if sender_coin < tx.fees {
+        return Err(MempoolReject::AccountCannotPayFee);
+    }
+    let sponsor_key_opt = match env {
+        RollupEnvelope::Direct(_) => None,
+        RollupEnvelope::Sponsored {
+            sponsor, extra_fee, ..
+        } => {
+            let Entry::User {
+                key: sp_key,
+                coin: sp_coin,
+            } = chain.entry(*sponsor)
+            else {
+                return Err(MempoolReject::AccountCannotPayFee);
+            };
+            if sp_coin < *extra_fee {
+                return Err(MempoolReject::AccountCannotPayFee);
+            }
+            Some(sp_key)
+        }
+    };
+    if !tx.verify_signed(chain.start, chain.level, sender_key, true) {
+        return Err(MempoolReject::StaleOrInvalidSignature);
+    }
+    if let (
+        RollupEnvelope::Sponsored { sponsor_auth, .. },
+        Some(sp_key),
+    ) = (env, sponsor_key_opt)
+    {
+        let Some(sp_dig) = env.sponsor_digest(chain.start, chain.level) else {
+            return Err(MempoolReject::StaleOrInvalidSignature);
+        };
+        if !sponsor_auth.verify_digest(sp_dig, sp_key) {
+            return Err(MempoolReject::StaleOrInvalidSignature);
+        }
+    }
+    Ok((sender_key, sponsor_key_opt, total_fee))
+}
+
+/// Validate a candidate `SpecMode::Rollup` [`RollupEnvelope`] against static consensus bounds,
+/// segregated witness commitment, and current sender (+ optional sponsor) XMSS-micro epoch roots
+/// and balances on `chain`.
+pub fn validate_rollup_mempool_tx(
+    chain: &Chain,
+    env: &RollupEnvelope,
+) -> Result<Hash, MempoolReject> {
+    let _ = validate_rollup_mempool_keys(chain, env)?;
+    Ok(env.permanent_hash())
+}
+
 #[derive(Clone, Debug)]
 struct MempoolEntry {
     hash: Hash,
@@ -785,13 +907,26 @@ struct MempoolEntry {
     tx: Tx,
 }
 
-/// `O(1)` hash-deduplicating and per-sender-capped transaction mempool (`<= 1` pending Tx per
-/// WOTS one-time-key account, replaced only by strictly higher `fees`).
+#[derive(Clone, Debug)]
+struct RollupMempoolEntry {
+    hash: Hash,
+    expected_sender_key: Hash,
+    expected_sponsor_key: Option<Hash>,
+    total_fee: u64,
+    env: RollupEnvelope,
+}
+
+/// `O(1)` hash-deduplicating and per-account-capped transaction mempool (`<= 1` pending Tx per
+/// one-time-key account, replaced only by strictly higher total fee; supports both V1 [`Tx`] and
+/// `SpecMode::Rollup` [`RollupEnvelope`]).
 #[derive(Clone, Debug, Default)]
 pub struct Mempool {
     entries: Vec<MempoolEntry>,
     pub by_hash: HashMap<Hash, usize>,
     pub by_from: HashMap<Hash, Hash>,
+    rollup_entries: Vec<RollupMempoolEntry>,
+    pub rollup_by_hash: HashMap<Hash, usize>,
+    pub rollup_by_account: HashMap<Hash, Hash>,
 }
 
 impl Mempool {
@@ -801,22 +936,29 @@ impl Mempool {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.rollup_entries.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.rollup_entries.is_empty()
     }
 
     #[inline]
     pub fn contains_hash(&self, tx_hash: &Hash) -> bool {
-        self.by_hash.contains_key(tx_hash)
+        self.by_hash.contains_key(tx_hash) || self.rollup_by_hash.contains_key(tx_hash)
     }
 
     #[inline]
     pub fn get(&self, tx_hash: &Hash) -> Option<&Tx> {
         self.by_hash.get(tx_hash).map(|&idx| &self.entries[idx].tx)
+    }
+
+    #[inline]
+    pub fn get_rollup(&self, perm_hash: &Hash) -> Option<&RollupEnvelope> {
+        self.rollup_by_hash
+            .get(perm_hash)
+            .map(|&idx| &self.rollup_entries[idx].env)
     }
 
     #[inline]
@@ -827,8 +969,20 @@ impl Mempool {
             .map(|&idx| &self.entries[idx].tx)
     }
 
+    #[inline]
+    pub fn pending_rollup_for(&self, account: &Hash) -> Option<&RollupEnvelope> {
+        self.rollup_by_account
+            .get(account)
+            .and_then(|h| self.rollup_by_hash.get(h))
+            .map(|&idx| &self.rollup_entries[idx].env)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Tx> {
         self.entries.iter().map(|e| &e.tx)
+    }
+
+    pub fn rollup_iter(&self) -> impl Iterator<Item = &RollupEnvelope> {
+        self.rollup_entries.iter().map(|e| &e.env)
     }
 
     pub fn remove_by_hash(&mut self, tx_hash: &Hash) -> Option<Tx> {
@@ -842,6 +996,25 @@ impl Mempool {
             self.by_hash.insert(moved_hash, idx);
         }
         Some(removed.tx)
+    }
+
+    pub fn remove_rollup_by_hash(&mut self, perm_hash: &Hash) -> Option<RollupEnvelope> {
+        let idx = self.rollup_by_hash.remove(perm_hash)?;
+        let removed = self.rollup_entries.swap_remove(idx);
+        let from = removed.env.tx().from;
+        if self.rollup_by_account.get(&from) == Some(&removed.hash) {
+            self.rollup_by_account.remove(&from);
+        }
+        if let RollupEnvelope::Sponsored { sponsor, .. } = &removed.env {
+            if self.rollup_by_account.get(sponsor) == Some(&removed.hash) {
+                self.rollup_by_account.remove(sponsor);
+            }
+        }
+        if idx < self.rollup_entries.len() {
+            let moved_hash = self.rollup_entries[idx].hash;
+            self.rollup_by_hash.insert(moved_hash, idx);
+        }
+        Some(removed.env)
     }
 
     fn insert_validated(&mut self, tx_hash: Hash, expected_key: Hash, tx: Tx) {
@@ -859,6 +1032,60 @@ impl Mempool {
         self.by_from.insert(from, tx_hash);
     }
 
+    fn conflicting_rollup_hashes(&self, env: &RollupEnvelope) -> (Vec<Hash>, u64) {
+        let mut conflicts = Vec::with_capacity(2);
+        let mut sum_fee = 0u64;
+        if let Some(&h) = self.rollup_by_account.get(&env.tx().from) {
+            conflicts.push(h);
+            if let Some(&idx) = self.rollup_by_hash.get(&h) {
+                sum_fee = sum_fee.saturating_add(self.rollup_entries[idx].total_fee);
+            }
+        }
+        if let RollupEnvelope::Sponsored { sponsor, .. } = env {
+            if let Some(&h) = self.rollup_by_account.get(sponsor) {
+                if !conflicts.contains(&h) {
+                    conflicts.push(h);
+                    if let Some(&idx) = self.rollup_by_hash.get(&h) {
+                        sum_fee = sum_fee.saturating_add(self.rollup_entries[idx].total_fee);
+                    }
+                }
+            }
+        }
+        (conflicts, sum_fee)
+    }
+
+    fn insert_rollup_validated(
+        &mut self,
+        perm_hash: Hash,
+        expected_sender_key: Hash,
+        expected_sponsor_key: Option<Hash>,
+        total_fee: u64,
+        env: RollupEnvelope,
+    ) {
+        let (conflicts, _) = self.conflicting_rollup_hashes(&env);
+        for ch in conflicts {
+            let _ = self.remove_rollup_by_hash(&ch);
+        }
+        let from = env.tx().from;
+        let sponsor_opt = match &env {
+            RollupEnvelope::Direct(_) => None,
+            RollupEnvelope::Sponsored { sponsor, .. } => Some(*sponsor),
+        };
+        let idx = self.rollup_entries.len();
+        self.rollup_entries.push(RollupMempoolEntry {
+            hash: perm_hash,
+            expected_sender_key,
+            expected_sponsor_key,
+            total_fee,
+            env,
+        });
+        self.rollup_by_hash.insert(perm_hash, idx);
+        self.rollup_by_account.insert(from, perm_hash);
+        if let Some(sp) = sponsor_opt {
+            self.rollup_by_account.insert(sp, perm_hash);
+        }
+    }
+
     fn min_fee_entry(&self) -> Option<(Hash, u64)> {
         self.entries
             .iter()
@@ -866,8 +1093,15 @@ impl Mempool {
             .map(|e| (e.hash, e.tx.fees))
     }
 
-    /// Prune any mempool entries whose sender WOTS key rotated or whose balance fell below `fees`
-    /// after a canonical chain advance (`0` SHA3 / WOTS calls).
+    fn min_rollup_fee_entry(&self) -> Option<(Hash, u64)> {
+        self.rollup_entries
+            .iter()
+            .min_by_key(|e| e.total_fee)
+            .map(|e| (e.hash, e.total_fee))
+    }
+
+    /// Prune any mempool entries whose sender (or sponsor) key rotated or whose balance fell below
+    /// required fees after a canonical chain advance (`0` SHA3 / WOTS calls).
     pub fn prune_against_chain(&mut self, chain: &Chain) {
         let mut i = self.entries.len();
         while i > 0 {
@@ -882,6 +1116,37 @@ impl Mempool {
             if !keep {
                 let h = self.entries[i].hash;
                 let _ = self.remove_by_hash(&h);
+            }
+        }
+
+        let mut j = self.rollup_entries.len();
+        while j > 0 {
+            j -= 1;
+            let keep = {
+                let e = &self.rollup_entries[j];
+                let tx = e.env.tx();
+                let sender_ok = matches!(
+                    chain.entry(tx.from),
+                    Entry::User { key, coin } if key == e.expected_sender_key && coin >= tx.fees
+                );
+                let sponsor_ok = match (&e.env, e.expected_sponsor_key) {
+                    (RollupEnvelope::Direct(_), None) => true,
+                    (
+                        RollupEnvelope::Sponsored {
+                            sponsor, extra_fee, ..
+                        },
+                        Some(exp_sp),
+                    ) => matches!(
+                        chain.entry(*sponsor),
+                        Entry::User { key, coin } if key == exp_sp && coin >= *extra_fee
+                    ),
+                    _ => false,
+                };
+                sender_ok && sponsor_ok
+            };
+            if !keep {
+                let h = self.rollup_entries[j].hash;
+                let _ = self.remove_rollup_by_hash(&h);
             }
         }
     }
@@ -922,10 +1187,60 @@ pub struct NodeEndpoint {
     rpc_conns: Vec<PendingRpcConn>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn tune_udp_socket_buffers(udp: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn setsockopt(
+            socket: core::ffi::c_int,
+            level: core::ffi::c_int,
+            option_name: core::ffi::c_int,
+            option_value: *const core::ffi::c_void,
+            option_len: u32,
+        ) -> core::ffi::c_int;
+    }
+    #[cfg(target_os = "macos")]
+    const SOL_SOCKET: core::ffi::c_int = 0xffff;
+    #[cfg(target_os = "macos")]
+    const SO_SNDBUF: core::ffi::c_int = 0x1001;
+    #[cfg(target_os = "macos")]
+    const SO_RCVBUF: core::ffi::c_int = 0x1002;
+
+    #[cfg(target_os = "linux")]
+    const SOL_SOCKET: core::ffi::c_int = 1;
+    #[cfg(target_os = "linux")]
+    const SO_SNDBUF: core::ffi::c_int = 7;
+    #[cfg(target_os = "linux")]
+    const SO_RCVBUF: core::ffi::c_int = 8;
+
+    let want: core::ffi::c_int = 2 * 1024 * 1024;
+    let fd = udp.as_raw_fd();
+    unsafe {
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&raw const want).cast(),
+            core::mem::size_of::<core::ffi::c_int>() as u32,
+        );
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDBUF,
+            (&raw const want).cast(),
+            core::mem::size_of::<core::ffi::c_int>() as u32,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn tune_udp_socket_buffers(_udp: &UdpSocket) {}
+
 impl NodeEndpoint {
     /// Bind non-blocking UDP P2P and TCP HTTP RPC sockets.
     pub fn bind(udp_addr: SocketAddr, rpc_addr: SocketAddr, secret: Hash) -> io::Result<Self> {
         let udp = UdpSocket::bind(udp_addr)?;
+        tune_udp_socket_buffers(&udp);
         udp.set_nonblocking(true)?;
         let rpc = TcpListener::bind(rpc_addr)?;
         rpc.set_nonblocking(true)?;
@@ -952,12 +1267,57 @@ impl NodeEndpoint {
         self.rpc.local_addr()
     }
 
+    fn send_datagram_paced(&self, pkt: &[u8], dst: SocketAddr) -> io::Result<()> {
+        for attempt in 0..16u8 {
+            match self.udp.send_to(pkt, dst) {
+                Ok(_) => return Ok(()),
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    if attempt == 15 {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Fragment and transmit a [`NetMsg`] over UDP to `dst` reusing `self.out_buf` + a stack
     /// `[u8; PACKET_MAX]` packet buffer (`0` heap allocations per send).
     pub fn send_udp(&mut self, dst: SocketAddr, msg: &NetMsg) -> io::Result<()> {
         let name = self.out_seq;
         self.out_seq = self.out_seq.wrapping_add(1);
         msg.encode_payload_into(&mut self.out_buf);
+        let kind = msg.kind();
+        let name_le = name.to_le_bytes();
+        let mut pkt = [0u8; PACKET_MAX];
+        pkt[0] = kind;
+        pkt[1..5].copy_from_slice(&name_le);
+
+        if is_jumbo_rollup_kind(kind) {
+            let count = self.out_buf.len().div_ceil(ROLLUP_CHUNK_MAX).max(1);
+            if count > MAX_ROLLUP_PACKET_COUNT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NetMsg exceeds MAX_ROLLUP_PACKET_COUNT",
+                ));
+            }
+            pkt[7..9].copy_from_slice(&(count as u16).to_le_bytes());
+            for i in 0..count {
+                let from = i * ROLLUP_CHUNK_MAX;
+                let end = (from + ROLLUP_CHUNK_MAX).min(self.out_buf.len());
+                let chunk_len = end - from;
+                pkt[5..7].copy_from_slice(&(i as u16).to_le_bytes());
+                pkt[9..9 + chunk_len].copy_from_slice(&self.out_buf[from..end]);
+                self.send_datagram_paced(&pkt[..9 + chunk_len], dst)?;
+            }
+            return Ok(());
+        }
+
         let count = self.out_buf.len().div_ceil(CHUNK_MAX).max(1);
         if count > MAX_PACKET_COUNT {
             return Err(io::Error::new(
@@ -965,11 +1325,6 @@ impl NodeEndpoint {
                 "NetMsg exceeds MAX_PACKET_COUNT",
             ));
         }
-        let kind = msg.kind();
-        let name_le = name.to_le_bytes();
-        let mut pkt = [0u8; PACKET_MAX];
-        pkt[0] = kind;
-        pkt[1..5].copy_from_slice(&name_le);
         pkt[6] = count as u8;
         for i in 0..count {
             let from = i * CHUNK_MAX;
@@ -977,21 +1332,33 @@ impl NodeEndpoint {
             let chunk_len = end - from;
             pkt[5] = i as u8;
             pkt[7..7 + chunk_len].copy_from_slice(&self.out_buf[from..end]);
-            let _ = self.udp.send_to(&pkt[..7 + chunk_len], dst)?;
+            self.send_datagram_paced(&pkt[..7 + chunk_len], dst)?;
         }
         Ok(())
     }
 
-    /// Initiate a cookie handshake with `peer`.
+    /// Initiate a mode-bound cookie handshake with `peer` (`Hello` `b'h'` for V1, `RollupHello`
+    /// `b'H'` for `SpecMode::Rollup` so cross-mode peers never complete a handshake, `P0-3`).
     pub fn send_hello(&mut self, peer: SocketAddr, chain: &Chain) -> io::Result<()> {
         let my_cookie = self.peers.token_for(peer);
-        let msg = NetMsg::Hello {
-            start: chain.start,
-            level: chain.level as u64,
-            mine: my_cookie,
-            yours: 0,
-            ask: 1,
-            who: 0,
+        let msg = if chain.spec_mode.is_rollup() {
+            NetMsg::RollupHello {
+                start: chain.start,
+                level: chain.level as u64,
+                mine: my_cookie,
+                yours: 0,
+                ask: 1,
+                who: 0,
+            }
+        } else {
+            NetMsg::Hello {
+                start: chain.start,
+                level: chain.level as u64,
+                mine: my_cookie,
+                yours: 0,
+                ask: 1,
+                who: 0,
+            }
         };
         self.send_udp(peer, &msg)
     }
@@ -1008,6 +1375,9 @@ impl NodeEndpoint {
         tx: Tx,
         tx_hash: Hash,
     ) -> Result<Hash, MempoolReject> {
+        if chain.spec_mode.is_rollup() {
+            return Err(MempoolReject::ConsensusLimitExceeded);
+        }
         // 1. O(1) deduplication BEFORE 275 us WOTS `sign_open`!
         if self.mempool.contains_hash(&tx_hash) {
             return Ok(tx_hash);
@@ -1035,6 +1405,52 @@ impl NodeEndpoint {
         }
         self.mempool.insert_validated(tx_hash, expected_key, tx);
         Ok(tx_hash)
+    }
+
+    /// Insert a `SpecMode::Rollup` [`RollupEnvelope`] into the mempool with `O(1)` permanent-hash
+    /// deduplication and XMSS-micro retry / `FeeBump` RBF fee-escalation support!
+    pub fn submit_rollup_mempool_tx(
+        &mut self,
+        chain: &Chain,
+        env: RollupEnvelope,
+    ) -> Result<Hash, MempoolReject> {
+        let perm_hash = env.permanent_hash();
+        self.insert_rollup_mempool_tx_with_hash(chain, env, perm_hash)
+    }
+
+    pub fn insert_rollup_mempool_tx_with_hash(
+        &mut self,
+        chain: &Chain,
+        env: RollupEnvelope,
+        perm_hash: Hash,
+    ) -> Result<Hash, MempoolReject> {
+        if !chain.spec_mode.is_rollup() {
+            return Err(MempoolReject::ConsensusLimitExceeded);
+        }
+        if self.mempool.contains_hash(&perm_hash) {
+            return Ok(perm_hash);
+        }
+        let Some(new_fee) = env.total_fee() else {
+            return Err(MempoolReject::ConsensusLimitExceeded);
+        };
+        let (conflicts, conflicting_fee_sum) = self.mempool.conflicting_rollup_hashes(&env);
+        if !conflicts.is_empty() && new_fee <= conflicting_fee_sum {
+            return Err(MempoolReject::ConflictingLowerFee);
+        }
+        let mut evict_hash: Option<Hash> = None;
+        if conflicts.is_empty() && self.mempool.len() >= MAX_MEMPOOL_TXS {
+            match self.mempool.min_rollup_fee_entry() {
+                Some((min_h, min_fee)) if new_fee > min_fee => evict_hash = Some(min_h),
+                _ => return Err(MempoolReject::MempoolFull),
+            }
+        }
+        let (sender_key, sponsor_key, total_fee) = validate_rollup_mempool_keys(chain, &env)?;
+        if let Some(min_h) = evict_hash {
+            let _ = self.mempool.remove_rollup_by_hash(&min_h);
+        }
+        self.mempool
+            .insert_rollup_validated(perm_hash, sender_key, sponsor_key, total_fee, env);
+        Ok(perm_hash)
     }
 
     /// Process at most one pending UDP datagram. Returns `Ok(true)` if a datagram was read.
@@ -1076,9 +1492,7 @@ impl NodeEndpoint {
                 who,
             } => {
                 let yours_ok = self.peers.valid_token_for(peer, yours);
-                if start != chain.start || level != chain.level as u64 {
-                    // Only penalize if the sender proved live return-path ownership via our
-                    // secret cookie (`P1-7`: prevents off-path wrong-`start` Hello framing!).
+                if chain.spec_mode.is_rollup() || start != chain.start || level != chain.level as u64 {
                     if yours_ok {
                         self.peers.penalize(peer, Penalty::ProtocolViolation, now);
                     }
@@ -1091,6 +1505,44 @@ impl NodeEndpoint {
                 let proved = self.peers.is_handshake_proved(&peer);
                 if ask != 0 && mine != 0 {
                     let reply = NetMsg::Hello {
+                        start: chain.start,
+                        level: chain.level as u64,
+                        mine: expected,
+                        yours: mine,
+                        ask: u64::from(!proved),
+                        who,
+                    };
+                    let _ = self.send_udp(peer, &reply);
+                }
+                if proved && chain.height() > 0 {
+                    let tip = NetMsg::Tip {
+                        hash: chain.best_hash(),
+                    };
+                    let _ = self.send_udp(peer, &tip);
+                }
+            }
+            NetMsg::RollupHello {
+                start,
+                level,
+                mine,
+                yours,
+                ask,
+                who,
+            } => {
+                let yours_ok = self.peers.valid_token_for(peer, yours);
+                if !chain.spec_mode.is_rollup() || start != chain.start || level != chain.level as u64 {
+                    if yours_ok {
+                        self.peers.penalize(peer, Penalty::ProtocolViolation, now);
+                    }
+                    return Ok(true);
+                }
+                if yours_ok && mine != 0 {
+                    self.peers.mark_handshake_proved(peer, mine, now);
+                }
+                let expected = self.peers.token_for(peer);
+                let proved = self.peers.is_handshake_proved(&peer);
+                if ask != 0 && mine != 0 {
+                    let reply = NetMsg::RollupHello {
                         start: chain.start,
                         level: chain.level as u64,
                         mine: expected,
@@ -1125,39 +1577,119 @@ impl NodeEndpoint {
                             }
                         }
                     }
+                    NetMsg::RollupHeads { heads } if chain.spec_mode.is_rollup() => {
+                        let mut missing = Vec::new();
+                        for rh in heads.into_iter().take(64) {
+                            let h = rh.hash();
+                            if !chain.index.contains_key(&h)
+                                && self.tip_backoff.should_request(h, now)
+                            {
+                                missing.push(h);
+                                if missing.len() == 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        if !missing.is_empty() {
+                            if let Some(pe) = self.peers.peer(&peer) {
+                                let req = NetMsg::Get {
+                                    yours: pe.peer_token,
+                                    hashes: missing,
+                                };
+                                let _ = self.send_udp(peer, &req);
+                            }
+                        }
+                    }
                     NetMsg::Get { yours, hashes } => {
                         if self.peers.valid_token_for(peer, yours) {
                             for h in hashes.into_iter().take(8) {
                                 if let Some(&idx) = chain.index.get(&h) {
-                                    if !chain.links[idx].bad && chain.verify_link_applied(idx) {
-                                        let blk = NetMsg::Block {
-                                            raw: chain.links[idx].raw.clone(),
-                                        };
-                                        let _ = self.send_udp(peer, &blk);
+                                    if !chain.links[idx].bad && !chain.links[idx].raw.is_empty() {
+                                        if chain.spec_mode.is_rollup() {
+                                            if chain.links[idx].raw.get(180) == Some(&1)
+                                                && chain.verify_link_applied(idx)
+                                            {
+                                                let blk = NetMsg::RollupBlock {
+                                                    raw: chain.links[idx].raw.clone(),
+                                                };
+                                                let _ = self.send_udp(peer, &blk);
+                                            }
+                                        } else if chain.verify_link_applied(idx) {
+                                            let blk = NetMsg::Block {
+                                                raw: chain.links[idx].raw.clone(),
+                                            };
+                                            let _ = self.send_udp(peer, &blk);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    NetMsg::Block { raw } => {
-                        self.handle_incoming_block(peer, &raw, chain, store.as_deref_mut(), now, unix_secs)?;
+                    NetMsg::Block { raw } if !chain.spec_mode.is_rollup() => {
+                        self.handle_incoming_block(
+                            peer,
+                            &raw,
+                            chain,
+                            store.as_deref_mut(),
+                            now,
+                            unix_secs,
+                        )?;
+                    }
+                    NetMsg::RollupBlock { raw } if chain.spec_mode.is_rollup() => {
+                        self.handle_incoming_block(
+                            peer,
+                            &raw,
+                            chain,
+                            store.as_deref_mut(),
+                            now,
+                            unix_secs,
+                        )?;
                     }
                     NetMsg::Blocks { blocks } => {
                         for (bi, raw) in blocks.into_iter().take(64).enumerate() {
-                            if bi > 0 && !self.peers.admit_message(peer, TrafficClass::PowSync, 1.0, now) {
+                            if bi > 0
+                                && !self.peers.admit_message(peer, TrafficClass::PowSync, 1.0, now)
+                            {
                                 break;
                             }
-                            self.handle_incoming_block(peer, &raw, chain, store.as_deref_mut(), now, unix_secs)?;
+                            self.handle_incoming_block(
+                                peer,
+                                &raw,
+                                chain,
+                                store.as_deref_mut(),
+                                now,
+                                unix_secs,
+                            )?;
                         }
                     }
-                    NetMsg::Tx { raw } => {
+                    NetMsg::Tx { raw } if !chain.spec_mode.is_rollup() => {
                         // Unauthenticated UDP `Tx` datagrams carry neither a cookie token nor PoW:
                         // never penalize `peer` on malformed/stale/full-mempool `Tx` (`P1-7` & `P1-8`).
                         if let Some((tx, tx_hash)) = Tx::decode_exact(&raw) {
                             let _ = self.insert_mempool_tx_with_hash(chain, tx, tx_hash);
                         }
                     }
-                    NetMsg::Next { .. } | NetMsg::Heads { .. } | NetMsg::Hello { .. } => {}
+                    NetMsg::RollupTx { raw } if chain.spec_mode.is_rollup() => {
+                        let decoded = RollupEnvelope::decode_full_exact(&raw).or_else(|| {
+                            RollupTx::decode_full_exact(&raw).map(|tx| {
+                                let env = RollupEnvelope::Direct(tx);
+                                let h = env.permanent_hash();
+                                (env, h)
+                            })
+                        });
+                        if let Some((env, perm_hash)) = decoded {
+                            let _ = self.insert_rollup_mempool_tx_with_hash(chain, env, perm_hash);
+                        }
+                    }
+                    NetMsg::Block { .. }
+                    | NetMsg::RollupBlock { .. }
+                    | NetMsg::Tx { .. }
+                    | NetMsg::RollupTx { .. }
+                    | NetMsg::Next { .. }
+                    | NetMsg::Heads { .. }
+                    | NetMsg::RollupHeads { .. }
+                    | NetMsg::Hello { .. }
+                    | NetMsg::RollupHello { .. } => {}
                 }
             }
         }
@@ -1228,11 +1760,12 @@ impl NodeEndpoint {
             }
         }
 
+        let is_rollup = chain.spec_mode.is_rollup();
         let mut completed_any = false;
         let mut i = 0usize;
         while i < self.rpc_conns.len() {
             let tick_now = Instant::now();
-            match step_rpc_conn(&mut self.rpc_conns[i], tick_now) {
+            match step_rpc_conn(&mut self.rpc_conns[i], tick_now, is_rollup) {
                 RpcStep::Pending => {
                     i += 1;
                 }
@@ -1260,16 +1793,81 @@ impl NodeEndpoint {
         path: &str,
         body: Vec<u8>,
     ) {
+        if method == "GET" {
+            if let Some(hex_h) = path.strip_prefix("/block/") {
+                let Some(hb) = hex_decode(hex_h.trim()) else {
+                    let _ = write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        r#"{"ok":false,"error":"invalid block hash hex"}"#,
+                    );
+                    return;
+                };
+                let Ok(h): Result<Hash, _> = hb.try_into() else {
+                    let _ = write_http_json(
+                        stream,
+                        400,
+                        "Bad Request",
+                        r#"{"ok":false,"error":"invalid block hash length"}"#,
+                    );
+                    return;
+                };
+                if let Some(&idx) = chain.index.get(&h) {
+                    if !chain.links[idx].bad && !chain.links[idx].raw.is_empty() {
+                        let _ = write_http_bytes(
+                            stream,
+                            200,
+                            "OK",
+                            "application/octet-stream",
+                            &chain.links[idx].raw,
+                        );
+                        return;
+                    }
+                }
+                let _ = write_http_json(
+                    stream,
+                    404,
+                    "Not Found",
+                    r#"{"ok":false,"error":"block not found"}"#,
+                );
+                return;
+            }
+        }
+
         match (method, path) {
             ("GET", "/head") => {
-                let json = format!(
-                    "{{\"height\":{},\"best_hash\":\"{}\",\"state_root\":\"{}\",\"receipt_tip\":\"{}\",\"mempool_len\":{}}}",
-                    chain.height(),
-                    hex_encode(&chain.best_hash()),
-                    hex_encode(&chain.canonical_state_root()),
-                    hex_encode(&chain.receipt_chain_tip()),
-                    self.mempool.len()
-                );
+                let json = if chain.spec_mode.is_rollup() {
+                    let best_rh: Option<RollupHead> =
+                        chain.best.and_then(|i| chain.links[i].rollup_head);
+                    let cur_state = chain.canonical_state_root();
+                    let parent_state_root =
+                        best_rh.map_or(cur_state, |rh| rh.parent_state_root);
+                    let eff_root = best_rh.map_or_else(|| effects_root(&[]), |rh| rh.effects_root);
+                    let wit_root = best_rh.map_or_else(|| witness_root(&[]), |rh| rh.witness_root);
+                    let pack_root = best_rh.map_or(ZERO_HASH, |rh| rh.pack);
+                    format!(
+                        "{{\"mode\":\"rollup\",\"height\":{},\"best_hash\":\"{}\",\"state_root\":\"{}\",\"parent_state_root\":\"{}\",\"effects_root\":\"{}\",\"witness_root\":\"{}\",\"pack\":\"{}\",\"receipt_tip\":\"{}\",\"mempool_len\":{}}}",
+                        chain.height(),
+                        hex_encode(&chain.best_hash()),
+                        hex_encode(&cur_state),
+                        hex_encode(&parent_state_root),
+                        hex_encode(&eff_root),
+                        hex_encode(&wit_root),
+                        hex_encode(&pack_root),
+                        hex_encode(&chain.receipt_chain_tip()),
+                        self.mempool.len()
+                    )
+                } else {
+                    format!(
+                        "{{\"height\":{},\"best_hash\":\"{}\",\"state_root\":\"{}\",\"receipt_tip\":\"{}\",\"mempool_len\":{}}}",
+                        chain.height(),
+                        hex_encode(&chain.best_hash()),
+                        hex_encode(&chain.canonical_state_root()),
+                        hex_encode(&chain.receipt_chain_tip()),
+                        self.mempool.len()
+                    )
+                };
                 let _ = write_http_json(stream, 200, "OK", &json);
             }
             ("POST", "/tx") => {
@@ -1283,29 +1881,69 @@ impl NodeEndpoint {
                 } else {
                     Some(body)
                 };
-                match raw_opt.and_then(|raw| Tx::decode_exact(&raw)) {
-                    None => {
-                        let _ = write_http_json(
-                            stream,
-                            400,
-                            "Bad Request",
-                            r#"{"ok":false,"error":"invalid tx wire encoding"}"#,
-                        );
-                    }
-                    Some((tx, tx_hash)) => match self.insert_mempool_tx_with_hash(chain, tx, tx_hash) {
-                        Ok(tx_hash) => {
-                            let json = format!(
-                                "{{\"ok\":true,\"tx_hash\":\"{}\"}}",
-                                hex_encode(&tx_hash)
+                if chain.spec_mode.is_rollup() {
+                    let decoded = raw_opt.and_then(|raw| {
+                        RollupEnvelope::decode_full_exact(&raw).or_else(|| {
+                            RollupTx::decode_full_exact(&raw).map(|tx| {
+                                let env = RollupEnvelope::Direct(tx);
+                                let h = env.permanent_hash();
+                                (env, h)
+                            })
+                        })
+                    });
+                    match decoded {
+                        None => {
+                            let _ = write_http_json(
+                                stream,
+                                400,
+                                "Bad Request",
+                                r#"{"ok":false,"error":"invalid rollup tx wire encoding"}"#,
                             );
-                            let _ = write_http_json(stream, 200, "OK", &json);
                         }
-                        Err(reason) => {
-                            let escaped = json_escape(reason.as_str());
-                            let json = format!("{{\"ok\":false,\"error\":\"{escaped}\"}}");
-                            let _ = write_http_json(stream, 400, "Bad Request", &json);
+                        Some((env, perm_hash)) => {
+                            match self.insert_rollup_mempool_tx_with_hash(chain, env, perm_hash) {
+                                Ok(tx_hash) => {
+                                    let json = format!(
+                                        "{{\"ok\":true,\"tx_hash\":\"{}\"}}",
+                                        hex_encode(&tx_hash)
+                                    );
+                                    let _ = write_http_json(stream, 200, "OK", &json);
+                                }
+                                Err(reason) => {
+                                    let escaped = json_escape(reason.as_str());
+                                    let json = format!("{{\"ok\":false,\"error\":\"{escaped}\"}}");
+                                    let _ = write_http_json(stream, 400, "Bad Request", &json);
+                                }
+                            }
                         }
-                    },
+                    }
+                } else {
+                    match raw_opt.and_then(|raw| Tx::decode_exact(&raw)) {
+                        None => {
+                            let _ = write_http_json(
+                                stream,
+                                400,
+                                "Bad Request",
+                                r#"{"ok":false,"error":"invalid tx wire encoding"}"#,
+                            );
+                        }
+                        Some((tx, tx_hash)) => {
+                            match self.insert_mempool_tx_with_hash(chain, tx, tx_hash) {
+                                Ok(tx_hash) => {
+                                    let json = format!(
+                                        "{{\"ok\":true,\"tx_hash\":\"{}\"}}",
+                                        hex_encode(&tx_hash)
+                                    );
+                                    let _ = write_http_json(stream, 200, "OK", &json);
+                                }
+                                Err(reason) => {
+                                    let escaped = json_escape(reason.as_str());
+                                    let json = format!("{{\"ok\":false,\"error\":\"{escaped}\"}}");
+                                    let _ = write_http_json(stream, 400, "Bad Request", &json);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ => {
@@ -1348,7 +1986,10 @@ enum ParsedHeaders {
     },
 }
 
-fn parse_http_headers(hdr_bytes: &[u8]) -> ParsedHeaders {
+const MAX_V1_RPC_BODY_BYTES: usize = 65_536;
+const MAX_ROLLUP_RPC_BODY_BYTES: usize = 1_200_000;
+
+fn parse_http_headers(hdr_bytes: &[u8], max_content_len: usize) -> ParsedHeaders {
     let Ok(hdr_str) = std::str::from_utf8(hdr_bytes) else {
         return ParsedHeaders::Reject {
             code: 400,
@@ -1418,7 +2059,7 @@ fn parse_http_headers(hdr_bytes: &[u8]) -> ParsedHeaders {
                     msg: "invalid content-length",
                 };
             };
-            if cl > 65_536 {
+            if cl > max_content_len {
                 return ParsedHeaders::Reject {
                     code: 400,
                     status: "Bad Request",
@@ -1447,14 +2088,19 @@ fn parse_http_headers(hdr_bytes: &[u8]) -> ParsedHeaders {
     }
 }
 
-fn step_rpc_conn(conn: &mut PendingRpcConn, now: Instant) -> RpcStep {
-    let mut chunk = [0u8; 2048];
+fn step_rpc_conn(conn: &mut PendingRpcConn, now: Instant, is_rollup: bool) -> RpcStep {
+    let max_body = if is_rollup {
+        MAX_ROLLUP_RPC_BODY_BYTES
+    } else {
+        MAX_V1_RPC_BODY_BYTES
+    };
+    let mut chunk = [0u8; 8192];
     let mut eof = false;
 
     loop {
         let max_total = match conn.hdr_end {
             Some(he) => he + 4 + conn.content_len,
-            None => 8192 + 65_536,
+            None => 8192 + max_body,
         };
         if conn.buf.len() >= max_total {
             break;
@@ -1484,7 +2130,7 @@ fn step_rpc_conn(conn: &mut PendingRpcConn, now: Instant) -> RpcStep {
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
         {
-            match parse_http_headers(&conn.buf[..he]) {
+            match parse_http_headers(&conn.buf[..he], max_body) {
                 ParsedHeaders::Reject { code, status, msg } => {
                     return RpcStep::Reject { code, status, msg };
                 }
@@ -1498,6 +2144,9 @@ fn step_rpc_conn(conn: &mut PendingRpcConn, now: Instant) -> RpcStep {
                     conn.method = method;
                     conn.path = path;
                     conn.content_len = content_len;
+                    if is_rollup && content_len > MAX_V1_RPC_BODY_BYTES {
+                        conn.deadline = conn.deadline.max(now + Duration::from_millis(2000));
+                    }
                     if expect_continue
                         && !conn.sent_continue
                         && conn.buf.len() < he + 4 + content_len
@@ -1593,6 +2242,21 @@ fn write_nonblocking_bounded(
     }
     let _ = stream.flush();
     Ok(())
+}
+
+fn write_http_bytes(
+    stream: &mut TcpStream,
+    code: u16,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 {code} {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    write_nonblocking_bounded(stream, hdr.as_bytes(), Duration::from_millis(50))?;
+    write_nonblocking_bounded(stream, body, Duration::from_millis(500))
 }
 
 fn write_http_json(stream: &mut TcpStream, code: u16, status: &str, body: &str) -> io::Result<()> {

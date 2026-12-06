@@ -6,20 +6,24 @@
 use std::collections::HashSet;
 
 use kindliad_jit::{
-    body_load_bytes, book_load_bytes, eval_function, val_peel, Book, CompiledJit, Heap,
-    IncrementalJit, LoadedFile, Val, Verdict, DEFAULT_RUN_CELLS, FILE_MOST, REACH_BYTE,
-    REACH_WORK, UNIT,
+    body_load_bytes, book_load_bytes, eval_function_with_inputs, val_peel, Book, CompiledJit, Heap,
+    IncrementalJit, LoadedFile, RunInputSlices, Val, Verdict, DEFAULT_RUN_CELLS, FILE_MOST,
+    REACH_BYTE, REACH_WORK, UNIT,
 };
 use kindliad_sha3::{
-    hash_numb, hash_sum, hash_with, keccak_f1600_scalar, sign_open, Hash, SpecMode, SIGN_SUM,
+    hash_numb, hash_sum, hash_with, keccak_f1600_scalar, sha3_256, sign_open, Hash, SpecMode,
+    SIGN_SUM,
 };
 
 use crate::state::{
-    check_main_sig, data_val, def_init, def_main, entry_digest_user, hash_val, state_get,
-    state_put, state_root, state_take, type_body, val_see_hash, Entry, MerkleArena, TxFailTag,
-    TxReceipt, VmTypes, EMPTY_DATA,
+    check_main_sig, data_val, def_init, def_main, effects_root, entry_digest_user_for_mode,
+    hash_val, state_get, state_put, state_root, state_take, trie_slot_key, type_body, val_see_hash,
+    Entry, MerkleArena, TxFailTag, TxReceipt, VmTypes, EMPTY_DATA,
 };
-use crate::wire::{block_reward, Block, Tx, BLOCK_SIZE, BLOCK_WORK};
+use crate::wire::{
+    block_reward, Block, RollupBlock, RollupEnvelope, RollupTarget, Tx, BLOCK_SIZE, BLOCK_WORK,
+    ROLLUP_WITNESS_MAX,
+};
 
 /// Action work prices (`SPEC.md` section 2 & `exec.c`).
 pub const WORK_CALL: u64 = 1 << 10;
@@ -79,8 +83,9 @@ struct ExecCtx<'a> {
     book: &'a mut Book,
     vt: &'a VmTypes,
     heap: &'a mut Heap,
-    body: &'a LoadedFile,
+    body: Option<&'a LoadedFile>,
     body_last_fun: usize,
+    inputs: RunInputSlices<'a>,
     backend: ExecBackend,
     reached_files: HashSet<usize>,
     pending_book_files: Vec<usize>,
@@ -140,9 +145,16 @@ impl<'a> ExecCtx<'a> {
 
     fn ensure_compiled(&mut self) {
         if self.backend == ExecBackend::Jit {
-            self.jit
-                .ensure_body_compiled(self.book, self.body)
-                .expect("internal JIT body compilation invariant violated");
+            if self.book.spec_mode.is_rollup() {
+                self.jit
+                    .ensure_rollup_intrinsics(self.book)
+                    .expect("internal JIT rollup intrinsics invariant violated");
+            }
+            if let Some(body) = self.body {
+                self.jit
+                    .ensure_body_compiled(self.book, body)
+                    .expect("internal JIT body compilation invariant violated");
+            }
             for file_idx in std::mem::take(&mut self.pending_book_files) {
                 self.jit
                     .ensure_book_file_compiled(self.book, file_idx)
@@ -162,9 +174,9 @@ impl<'a> ExecCtx<'a> {
         }
         // Ensure run arena can cover worst-case allocations (at most `self.work` cells).
         let verdict = match self.backend {
-            ExecBackend::Interpreter => eval_function(
+            ExecBackend::Interpreter => eval_function_with_inputs(
                 self.book,
-                Some(self.body),
+                self.body,
                 book_id,
                 if is_body {
                     Some(self.body_last_fun)
@@ -175,19 +187,27 @@ impl<'a> ExecCtx<'a> {
                 self.heap,
                 self.work,
                 self.cold_left,
+                self.inputs,
             ),
             ExecBackend::Jit => {
                 self.ensure_compiled();
                 if let Some(bid) = book_id {
-                    self.jit
-                        .run_book(bid, arg, self.heap, self.work, self.cold_left)
+                    self.jit.run_book_with_inputs(
+                        bid,
+                        arg,
+                        self.heap,
+                        self.work,
+                        self.cold_left,
+                        self.inputs,
+                    )
                 } else {
-                    self.jit.run_body(
+                    self.jit.run_body_with_inputs(
                         self.body_last_fun,
                         arg,
                         self.heap,
                         self.work,
                         self.cold_left,
+                        self.inputs,
                     )
                 }
             }
@@ -549,7 +569,7 @@ impl<'a> ExecCtx<'a> {
             let depth = self.calls.len();
             let c_ret = self.calls[depth - 1].ret_type;
             let btypes: &[kindliad_jit::TypeNode] = if self.calls[depth - 1].is_body {
-                &self.body.body_types
+                self.body.map_or(&[], |b| b.body_types.as_slice())
             } else {
                 &[]
             };
@@ -737,7 +757,11 @@ fn tx_apply_internal(
         &mut dummy_met,
     );
     if let Some((ref mut arena, ref mut mroot)) = merkle {
-        **mroot = arena.upsert(**mroot, tx.from, entry_digest_user(tx.next, paid_coin));
+        **mroot = arena.upsert(
+            **mroot,
+            trie_slot_key(book.spec_mode, tx.from),
+            entry_digest_user_for_mode(book.spec_mode, tx.from, tx.next, paid_coin),
+        );
     }
     let cells_before = heap.val_keep(&mut paid, vt.map, book, &[]);
     heap.val_lose(*root);
@@ -822,8 +846,9 @@ fn tx_apply_internal(
                                 book,
                                 vt,
                                 heap,
-                                body: &loaded_body,
+                                body: Some(&loaded_body),
                                 body_last_fun: last_fun,
+                                inputs: RunInputSlices::EMPTY,
                                 backend,
                                 reached_files,
                                 pending_book_files: reached_order,
@@ -1273,4 +1298,860 @@ pub fn block_apply_with_mode(
     let res = block_apply(book, vt, heap, root, block, start, level, height, backend);
     book.spec_mode = prev_mode;
     res
+}
+
+// ============================================================================
+// SpecMode::Rollup — 8-Leaf XMSS-micro, Detached FeeBump, DirectCall,
+// Zero-Copy RunInputSlices, HashedTrie, and Lagged Header Root Verification
+// ============================================================================
+
+/// Apply a single `SpecMode::Rollup` envelope (`Direct` or detached `FeeBump` `Sponsored`) to `*root`.
+#[allow(clippy::too_many_arguments)]
+pub fn rollup_envelope_apply(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    env: &RollupEnvelope,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<TxReceipt, String> {
+    rollup_envelope_apply_with_stats(book, vt, heap, root, env, start, level, height, backend)
+        .map(|(r, _)| r)
+}
+
+/// Apply a single `SpecMode::Rollup` envelope and return incremental JIT compilation counters.
+#[allow(clippy::too_many_arguments)]
+pub fn rollup_envelope_apply_with_stats(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    env: &RollupEnvelope,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<(TxReceipt, JitCompileStats), String> {
+    let mut scratch_buf = Vec::new();
+    let mut scratch_stack = Vec::new();
+    rollup_envelope_apply_internal(
+        book,
+        vt,
+        heap,
+        root,
+        env,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &mut scratch_buf,
+        &mut scratch_stack,
+        start,
+        level,
+        height,
+        backend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollup_envelope_apply_internal(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    env: &RollupEnvelope,
+    preopened_from_root: Option<Hash>,
+    preopened_sponsor_root: Option<Hash>,
+    known_pre_root: Option<Hash>,
+    mut merkle: Option<(&mut MerkleArena, &mut u32)>,
+    jit_cache: Option<&mut IncrementalJit>,
+    scratch_buf: &mut Vec<u8>,
+    scratch_stack: &mut Vec<(Val, u32)>,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<(TxReceipt, JitCompileStats), String> {
+    if !book.spec_mode.is_rollup() {
+        return Err("rollup execution requires SpecMode::Rollup".to_string());
+    }
+    let tx = env.tx();
+    if tx.work > BLOCK_WORK {
+        return Err("rollup transaction work exceeds BLOCK_WORK".to_string());
+    }
+    if tx.size < tx.permanent_wire_bytes() {
+        return Err("rollup transaction size is less than permanent wire bytes".to_string());
+    }
+    if env.budget_size() > BLOCK_SIZE {
+        return Err("rollup envelope size exceeds BLOCK_SIZE".to_string());
+    }
+    if let RollupTarget::Code(ref code) = tx.target {
+        if code.len() >= FILE_MOST {
+            return Err("rollup transaction code exceeds FILE_MOST".to_string());
+        }
+    }
+    if tx.witness_len > ROLLUP_WITNESS_MAX
+        || (tx.witness.len() as u64) != tx.witness_len
+        || sha3_256(&tx.witness) != tx.witness_hash
+    {
+        return Err("rollup witness length or sha3_256 commitment mismatch".to_string());
+    }
+    let Some(total_fee) = env.total_fee() else {
+        return Err("rollup combined fee overflows u64".to_string());
+    };
+
+    let needed_cells = tx
+        .work
+        .saturating_mul(2)
+        .saturating_add(262_144)
+        .min(DEFAULT_RUN_CELLS);
+    heap.ensure_run_capacity(needed_cells);
+
+    let mut dummy_met = 0u64;
+
+    // Validate optional detached FeeBump sponsor BEFORE any state mutation (`Sponsor.lean` parity)
+    let sponsor_plan: Option<(Hash, Hash, u64, u64)> = match env {
+        RollupEnvelope::Direct(_) => None,
+        RollupEnvelope::Sponsored {
+            sponsor,
+            sponsor_next,
+            extra_fee,
+            sponsor_auth,
+            ..
+        } => {
+            if *sponsor == tx.from {
+                return Err("FeeBump sponsor must differ from tx.from".to_string());
+            }
+            let Entry::User {
+                key: sp_key,
+                coin: sp_coin,
+            } = state_get(heap, book, vt, *root, *sponsor, &mut dummy_met)
+            else {
+                return Err("FeeBump sponsor account cannot pay extra_fee".to_string());
+            };
+            if sp_coin < *extra_fee {
+                return Err("FeeBump sponsor account cannot pay extra_fee".to_string());
+            }
+            let sp_sig_ok = match preopened_sponsor_root {
+                Some(opened) => opened == sp_key,
+                None => env
+                    .sponsor_digest(start, level)
+                    .is_some_and(|d| sponsor_auth.verify_digest(d, sp_key)),
+            };
+            if !sp_sig_ok {
+                return Err("FeeBump sponsor XMSS-micro signature is invalid".to_string());
+            }
+            Some((*sponsor, *sponsor_next, sp_coin - *extra_fee, *extra_fee))
+        }
+    };
+
+    // Validate sender balance & 8-leaf XMSS-micro auth
+    let Entry::User {
+        key: from_key,
+        coin: from_coin,
+    } = state_get(heap, book, vt, *root, tx.from, &mut dummy_met)
+    else {
+        return Err("the account cannot pay the fee".to_string());
+    };
+    if from_coin < tx.fees {
+        return Err("the account cannot pay the fee".to_string());
+    }
+    let from_sig_ok = match preopened_from_root {
+        Some(opened) => opened == from_key,
+        None => tx.verify_signed(start, level, from_key, false),
+    };
+    if !from_sig_ok {
+        return Err("the XMSS-micro signature is not of the account's key".to_string());
+    }
+
+    let tx_hash = env.permanent_hash();
+    let pre_root = if let Some((ref arena, ref mroot)) = merkle {
+        arena.root_hash(**mroot)
+    } else if let Some(r) = known_pre_root {
+        r
+    } else {
+        state_root(heap, book, vt, *root)
+    };
+
+    // Step 1: atomic fee debit & key rotation for sponsor (if any) and sender (unconditional once valid!)
+    let mut paid = *root;
+    if let Some((sponsor, sponsor_next, sp_paid_coin, _)) = sponsor_plan {
+        state_put(
+            heap,
+            book,
+            vt,
+            &mut paid,
+            sponsor,
+            Entry::User {
+                key: sponsor_next,
+                coin: sp_paid_coin,
+            },
+            &mut dummy_met,
+        );
+        if let Some((ref mut arena, ref mut mroot)) = merkle {
+            **mroot = arena.upsert(
+                **mroot,
+                trie_slot_key(SpecMode::Rollup, sponsor),
+                entry_digest_user_for_mode(SpecMode::Rollup, sponsor, sponsor_next, sp_paid_coin),
+            );
+        }
+    }
+    let paid_coin = from_coin - tx.fees;
+    state_put(
+        heap,
+        book,
+        vt,
+        &mut paid,
+        tx.from,
+        Entry::User {
+            key: tx.next,
+            coin: paid_coin,
+        },
+        &mut dummy_met,
+    );
+    if let Some((ref mut arena, ref mut mroot)) = merkle {
+        **mroot = arena.upsert(
+            **mroot,
+            trie_slot_key(SpecMode::Rollup, tx.from),
+            entry_digest_user_for_mode(SpecMode::Rollup, tx.from, tx.next, paid_coin),
+        );
+    }
+    let cells_before = heap.val_keep(&mut paid, vt.map, book, &[]);
+    heap.val_lose(*root);
+    *root = paid;
+
+    let mark = book.mark();
+    let mut local_jit;
+    let jit_ref: &mut IncrementalJit = match jit_cache {
+        Some(j) => {
+            j.reset_for_next_tx();
+            j
+        }
+        None => {
+            local_jit = IncrementalJit::new();
+            &mut local_jit
+        }
+    };
+
+    let mut work_left = tx.work;
+    let mut cold_left = tx.work;
+    let mut code_cells = 0u64;
+    let mut next_root = paid;
+    let mut body_err: Option<StepFail> = None;
+    let mut jit_stats = JitCompileStats::default();
+    let mut committed_dirty: Vec<Hash> = Vec::new();
+    let inputs = RunInputSlices::new(&tx.calldata, &tx.witness);
+
+    match &tx.target {
+        RollupTarget::Code(code) => match body_load_bytes(book, code) {
+            Err(e) => {
+                body_err = Some(StepFail::new(TxFailTag::BadBody, format!("body: {e}")));
+            }
+            Ok(loaded_body) => {
+                let mut reached_files = HashSet::new();
+                match CompiledJit::reach_book_files(
+                    book,
+                    &mut reached_files,
+                    &loaded_body.book_deps,
+                    &mut work_left,
+                ) {
+                    Err(()) => {
+                        body_err =
+                            Some(StepFail::new(TxFailTag::OutOfWork, "body: out of work"));
+                    }
+                    Ok(reached_order) => {
+                        let last_check = loaded_body.last_fun.and_then(|fi| {
+                            let fd = &loaded_body.funs[fi as usize];
+                            let stat = check_main_sig(
+                                book,
+                                vt,
+                                fd.arg_type,
+                                fd.ret_type,
+                                &loaded_body.body_types,
+                            )?;
+                            if type_body(book, stat, &loaded_body.body_types) {
+                                Some((fi as usize, stat, fd.ret_type))
+                            } else {
+                                None
+                            }
+                        });
+                        match last_check {
+                            None => {
+                                body_err = Some(StepFail::new(
+                                    TxFailTag::BadBody,
+                                    "body: its last definition is not a main",
+                                ));
+                            }
+                            Some((last_fun, stat_ty, ret_ty)) => {
+                                let init_stat_a =
+                                    book.get_type(stat_ty, &loaded_body.body_types).a;
+                                let init_stat = heap.val_sign(
+                                    UNIT,
+                                    init_stat_a,
+                                    0,
+                                    book,
+                                    &loaded_body.body_types,
+                                );
+                                let prev_body_c = jit_ref.body_compile_count;
+                                let prev_book_c = jit_ref.book_file_compile_count;
+                                let mut ctx = ExecCtx {
+                                    book,
+                                    vt,
+                                    heap,
+                                    body: Some(&loaded_body),
+                                    body_last_fun: last_fun,
+                                    inputs,
+                                    backend,
+                                    reached_files,
+                                    pending_book_files: reached_order,
+                                    jit: jit_ref,
+                                    root: paid,
+                                    height,
+                                    work: work_left,
+                                    cold_left,
+                                    met: 0,
+                                    code_cells: 0,
+                                    calls: vec![CallFrame {
+                                        self_addr: tx.from,
+                                        from_addr: tx.from,
+                                        ret_type: ret_ty,
+                                        is_body: true,
+                                        main_book_id: 0,
+                                        coin: 0,
+                                        stat: 0,
+                                    }],
+                                    dirty_set: HashSet::new(),
+                                    dirty_addrs: Vec::new(),
+                                };
+                                let run_res = ctx
+                                    .exec_call(0, init_stat, 0, EMPTY_DATA)
+                                    .and_then(|io| ctx.exec_loop(io));
+                                work_left = ctx.work;
+                                cold_left = ctx.cold_left;
+                                code_cells = ctx.code_cells;
+                                next_root = ctx.root;
+                                jit_stats = JitCompileStats {
+                                    body_compiles: ctx.jit.body_compile_count - prev_body_c,
+                                    book_file_compiles: ctx.jit.book_file_compile_count
+                                        - prev_book_c,
+                                    total_code_bytes: ctx.jit.total_code_bytes,
+                                };
+                                match run_res {
+                                    Ok(()) => committed_dirty = ctx.dirty_addrs,
+                                    Err(e) => body_err = Some(e),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        RollupTarget::DirectCall(main_idx) => {
+            let main_idx = *main_idx;
+            let direct_check = book.defs.get(main_idx as usize).and_then(|def| {
+                let stat = def_main(book, vt, def)?;
+                if type_body(book, stat, &[]) {
+                    Some((stat, def.ret_type))
+                } else {
+                    None
+                }
+            });
+            match direct_check {
+                None => {
+                    body_err = Some(StepFail::new(
+                        TxFailTag::BadBody,
+                        "DirectCall: Book entry is not a valid tx-body main",
+                    ));
+                }
+                Some((stat_ty, ret_ty)) => {
+                    let mut reached_files = HashSet::new();
+                    match CompiledJit::reach_book_files(
+                        book,
+                        &mut reached_files,
+                        &[main_idx],
+                        &mut work_left,
+                    ) {
+                        Err(()) => {
+                            body_err = Some(StepFail::new(
+                                TxFailTag::OutOfWork,
+                                "DirectCall: out of work",
+                            ));
+                        }
+                        Ok(reached_order) => {
+                            let init_stat_a = book.get_type(stat_ty, &[]).a;
+                            let init_stat = heap.val_sign(UNIT, init_stat_a, 0, book, &[]);
+                            let prev_body_c = jit_ref.body_compile_count;
+                            let prev_book_c = jit_ref.book_file_compile_count;
+                            let mut ctx = ExecCtx {
+                                book,
+                                vt,
+                                heap,
+                                body: None,
+                                body_last_fun: 0,
+                                inputs,
+                                backend,
+                                reached_files,
+                                pending_book_files: reached_order,
+                                jit: jit_ref,
+                                root: paid,
+                                height,
+                                work: work_left,
+                                cold_left,
+                                met: 0,
+                                code_cells: 0,
+                                calls: vec![CallFrame {
+                                    self_addr: tx.from,
+                                    from_addr: tx.from,
+                                    ret_type: ret_ty,
+                                    is_body: false,
+                                    main_book_id: main_idx as u64,
+                                    coin: 0,
+                                    stat: 0,
+                                }],
+                                dirty_set: HashSet::new(),
+                                dirty_addrs: Vec::new(),
+                            };
+                            let run_res = ctx
+                                .exec_call(0, init_stat, 0, EMPTY_DATA)
+                                .and_then(|io| ctx.exec_loop(io));
+                            work_left = ctx.work;
+                            cold_left = ctx.cold_left;
+                            code_cells = ctx.code_cells;
+                            next_root = ctx.root;
+                            jit_stats = JitCompileStats {
+                                body_compiles: ctx.jit.body_compile_count - prev_body_c,
+                                book_file_compiles: ctx.jit.book_file_compile_count - prev_book_c,
+                                total_code_bytes: ctx.jit.total_code_bytes,
+                            };
+                            match run_res {
+                                Ok(()) => committed_dirty = ctx.dirty_addrs,
+                                Err(e) => body_err = Some(e),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut body_ok = body_err.is_none();
+    let mut cells_after = cells_before;
+
+    if !body_ok {
+        heap.heap_back();
+    } else if heap.val_pay(next_root, vt.map, book, &[], &mut work_left).is_err() {
+        body_ok = false;
+        body_err = Some(StepFail::new(TxFailTag::OutOfWork, "out of work"));
+        heap.heap_back();
+    } else {
+        let kept_cells = heap.val_keep(&mut next_root, vt.map, book, &[]);
+        let max_growth = (tx.size - tx.permanent_wire_bytes()) / 16;
+        if (kept_cells as u128) + (code_cells as u128)
+            > (cells_before as u128) + (max_growth as u128)
+        {
+            body_ok = false;
+            body_err = Some(StepFail::new(TxFailTag::OutOfSize, "out of size"));
+            heap.val_lose(next_root);
+        } else {
+            heap.val_lose(paid);
+            *root = next_root;
+            cells_after = kept_cells;
+        }
+    }
+
+    if !body_ok {
+        book.undo(mark);
+        jit_ref.truncate_to_book_mark(mark);
+        work_left = 0;
+        code_cells = 0;
+    } else if cold_left < work_left {
+        work_left = cold_left;
+    }
+    jit_ref.reset_for_next_tx();
+
+    let post_root = if let Some((arena, mroot)) = merkle {
+        if body_ok {
+            for addr in committed_dirty {
+                let entry = state_get(heap, book, vt, *root, addr, &mut dummy_met);
+                *mroot = arena.upsert_entry(
+                    *mroot,
+                    heap,
+                    book,
+                    addr,
+                    entry,
+                    scratch_buf,
+                    scratch_stack,
+                );
+            }
+        }
+        let h = arena.root_hash(*mroot);
+        debug_assert_eq!(h, state_root(heap, book, vt, *root));
+        h
+    } else {
+        state_root(heap, book, vt, *root)
+    };
+
+    let (fail_tag, why) = match body_err {
+        None => (TxFailTag::None, String::new()),
+        Some(sf) => (sf.tag, sf.why),
+    };
+
+    Ok((
+        TxReceipt {
+            tx_hash,
+            height,
+            from: tx.from,
+            fees: total_fee,
+            work_limit: tx.work,
+            work_used: tx.work.saturating_sub(work_left),
+            work_left,
+            size_limit: tx.size,
+            cells_before,
+            cells_after,
+            book_cells_added: code_cells,
+            body_ok,
+            fail_tag,
+            why,
+            pre_state_root: pre_root,
+            post_state_root: post_root,
+        },
+        jit_stats,
+    ))
+}
+
+/// Apply a full unpruned [`RollupBlock`] atomically in `SpecMode::Rollup`, verifying lagged
+/// `parent_state_root`, `witness_root`, `effects_root`, `XMSS-micro` & detached `FeeBump` auths,
+/// and crediting `block_reward(height) + sum(tx.fees + extra_fee)` to `block.mine`.
+#[allow(clippy::too_many_arguments)]
+pub fn rollup_block_apply(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    block: &RollupBlock,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<Vec<TxReceipt>, String> {
+    rollup_block_apply_internal(
+        book,
+        vt,
+        heap,
+        root,
+        None,
+        None,
+        block,
+        true,
+        start,
+        level,
+        height,
+        backend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rollup_block_apply_merkle(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    merkle: &mut MerkleArena,
+    merkle_root: &mut u32,
+    jit_cache: &mut IncrementalJit,
+    block: &RollupBlock,
+    verify_header_roots: bool,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<Vec<TxReceipt>, String> {
+    rollup_block_apply_internal(
+        book,
+        vt,
+        heap,
+        root,
+        Some((merkle, merkle_root)),
+        Some(jit_cache),
+        block,
+        verify_header_roots,
+        start,
+        level,
+        height,
+        backend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollup_block_apply_internal(
+    book: &mut Book,
+    vt: &VmTypes,
+    heap: &mut Heap,
+    root: &mut Val,
+    mut merkle: Option<(&mut MerkleArena, &mut u32)>,
+    jit_cache: Option<&mut IncrementalJit>,
+    block: &RollupBlock,
+    verify_header_roots: bool,
+    start: u64,
+    level: u32,
+    height: u64,
+    backend: ExecBackend,
+) -> Result<Vec<TxReceipt>, String> {
+    if !book.spec_mode.is_rollup() {
+        return Err("rollup_block_apply requires SpecMode::Rollup".to_string());
+    }
+    if block.witnesses_pruned {
+        return Err("cannot execute witness-pruned RollupBlock directly".to_string());
+    }
+
+    let pre_block_root = if let Some((ref arena, ref mroot)) = merkle {
+        arena.root_hash(**mroot)
+    } else {
+        state_root(heap, book, vt, *root)
+    };
+    if verify_header_roots {
+        if block.parent_state_root != pre_block_root {
+            return Err("rollup block parent_state_root mismatch".to_string());
+        }
+        if block.witness_root != block.computed_witness_root() {
+            return Err("rollup block witness_root mismatch".to_string());
+        }
+    }
+
+    let mut sum_work = 0u64;
+    let mut sum_size = 0u64;
+    let mut sum_witness = 0u64;
+    let mut total_fees = 0u64;
+    let mut tx_sighashes = Vec::with_capacity(block.envelopes.len());
+    let mut sponsor_digests: Vec<Option<Hash>> = Vec::with_capacity(block.envelopes.len());
+
+    for env in &block.envelopes {
+        let tx = env.tx();
+        let env_size = env.budget_size();
+        if tx.work > BLOCK_WORK || tx.size < tx.permanent_wire_bytes() || env_size > BLOCK_SIZE {
+            return Err("rollup envelope exceeds work or permanent size limit".to_string());
+        }
+        if let RollupTarget::Code(ref code) = tx.target {
+            if code.len() >= FILE_MOST {
+                return Err("rollup transaction code exceeds FILE_MOST".to_string());
+            }
+        }
+        if tx.witness_len > ROLLUP_WITNESS_MAX
+            || (tx.witness.len() as u64) != tx.witness_len
+            || sha3_256(&tx.witness) != tx.witness_hash
+        {
+            return Err("rollup witness commitment mismatch".to_string());
+        }
+        sum_work = sum_work
+            .checked_add(tx.work)
+            .filter(|&w| w <= BLOCK_WORK)
+            .ok_or_else(|| "rollup block total work exceeds BLOCK_WORK".to_string())?;
+        sum_size = sum_size
+            .checked_add(env_size)
+            .filter(|&s| s <= BLOCK_SIZE)
+            .ok_or_else(|| "rollup block permanent size exceeds BLOCK_SIZE".to_string())?;
+        sum_witness = sum_witness
+            .checked_add(tx.witness_len)
+            .filter(|&w| w <= ROLLUP_WITNESS_MAX)
+            .ok_or_else(|| "rollup block total witness exceeds ROLLUP_WITNESS_MAX".to_string())?;
+        let env_fee = env
+            .total_fee()
+            .ok_or_else(|| "rollup envelope combined fee overflow".to_string())?;
+        total_fees = total_fees
+            .checked_add(env_fee)
+            .ok_or_else(|| "rollup block total fee overflow".to_string())?;
+        let sighash = tx.sighash(start, level);
+        if hash_sum(sighash) != SIGN_SUM {
+            return Err("rollup tx sighash byte sum != 4080".to_string());
+        }
+        let sp_dig = match env {
+            RollupEnvelope::Direct(_) => None,
+            RollupEnvelope::Sponsored { sponsor, .. } => {
+                if *sponsor == tx.from {
+                    return Err("FeeBump sponsor must differ from tx.from".to_string());
+                }
+                let d = env.sponsor_digest(start, level).unwrap();
+                if hash_sum(d) != SIGN_SUM {
+                    return Err("FeeBump sponsor digest byte sum != 4080".to_string());
+                }
+                Some(d)
+            }
+        };
+        tx_sighashes.push(sighash);
+        sponsor_digests.push(sp_dig);
+    }
+
+    // Open all XMSS-micro auth roots (state-independent WOTS + 3-level Merkle folding).
+    let mut opened_from: Vec<Option<Hash>> = vec![None; block.envelopes.len()];
+    let mut opened_sponsor: Vec<Option<Hash>> = vec![None; block.envelopes.len()];
+    for i in 0..block.envelopes.len() {
+        let env = &block.envelopes[i];
+        opened_from[i] = env.tx().auth.open_root(tx_sighashes[i]);
+        if opened_from[i].is_none() {
+            return Err("rollup tx XMSS-micro auth failed".to_string());
+        }
+        if let (
+            RollupEnvelope::Sponsored { sponsor_auth, .. },
+            Some(sp_dig),
+        ) = (env, sponsor_digests[i])
+        {
+            opened_sponsor[i] = sponsor_auth.open_root(sp_dig);
+            if opened_sponsor[i].is_none() {
+                return Err("FeeBump sponsor XMSS-micro auth failed".to_string());
+            }
+        }
+    }
+
+    let mark = book.mark();
+    let past = heap.val_hold(*root);
+    let saved_merkle = merkle
+        .as_ref()
+        .map(|(arena, mroot)| (**mroot, arena.mark()));
+    let mut local_block_jit;
+    let jit_ref: &mut IncrementalJit = match jit_cache {
+        Some(j) => j,
+        None => {
+            local_block_jit = IncrementalJit::new();
+            &mut local_block_jit
+        }
+    };
+    let mut receipts = Vec::with_capacity(block.envelopes.len());
+    let mut cur_pre_root = Some(pre_block_root);
+    let mut scratch_buf = Vec::new();
+    let mut scratch_stack = Vec::new();
+
+    for (idx, env) in block.envelopes.iter().enumerate() {
+        let res = rollup_envelope_apply_internal(
+            book,
+            vt,
+            heap,
+            root,
+            env,
+            opened_from[idx],
+            opened_sponsor[idx],
+            cur_pre_root,
+            merkle
+                .as_mut()
+                .map(|(arena, mroot)| (&mut **arena, &mut **mroot)),
+            Some(jit_ref),
+            &mut scratch_buf,
+            &mut scratch_stack,
+            start,
+            level,
+            height,
+            backend,
+        );
+        match res {
+            Ok((r, _)) => {
+                cur_pre_root = Some(r.post_state_root);
+                receipts.push(r);
+            }
+            Err(e) => {
+                heap.val_lose(*root);
+                *root = past;
+                book.undo(mark);
+                jit_ref.truncate_to_book_mark(mark);
+                if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
+                    (merkle.as_mut(), saved_merkle)
+                {
+                    **mroot = old_mroot;
+                    arena.truncate(old_mark);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    if verify_header_roots && effects_root(&receipts) != block.effects_root {
+        heap.val_lose(*root);
+        *root = past;
+        book.undo(mark);
+        jit_ref.truncate_to_book_mark(mark);
+        if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
+            (merkle.as_mut(), saved_merkle)
+        {
+            **mroot = old_mroot;
+            arena.truncate(old_mark);
+        }
+        return Err("rollup block effects_root mismatch".to_string());
+    }
+
+    let mut dummy_met = 0u64;
+    let mut mine_entry = state_get(heap, book, vt, *root, block.mine, &mut dummy_met);
+    let Some(reward_plus_fees) = block_reward(height).checked_add(total_fees) else {
+        heap.val_lose(*root);
+        *root = past;
+        book.undo(mark);
+        jit_ref.truncate_to_book_mark(mark);
+        if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
+            (merkle.as_mut(), saved_merkle)
+        {
+            **mroot = old_mroot;
+            arena.truncate(old_mark);
+        }
+        return Err("miner reward overflow".to_string());
+    };
+    match &mut mine_entry {
+        Entry::None => {
+            mine_entry = Entry::User {
+                key: block.mine,
+                coin: reward_plus_fees,
+            };
+        }
+        Entry::User { coin, .. } | Entry::Cont { coin, .. } => {
+            let Some(new_coin) = coin.checked_add(reward_plus_fees) else {
+                heap.val_lose(*root);
+                *root = past;
+                book.undo(mark);
+                jit_ref.truncate_to_book_mark(mark);
+                if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
+                    (merkle.as_mut(), saved_merkle)
+                {
+                    **mroot = old_mroot;
+                    arena.truncate(old_mark);
+                }
+                return Err("miner coin overflow".to_string());
+            };
+            *coin = new_coin;
+        }
+        Entry::Busy => {
+            heap.val_lose(*root);
+            *root = past;
+            book.undo(mark);
+            jit_ref.truncate_to_book_mark(mark);
+            if let (Some((arena, mroot)), Some((old_mroot, old_mark))) =
+                (merkle.as_mut(), saved_merkle)
+            {
+                **mroot = old_mroot;
+                arena.truncate(old_mark);
+            }
+            return Err("miner contract is busy".to_string());
+        }
+    }
+
+    let mut next = *root;
+    state_put(heap, book, vt, &mut next, block.mine, mine_entry, &mut dummy_met);
+    heap.val_keep(&mut next, vt.map, book, &[]);
+    heap.val_lose(*root);
+    heap.val_lose(past);
+    *root = next;
+
+    if let Some((arena, mroot)) = merkle {
+        *mroot = arena.upsert_entry(
+            *mroot,
+            heap,
+            book,
+            block.mine,
+            mine_entry,
+            &mut scratch_buf,
+            &mut scratch_stack,
+        );
+        debug_assert_eq!(arena.root_hash(*mroot), state_root(heap, book, vt, *root));
+    }
+
+    Ok(receipts)
 }
