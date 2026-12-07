@@ -37,11 +37,11 @@ explicit `SpecMode::{Kindliad, KindeliaC, Rollup}`:
   and raw-C crash cliffs uncovered during verification, with standalone reproducers.
 - **[`DIVERGENCE.md`](DIVERGENCE.md)** documents every consensus divergence (`D1`–`D7`), node/wallet
   hardening (`H1`–`H5`), and scope boundary side-by-side against `SPEC.md` and `clang/`.
-- **[`SUCCINCT.md`](SUCCINCT.md)** specifies **Succinct Kindlia**: a Mina-style zero-replay
-  post-quantum L1 combining a pipelined Scan-State merge tree, off-chain proof-carrying contract
-  transitions (*zkApps*), ephemeral state-diff availability, refundable state bonds, and single-field
-  `dsig-spine` self-recursion (`(GF(2^64) ⊂ GF(2^320), TurboShake12)` + `BinExtMulCo`) with zero
-  historical block replay.
+- **[`SUCCINCT.md`](SUCCINCT.md)** specifies **Succinct Kindlia**: a zero-replay post-quantum L1
+  combining flat block-wide Spine IVC concurrent with PoW mining (deliberately dropping Mina's
+  Scan-State queue and snarketplace), off-chain proof-carrying contract transitions (*zkApps*),
+  ephemeral state-diff availability, refundable state bonds, and single-field `dsig-spine`
+  self-recursion (`(GF(2^64) ⊂ GF(2^320), TurboShake12)` + `BinExtMulCo`).
 
 ---
 

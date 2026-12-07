@@ -4,90 +4,93 @@
 
 Yet an L1 that merely *hosts* rollups still leaves the base layer itself replay-validated: newly joining validators must download and re-execute historical L1 blocks (`O(chain age)`), light wallets still rely on replay or checkpoints, and consensus still has to meter untrusted on-chain execution.
 
-This document specifies the next architectural step: **turning the L1 itself into a Mina-style succinct, zero-replay post-quantum blockchain**—powered by single-field binary-tower self-recursion (`(GF(2^64) ⊂ GF(2^320), TurboShake12)`) on [`dsig-spine`](https://github.com/emberian/dsig-v2) and region-level off-chain execution on [`panzk`](https://github.com/emberian/panzk)—so **no client ever replays historical blocks**, and every microarchitectural metering wart in [`SELF_DEFEATING.md`](SELF_DEFEATING.md) disappears from consensus at the root.
+This document specifies the next architectural step: **turning the L1 itself into a Mina-style succinct, zero-replay post-quantum blockchain**—powered by flat block-wide single-field self-recursion (`(GF(2^64) ⊂ GF(2^320), TurboShake12)`) on [`dsig-spine`](https://github.com/emberian/dsig-v2) and region-level off-chain execution on [`panzk`](https://github.com/emberian/panzk), deliberately **dropping Mina's Scan-State binary queue and snarketplace**—so **no client ever replays historical blocks**, and every microarchitectural metering wart in [`SELF_DEFEATING.md`](SELF_DEFEATING.md) disappears from consensus at the root.
 
 ---
 
 ## 1. Core Architectural Shift: Replay-Validated L1 vs. Succinct Recursive L1
 
-| Property | Kindelia V1 (`SPEC.md`) | `kindliad` `SpecMode::Rollup` | **Succinct L1 (Mina-Style PQ Design)** |
+| Property | Kindelia V1 (`SPEC.md`) | `kindliad` `SpecMode::Rollup` | **Succinct L1 (Zero-Replay PQ Design)** |
 |---|---|---|---|
 | **Wallet / browser sync** | Impossible trustlessly (`0` Merkle roots; `29+ core-days/yr`) | Header PoW chain + checkpoint / replay | **`O(1)` (`1` recursive proof `π_h` + `O(log N)` Merkle path, `< 10 ms`, `0` RPC trust)** |
 | **New full-node bootstrap** | Replay every block from block 0 (`517 GB/yr`) | Replay from persisted checkpoint | **`O(|live State_h|)` (`(H_h, π_h)` + live state tree; `0` historical blocks replayed)** |
 | **Who runs contract code?** | Every validator re-runs UTF-8 `NanoBend` on-chain (`2^28` work) | Every validator re-runs L1 contracts (`DirectCall`) | **Off-chain prover (*zkApps*-style); validators check uniform proofs + Merkle updates** |
 | **CPU cache / `Far` rules in consensus?** | Frozen forever (`2^18` window, `2^8` pages, `Gap 22/23`) | Inherited on L1 contracts | **Eliminated completely** (validators never run unbounded user loops) |
-| **1-second PoW critical path** | `0 ms` root cost, up to `2.59 s` block execution stall | `0 ms` lagged `parent_state_root`, `< 1 ms` `SPO1` verify | **`0 ms` mining latency via pipelined Scan-State parallel merge tree** |
+| **1-second PoW critical path** | `0 ms` root cost, up to `2.59 s` block execution stall | `0 ms` lagged `parent_state_root`, `< 1 ms` `SPO1` verify | **Concurrent PoW + flat block-wide Spine IVC (or 1-block parent proof `π_{h-1}`, `0` Scan State)** |
 | **Cryptographic assumptions** | `SHA3-256` | `SHA3-256` + 12-round `TurboSHAKE256` | **Pure `Keccak` (`SHA3-256` / `TurboSHAKE256`), optional outer `Ring71` lattice wrap (`~6.5 KiB`)** |
 
 ---
 
-## 2. Inductive Chain State & Zero-Replay Sync
+## 2. Inductive Chain State & Zero-Replay Sync (One Ledger, Zero Staged/Snarked Split)
 
 ### 2.1 Header & Succinct Chain Proof `(H_h, π_h)`
 
-Each block header $H_h$ is a fixed-size binary structure committing to both PoW ancestry and the **snarked ledger state**:
+Each block header $H_h$ is a fixed-size binary structure committing directly to the live state root—with **no separate `staged_ledger` vs. `snarked_ledger` split**:
 
 ```text
 SuccinctHead = (
-  height             : U64,
-  prev_hash          : Hash,     // H(H_{h-1})
-  time               : U64,
-  nonc               : U64,
-  mine               : Hash,
-  cum_work           : U256,     // exact cumulative ASERT difficulty from genesis
-  genesis_hash       : Hash,     // immutable chain anchor H_0
-  snarked_state_root : Digest50, // proved HashedTrie root of completed Scan-State prefix
-  snarked_book_root  : Digest50, // proved append-only verification-key Book root
-  scan_state_root    : Digest50, // parallel merge-tree frontier of pipelined tx diffs
-  staged_state_root  : Digest50, // post-state root after applying scan_state frontier
-  tx_diff_root       : Digest50  // ephemeral in-block state-diff + witness DA root
+  height       : U64,
+  prev_hash    : Hash,     // H(H_{h-1})
+  time         : U64,
+  nonc         : U64,
+  mine         : Hash,
+  cum_work     : U256,     // exact cumulative ASERT difficulty from genesis
+  genesis_hash : Hash,     // immutable chain anchor H_0
+  state_root   : Digest50, // HashedTrie root after block h's transitions
+  book_root    : Digest50, // append-only verification-key Book root
+  tx_diff_root : Digest50  // ephemeral in-block state-diff + witness DA root
 )
 ```
 
 A succinct chain tip `(H_h, π_h)` is valid iff `π_h` verifies against the **single fixed chain verification key** `vk_chain` for statement `(genesis_hash, H_h)` establishing the inductive relation $\mathcal{R}_{\text{chain}}$:
-1. **Base case ($h = 0$):** `H_0 == genesis_hash`, `snarked_state_root == EMPTY_ROOT`, `scan_state_root == EMPTY_SCAN`, and `cum_work == diff_0`.
+1. **Base case ($h = 0$):** `H_0 == genesis_hash`, `state_root == EMPTY_ROOT`, `book_root == GENESIS_BOOK_ROOT`, and `cum_work == diff_0`.
 2. **Inductive step ($h > 0$):** There exist `(H_{h-1}, π_{h-1}, B_h)` such that:
    * `Verify(vk_chain, (genesis_hash, H_{h-1}), π_{h-1}) = 1` (using the identical `vk_chain`);
    * `prev_hash == H(H_{h-1})`, `time >= H_{h-1}.time`, exact integer ASERT `hash(H_h) * diff(H_{h-1}) < 2^256`, and `cum_work == H_{h-1}.cum_work + diff(H_{h-1})`;
-   * Block $B_h$'s transactions push authenticated state transitions onto `scan_state_root`, and completed merge proofs pop the oldest Scan-State tree root to advance `snarked_state_root` and `snarked_book_root`.
+   * Block $B_h$'s batch of authenticated transitions maps `(H_{h-1}.state_root, H_{h-1}.book_root) -> (H_h.state_root, H_h.book_root)` inside **one flat block-wide `dsig-spine` proof** (no binary merge tree!).
 
 ### 2.2 What Clients Actually Download
 
 * **Light wallet (CLI, browser, mobile):**
   1. Fetches `(H_h, π_h)` (`~6.5 KiB` with `SpineAkita` outer compression, or `~55 KiB` pure-Keccak `Classical128` `BinPcs`) plus the last $k$ PoW headers for fork-choice confirmation finality.
-  2. Verifies `π_h` in `< 1–10 ms` and queries any untrusted RPC for its account's `O(log N)` `HashedTrie` Merkle path against `staged_state_root`.
+  2. Verifies `π_h` in `< 1–10 ms` and queries any untrusted RPC for its account's `O(log N)` `HashedTrie` Merkle path against `H_h.state_root`.
   3. **Zero historical blocks replayed; zero trust in the RPC.** An equivocating RPC cannot spoof `key`, `coin`, or pending state without breaking `TurboSHAKE256` or forging `π_h`.
 * **Newly joining full validator / miner:**
-  1. Verifies `(H_h, π_h)` (`O(1)`), downloads the current live `(State_h, Book_h)` snapshot + active `ScanState` frontier (`O(|live state|)`), checks their Merkle roots against `H_h`, and immediately begins mining block $h + 1$.
-  2. Even 50 years into mainnet, **zero historical blocks prior to the active Scan-State window (`~64–256` blocks) ever need to be stored or replayed**.
+  1. Verifies `(H_h, π_h)` (`O(1)`), downloads the current live `(State_h, Book_h)` snapshot (`O(|live state|)`), checks its Merkle root against `H_h.state_root`, and immediately begins mining block $h + 1$.
+  2. Even 50 years into mainnet, **zero historical blocks ever need to be replayed**.
 
 ---
 
-## 3. Solving 1-Second Blocks & Shared State: Scan State + Proof-Carrying `zkApps`
+## 3. Why We Drop Mina's Scan State & Snarketplace for Flat PoW-Parallel IVC
 
-Directly requiring block $h$'s miner to prove block $h$ before broadcasting it would add `100 ms–1 s` of latency onto a 1-second PoW loop, inflating orphan rates. Mina solved this cleanly with the **Scan State**, and pairing it with **off-chain `zkApps` execution** eliminates Kindelia's worst consensus footguns:
+### 3.1 Retrospective: Why Scan State & the Snarketplace Were Painful—and Wrong for PQ IOPs
+Mina invented the **Scan State** (`parallel_scan` queue of binary merge trees) and an open **Snarketplace** in 2018–2020 because a single curve-based merge or base SNARK took `2–10 seconds` on CPU (`< 0.5 tx/s`). In practice, and especially under modern post-quantum IOPs, that design fails on **both mechanism design and algebra**:
+
+1. **Functional Queue Abstraction vs. Market Clearing:**
+   * **Head-of-line tree blocking:** Because `parallel_scan` coupled new leaf insertion (`push`) to supplying completed merge bundles from the *oldest* incomplete layer in strict traversal order, a single unproved or awkward bundle froze transaction admission for the entire chain.
+   * **Inter-temporal fee externality:** Users paid transaction fees to block $t$'s producer (who pocketed them immediately), leaving *future* block producers at $t + \Delta$ to buy the resulting snark work out of *their* fees—so whenever traffic went quiet after a burst, snark work failed to clear or forced zero-margin self-proving.
+   * **Uncoordinated race waste:** Rational snark workers piled onto the same highest-margin job bundle (`50×` duplicated proving work) while ignoring tail bundles, and every node/wallet had to track two diverging ledgers (`staged_ledger` vs. `snarked_ledger` lagging dozens of blocks behind).
+2. **The `~100×` Post-Quantum IOP Binary-Tree Penalty:**
+   * In 2018 Groth16, a 2-to-1 merge verified 6 pairings, so binary-tree merging was cheap.
+   * In a hash-based Merkle IOP (`BinPcs` / `WHIR`), **each opening checks ~`3,000–4,000` Merkle hashes**. Folding 64 transactions through a 63-node Scan-State binary merge tree commits **63 separate Reed–Solomon Merkle trees** and verifies **126 inner `BinPcs` openings (`~500,000` `TurboShake12` permutations!)**.
+   * By contrast, **folding 1 parent chain proof `π_{h-1}` + all 64 transitions together in ONE flat block-wide `dsig-spine` table** commits **1** Merkle tree and verifies **1** inner `BinPcs` opening (`~4,000` permutations—**`> 100×` less recursion work!**) while SIMD-vectorizing across all 64 transitions simultaneously!
+
+### 3.2 Flat Block-Wide Spine IVC Concurrent With PoW Mining (`0` Market, `1` Ledger)
+
+Proof-of-Work has a decisive latency advantage over Proof-of-Stake slot leaders here:
+1. **`H_h` does NOT depend on `π_h`:** At $t = 0$ when block $h - 1$ arrives, the miner checks its candidate transactions' standalone proofs (`~25 µs` each in `kindliad-jit`) and updates `MerkleArena` (`3.4 µs` per account) to obtain `H_h.state_root` in **`< 1 ms`**.
+2. **PoW mining and block proving run in parallel:** At $t = 1\text{ ms}$, all PoW cores/ASICs start hashing the 40-byte header $H_h$ at 100% hashpower while the miner's own CPU/GPU proves the single flat block step `(π_{h-1}, B_h) -> π_h` (`~40–120 ms` via `BinExtMulCo` + `SimdWordAndCo` + `TurboShake12` GKR) paid directly by block $h$'s fees!
+   * *(Optional solo-CPU variant: **"Prove Your Parent"**—block $h$ carries `(H_h, B_h, π_{h-1})`, giving the miner a full deterministic 1-second inter-block window to prove block $h - 1$ with `0.0 ms` hold time even on a lucky `5 ms` nonce hit, still with zero binary merge tree and zero snarketplace!)*
 
 ```text
-  Tx_1 (off-chain panzk proof pi_tx1)   Tx_2 (off-chain panzk proof pi_tx2)
-         \                                     /
-          v                                   v
-   [ Leaf_0: BaseCheck ]               [ Leaf_1: BaseCheck ]      <-- Block h pushes leaves
-             \                           /                            (0 ms prover wait for miner!)
-              v                         v
-          [ MergeProof_01 (snark worker) ]                        <-- Block h+d bundles merge proofs
-                        |
-                        v
-             Advances snarked_state_root!
+  t = 0 ms        t = 1 ms                                    nonce hit (~1000 ms)
+  |---------------|---------------------------------------------------|
+   apply B_h diffs  PoW cores: hash 40B H_h at 100% rate -----------> broadcast (H_h, pi_h)!
+   (< 1 ms!)        Prover:    flat Spine IVC (pi_{h-1} + B_h -> pi_h)
+                    |------------------- ~60-120 ms ------------------|
 ```
 
-### 3.1 Pipelined Scan-State Merge Tree (`0 ms` Mining Critical Path)
-* A `ScanState` is a bounded binary forest of depth $D$ (`e.g. D = 7`, capacity `128` transaction batches per tree) storing pending base transitions at the leaves and 2-to-1 recursive merge obligations at internal nodes.
-* To include $m$ transactions in block $h$, the miner:
-  1. Checks each transaction's standalone proof $\pi_{\text{tx}}$ in **`~25 µs`** (`kindliad-jit`), updates the in-memory `MerkleArena` (`3.4 µs` per account) to obtain `staged_state_root`, and
-  2. Includes $m$ completed 2-to-1 merge proofs purchased from an open, permissionless **Prover Market** (snark workers folding earlier tree layers in parallel across cores/GPUs).
-* **Result:** Miners still hash 40 bytes on the 1-second critical path with **zero proving latency**, while `snarked_state_root` trails `staged_state_root` by a constant pipeline lag of $O(D)$ seconds and advances at full line rate.
-
-### 3.2 Proof-Carrying Contract Transitions (*zkApps* — Deleting `FarState` From Consensus)
+### 3.3 Proof-Carrying Contract Transitions (*zkApps* — Deleting `FarState` From Consensus)
 * Instead of shipping UTF-8 `NanoBend` loops for every validator to compile and run up to `2^28` work, a contract entry in `Book` is simply a **pinned verification key / `.wprog` region commitment `vk_contract : Digest50`** alongside typed state root `stat_root : Digest50`.
 * A transaction calling a contract executes `main(pre_stat, caller, coin, height, argm) = Done(post_stat, actions)` **off-chain** inside [`panzk`](https://github.com/emberian/panzk) (Semantic zkVM v2) and submits:
   * `(pre_stat_root → post_stat_root, actions_list, ephemeral_state_diff, π_tx)`.
@@ -95,15 +98,15 @@ Directly requiring block $h$'s miner to prove block $h$ before broadcasting it w
   * No `Far` `2^18` birth-order cache simulation, no `2^8`-page FIFO hot rings, no `D1` evaluation-order splits, no `D2` `2^33` native stack caps, no `Gap 22/23` `2.59 s` Ryzen stalls, and no `Gap 25/26` `2 GiB` JIT code-buffer attacks: **validators never execute untrusted user loops at all.** Proving a heavy computation costs *only* the sender who proves it off-chain; on-chain verification cost is constant.
   * **Subcall fault isolation (`BUSY` griefing cured):** Multi-contract flows compose via explicit action/intent preconditions (`Receipt ⊣ Intent`, `Kindliad/Extensions/CoIntent.lean`) or bounded sub-proofs rather than one monolithic all-or-nothing interpreter loop.
 
-### 3.3 Solving Shared-State Data Availability Without Eternal Block Replay
+### 3.4 Solving Shared-State Data Availability Without Eternal Block Replay
 A classic pitfall of naive off-chain state-hash contracts is **state withholding**: if Alice updates a shared AMM contract to `post_stat_root = H(S')` and withholds `S'`, nobody else can compute the next transition.
 
 Succinct Kindlia enforces **in-band ephemeral state-diff availability**:
 1. Every transaction updating a contract's `stat_root` carries `ephemeral_state_diff` in the block's segregated witness section (`tx_diff_root`), and $\pi_{\text{tx}}$ proves inside the circuit that applying `ephemeral_state_diff` to `pre_stat_root` yields `post_stat_root` under `H = TurboSHAKE256`.
 2. Every live validator rejects block $h$ unless `ephemeral_state_diff` is present and updates its live `State_h` store—guaranteeing 100% state availability at the tip for shared contracts.
-3. Once `snarked_state_root` advances past block $h$ (and confirmation finality passes), **both `π_tx` witnesses and old `ephemeral_state_diff` blobs are pruned permanently** (`0` eternal archival tax), because live nodes already hold `State_h` and new nodes sync `State_h` directly against `snarked_state_root`.
+3. Once confirmation finality passes on block $h$, **both `π_tx` witnesses and old `ephemeral_state_diff` blobs are pruned permanently** (`0` eternal archival tax), because live nodes already hold `State_h` and new nodes sync `State_h` directly against `H_h.state_root`.
 
-### 3.4 Fixing State Bloat, WOTS Stranding, & Era-24 Fee Sniping
+### 3.5 Fixing State Bloat, WOTS Stranding, & Era-24 Fee Sniping
 1. **Refundable State-Deposit Bonds (`StateBond`):** Creating a new `HashedTrie` account or contract locks a fixed refundable `Ki` deposit per committed state cell (held inside the entry itself, **not** paid to the miner). Deleting an account/contract refunds 100% of its `StateBond`, bounding global RAM/SSD state size economically without permanent burn or fixed gas-to-byte exchange rates.
 2. **Domain-Separated `HashedTrie` (`slotKey = TurboSHAKE256(0x4B, addr)`):** Uniform `O(log N)` path depth; kills `Gap 21` zero-coin prefix deepening.
 3. **1-Time Rotating `FORS-128` / `XMSS-micro` + Detached `FeeBump`:** Replaces 4,080-step untweaked WOTS with tweaked 8-leaf `XMSS-micro` (for standalone L1 signatures, supporting 0-leak RBF retries *and* third-party `FeeBump` sponsorship even on max-balance sweeps!) or 160-permutation rotating `FORS-128` inside recursive `TurboShake12` batch proofs (`51×` fewer permutations per signature).
@@ -152,7 +155,7 @@ A foundational subtlety in unbounded-depth IVC ($\pi_0 \to \pi_1 \to \dots \to \
 Merkle-committed IOPs compiled via Fiat–Shamir (`[BCS16]` / `[CMS19]` / `[CDHZ25]` in `BinPcs`) avoid rewinding completely:
 * **In the ROM (`BinTarget::Classical128`) and QROM (`BinTarget::Qrom128`):** The online straightline extractor observes the adversary's sponge queries (`TurboSHAKE256` with `400`-bit 1-permutation internal digests), reconstructs the Merkle-committed codewords in one forward pass **without rewinding**, and extracts the inner witness $(H_{h-1}, \pi_{h-1})$ with additive per-step error $\epsilon_{\text{step}} \le 2^{-128}$.
 * Across $T = 2^{30}$ blocks (~34 years of 1-second blocks), total accumulated knowledge error scales **linearly** as $T \cdot \epsilon_{\text{step}} \le 2^{-98}$ (or $\le 2^{-128}$ at slightly wider `Classical160`/`Qrom160` query counts), with polynomial straightline extraction time!
-* **Optional Tip Compression (`SpineAkita`):** Internal Scan-State merge steps stay 100% pure-Keccak (`BinPcs`, maximizing `TurboShake12` recursion speed), while a serving node can optionally wrap the *final* tip table opening in `dsig-compress` (`Ring71` + `LaBRADOR` `AkitaProof`) to shrink the wallet download from `~55 KiB` to **`~6.5 KiB`** without putting lattice arithmetic inside the recursive loop!
+* **Optional Tip Compression (`SpineAkita`):** Internal block-to-block IVC steps stay 100% pure-Keccak (`BinPcs`, maximizing `TurboShake12` recursion speed), while a serving node can optionally wrap the *final* tip table opening in `dsig-compress` (`Ring71` + `LaBRADOR` `AkitaProof`) to shrink the wallet download from `~55 KiB` to **`~6.5 KiB`** without putting lattice arithmetic inside the recursive loop!
 
 ---
 
@@ -160,4 +163,4 @@ Merkle-committed IOPs compiled via Fiat–Shamir (`[BCS16]` / `[CMS19]` / `[CDHZ
 
 1. **Authoring Contracts:** Write contracts in typed Pancake / CakeML / surface Bend (with arbitrary recursion, algebraic datatypes `μX. A | B`, loops with Merkle/hash calls, and explicit fuel bounds), compiled by `WordCompile.lean` to compact binary `.wprog` regions (`SimdWordAndCo` + `ChannelCo` + `SelfShoutCo`).
 2. **Transacting:** Wallet fetches `(H_tip, π_tip)` (`~6.5 KiB` compressed) + its `HashedTrie` witness from *any* untrusted peer/RPC, runs & proves the user's transition locally in milliseconds on `panzk` (1-pass SIMD witness JIT), signs with tweaked `XMSS-micro` / passkey, and broadcasts `(diff, π_tx)`.
-3. **Settling & Syncing:** Miners include `(diff, π_tx)` in the next 1-second block (`25 µs` check) alongside Scan-State merge proofs from the prover market; every light device and every new validator verifies the entire chain's history from genesis in a single proof check—**zero replay, zero trusted RPCs, zero frozen cache heuristics**.
+3. **Settling & Syncing:** Miners apply the `< 1 ms` state diffs, mine 40-byte PoW headers concurrently with proving the flat block-wide IVC step `(π_{h-1}, B_h) -> π_h` (paid directly out of block $h$'s fees, zero Scan State or snarketplace), and broadcast `(H_h, π_h)`; every light device and every new validator verifies the entire chain's history from genesis in a single proof check—**zero replay, zero trusted RPCs, zero frozen cache heuristics**.
