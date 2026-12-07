@@ -40,8 +40,8 @@ explicit `SpecMode::{Kindliad, KindeliaC, Rollup}`:
 - **[`SUCCINCT.md`](SUCCINCT.md)** specifies **Succinct Kindlia**: a zero-replay post-quantum L1
   combining flat block-wide Spine IVC concurrent with PoW mining (deliberately dropping Mina's
   Scan-State queue and snarketplace), off-chain proof-carrying contract transitions (*zkApps*),
-  ephemeral state-diff availability, refundable state bonds, and single-field `dsig-spine`
-  self-recursion (`(GF(2^64) ⊂ GF(2^320), TurboShake12)` + `BinExtMulCo`).
+  150-byte Tensor `ZODA` state-diff availability, leaf-counted stateless hibernation, and single-field
+  `dsig-spine` self-recursion (`(GF(2^64) ⊂ GF(2^320), TurboShake12)` + `BinExtMulCo`).
 
 ---
 

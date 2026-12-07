@@ -2,7 +2,7 @@
 
 Kindelia's [`SPEC.md`](https://github.com/kindelia/Kindelia/blob/master/SPEC.md) opens with thirteen principles (`§1`, marked `[T]`) presented as orthogonal axioms of minimalism: *"V1 for ever"*, *"Simplest possible (`≤ 96,000` ttok)"*, *"Quantum-proof, one primitive (`SHA3-256`)"*, *"1 second PoW blocks"*, *"NanoBend with `U64`"*, *"No Merkle trees"*, *"Linear costs"*, *"Constants for ever (`2^14` B, `2^28` work)"*, and *"A full node is a powerful machine"*.
 
-Individually, several of these choices are defensible engineering preferences. **Jointly, they form destructive feedback loops**: each principle removes the exact escape hatch another principle requires to remain secure, usable, or decentralizable. Even if every C memory bug in `clang/` were repaired tomorrow, the specification as stated shoots itself in the foot across nine structural axes.
+Individually, several of these choices are defensible engineering preferences. **Jointly, they form destructive feedback loops**: each principle removes the exact escape hatch another principle requires to remain secure, usable, or decentralizable. Even if every C memory bug in `clang/` were repaired tomorrow, the specification as stated shoots itself in the foot across eleven structural axes.
 
 ---
 
@@ -110,6 +110,29 @@ Individually, several of these choices are defensible engineering preferences. *
 
 ---
 
+## 10. "Contracts Are Proved in the Language They Run In" (`§1.6`) × "First-Order `NanoBend` With `U64`" (`§1.6`, `§6`) = Unexpressible Theorems & Zero Proof Kernel
+
+* **What `SPEC.md` says:**
+  * Principle 6 (`§1.6`, L29–30): *"NanoBend with U64. Programs and smart contracts are written and proved in NanoBend, a minimal functional language with linear types and 64-bit machine words."*
+* **How it defeats itself:**
+  * Earlier higher-order prototypes gestured at dependent types (`Type : Type`, itself inconsistent via Girard's paradox, see [`CONFUSIONS.md` §8](CONFUSIONS.md)); to make `NanoBend` total and compilable in `< 96,000` `ttok`, `SPEC.md` stripped the language down to a **first-order linear calculus over unindexed equirecursive sums/products (`⊤ | ⊥`, `A & B`, `μX. T`) and `U64`**.
+  * In `NanoBend`, **there are no dependent types, no equality propositions, no quantifiers, and no proof checker**:
+    1. You literally cannot state—let alone machine-check—a theorem such as *"this market contract conserves balances across all callers"* or *"every locked escrow remains withdrawable after deadline `d`"* inside `NanoBend`.
+    2. `Defn(code)` performs only bidirectional structural typechecking (`Check.lean`); validators record zero verified semantic invariants on `Book` entries, forcing users back onto off-chain social trust about what `@42` actually computes.
+
+---
+
+## 11. "Manual `IO S` Continuation Defunctionalization" (`§8`) × "Immortal Non-Refunded `16 B/cell` Space" (`§5`, `§8`) = Permanent Storage Tax on Ephemeral Locals
+
+* **What `SPEC.md` says:**
+  * `§8` (L418–421): *"each `λ` of the monadic program is a constructor of `S` written by hand, holding the live variables of that continuation, and `main` dispatches on `stat`."*
+  * `§5` & `§8` (L115, L509–510): *"Nothing is ever removed."* Shrinking contract `stat` on a subsequent step refunds **zero** `size` or `Ki`.
+* **How it defeats itself:**
+  1. **Ephemeral stack frames pay eternal state-growth fees:** Because `Hash(data)` and `Send(to, coin, argm)` are impure `Exec(actn, next_stat)` steps that suspend and re-enter `main`, any multi-step computation must manually serialize its temporary local variables into the contract's persistent consensus state `S`—paying permanent non-refundable `16 B/cell` `size` charges for transient scratch state.
+  2. **Half-stepped continuations sit exposed in public storage:** Any intermediate constructor of `S` persisted across transactions (or re-entered mid-protocol) becomes part of the contract's public attack surface unless the author hand-codes explicit state-machine phase guards against out-of-order external calls.
+
+---
+
 ## Summary Matrix: Principle vs. Principle
 
 | Principle A | Principle B | Self-Defeating Outcome |
@@ -122,3 +145,5 @@ Individually, several of these choices are defensible engineering preferences. *
 | **1s PoW blocks (`§1.5`)** | **Zero era-24 reward (`§9`) + first-seen ties (`§9`)** | ~15% natural orphan rate + zero tail subsidy induces fee-sniping forks without deterministic tie convergence. |
 | **All-or-nothing `IO S` (`§8`)** | **No bounded subcall catch (`§11`)** | Any single reverting recipient contract bricks multi-party payouts/auctions. |
 | **Token-count caps (`§1.2`)** | **"Every part must be right on day one" (`§1.1`)** | `exit(1)` validator crashes (`83e0592`) and deleting the RPC spec from `SPEC.md` (`763f59a`) to save 161 tokens. |
+| **"Proved in `NanoBend`" (`§1.6`)** | **First-order non-dependent `NanoBend` (`§6`)** | Zero propositions, dependent types, or proof kernel—contracts cannot state or check invariants in `NanoBend`. |
+| **Hand-rolled `IO S` continuations (`§8`)** | **Non-refunded `16 B/cell` state (`§5, §8`)** | Temporary local variables across `Hash`/`Send` steps pay permanent storage fees and expose intermediate continuation constructors. |

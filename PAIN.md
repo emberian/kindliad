@@ -56,6 +56,14 @@ bakes five severe, unnecessary architectural mistakes into stone.
      (`ePrint 2026/2056` Thm 5.12, **machine-checked in Lean 4 inside `ArkLib`**) or `[CWYZ26]`
      affine combiners (`ePrint 2026/2863`) achieves **`34–125 KiB` post-quantum proofs** under pure
      hash assumptions with **zero** unproven algebraic conjectures.
+   - **Standard `Keccak-f[1600]` won the post-quantum ZK hash race (Nov 2026):** On November 24,
+     2026, the Ethereum Foundation published [`PQAI #1: One hash to rule them all — Keccak-256 for Ethereum's post-quantum, post-AI era`](https://blog.ethereum.org/2026/11/24/pqai-1),
+     formally dropping `Poseidon`/`Poseidon2` after ongoing round-reduced algebraic attacks in favor
+     of `Keccak-f[1600]` (`Keccak-256` + `Keccak-duplex` Fiat–Shamir + `SHAKE256`), because word-level
+     characteristic-2 and GKR provers (`Binius64` Blueprint Nov 16, 2026, `Flock`, `leanVM`) already
+     prove **`500,000–869,000+` `Keccak-f[1600]` permutations/s** on commodity multi-core CPUs.
+     The exact trade-off Kindelia assumed was impossible—post-quantum succinct proofs resting *solely*
+     on `Keccak`—is already industry baseline.
 2. **Verifier code size is `< 4,000` LOC (well inside `< 10k` LOC)—and `< 13 KiB` in `NanoBend`:**
    - **`leanEthereum/leanVM`** (Coratger, Drake, Fenzi, 2026): Complete post-quantum zkVM verifier
      (`WHIR` + `Hashcaster 2` Keccak GKR + M3 memory bus) is **`3,695` lines of Rust** (`37%` of

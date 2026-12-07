@@ -38,7 +38,8 @@ SuccinctHead = (
   genesis_hash : Hash,     // immutable chain anchor H_0
   state_root   : Digest50, // HashedTrie root after block h's transitions
   book_root    : Digest50, // append-only verification-key Book root
-  tx_diff_root : Digest50  // ephemeral in-block state-diff + witness DA root
+  hib_mmr_root : Digest50, // leaf-counted Epoch Hibernation MMR root (strict RAM cap, 0% confiscation)
+  zoda_da_com  : [Digest50; 3] // 150B Tensor ZODA (rt_X, rt_Y, rt_Z) over ephemeral state diffs
 )
 ```
 
@@ -52,7 +53,7 @@ A succinct chain tip `(H_h, π_h)` is valid iff `π_h` verifies against the **si
 ### 2.2 What Clients Actually Download
 
 * **Light wallet (CLI, browser, mobile):**
-  1. Fetches `(H_h, π_h)` (`~6.5 KiB` with `SpineAkita` outer compression, or `~55 KiB` pure-Keccak `Classical128` `BinPcs`) plus the last $k$ PoW headers for fork-choice confirmation finality.
+  1. Fetches `(H_h, π_h)` (`~6.5 KiB` with `SpineAkita` outer compression, or `~55 KiB` pure-Keccak `Classical128` `BinPcs`) plus the last $k$ PoW headers, and runs **anonymous Data Availability Sampling (DAS)** against `zoda_da_com` (§3.4) over those $k$ unpruned blocks so a temporary-hashpower attacker cannot mine valid proofs to a withheld secret post-state.
   2. Verifies `π_h` in `< 1–10 ms` and queries any untrusted RPC for its account's `O(log N)` `HashedTrie` Merkle path against `H_h.state_root`.
   3. **Zero historical blocks replayed; zero trust in the RPC.** An equivocating RPC cannot spoof `key`, `coin`, or pending state without breaking `TurboSHAKE256` or forging `π_h`.
 * **Newly joining full validator / miner:**
@@ -98,19 +99,24 @@ Proof-of-Work has a decisive latency advantage over Proof-of-Stake slot leaders 
   * No `Far` `2^18` birth-order cache simulation, no `2^8`-page FIFO hot rings, no `D1` evaluation-order splits, no `D2` `2^33` native stack caps, no `Gap 22/23` `2.59 s` Ryzen stalls, and no `Gap 25/26` `2 GiB` JIT code-buffer attacks: **validators never execute untrusted user loops at all.** Proving a heavy computation costs *only* the sender who proves it off-chain; on-chain verification cost is constant.
   * **Subcall fault isolation (`BUSY` griefing cured):** Multi-contract flows compose via explicit action/intent preconditions (`Receipt ⊣ Intent`, `Kindliad/Extensions/CoIntent.lean`) or bounded sub-proofs rather than one monolithic all-or-nothing interpreter loop.
 
-### 3.4 Solving Shared-State Data Availability Without Eternal Block Replay
-A classic pitfall of naive off-chain state-hash contracts is **state withholding**: if Alice updates a shared AMM contract to `post_stat_root = H(S')` and withholds `S'`, nobody else can compute the next transition.
+### 3.4 Solving Shared-State Data Availability & Light-Client Withholding via Tensor `ZODA`
+A classic pitfall of off-chain state-hash contracts—and of succinct PoW headers in general—is **verifiable-but-unavailable state withholding**:
+* If Alice updates a shared contract to `post_stat_root = H(S')` and withholds `S'`, nobody else can compute the next transition.
+* Even subtler: if validators reject blocks missing `ephemeral_state_diff` while light wallets check *only* `(H_h, π_h)` + PoW `cum_work`, an attacker with a temporary PoW burst can prove a valid transition to a **private** `secret_post_root`, mine $k$ valid PoW headers on top, and withhold `ephemeral_state_diff`—tricking light wallets into accepting a chain that honest miners can never extend!
 
-Succinct Kindlia enforces **in-band ephemeral state-diff availability**:
-1. Every transaction updating a contract's `stat_root` carries `ephemeral_state_diff` in the block's segregated witness section (`tx_diff_root`), and $\pi_{\text{tx}}$ proves inside the circuit that applying `ephemeral_state_diff` to `pre_stat_root` yields `post_stat_root` under `H = TurboSHAKE256`.
-2. Every live validator rejects block $h$ unless `ephemeral_state_diff` is present and updates its live `State_h` store—guaranteeing 100% state availability at the tip for shared contracts.
-3. Once confirmation finality passes on block $h$, **both `π_tx` witnesses and old `ephemeral_state_diff` blobs are pruned permanently** (`0` eternal archival tax), because live nodes already hold `State_h` and new nodes sync `State_h` directly against `H_h.state_root`.
+Succinct Kindlia closes both attacks by committing `ephemeral_state_diff` via **Tensor / Field-Extension `ZODA` (*Zero-Overhead Data Availability* & *The Accidental Computer*, Evans–Mohnblatt–Angeris `ePrint 2025/034` & `2025/918`)** over the **exact same $\mathbb{F}_{2^{16}} \subset \mathbb{F}_{2^{64}} \subset \mathbb{F}_{2^{320}}$ Lin–Chung–Han additive Reed–Solomon engine as `BinPcs`**:
+1. Block $h$'s `ephemeral_state_diff` matrix $\tilde{X}$ is additive-NTT encoded into `zoda_da_com = (rt_X, rt_Y, rt_Z)` (`150 B` total = three `Digest50` roots, `0` pairings, `0` FRI commitment bloat).
+2. Light wallets anonymously sample random rows/columns of `zoda_da_com` across the $k$-block confirmation window (`~240–457 KiB` per `1 MiB` diff at $2^{-40}..2^{-80}$ soundness), accepting a tip only after sampling passes.
+3. **Zero-Overhead GKR Fusion (*The Accidental Computer*):** Drawing ZODA's tensor vectors as multilinear tensors $\bar{g}_r = \bigotimes (1 + r_u, r_u) \in \mathbb{F}_{2^{320}}^{2^{k'}}$ means the ZODA consistency check $\bar{g}'^\top_{r'} y_r = w^\top_{r'} \bar{g}_r$ **directly supplies the exact multilinear evaluation $\widetilde{X}(r', r)$ consumed by `dsig-spine`'s in-circuit `HashedTrie` diff check**—zero duplicate `BinPcs` commitment over `ephemeral_state_diff`!
+4. Once confirmation finality passes on block $h$, **both `π_tx` witnesses and old `ZODA` diff shards are pruned permanently** (`0` eternal archival tax), because live nodes already hold `State_h` and new nodes sync `State_h` directly against `H_h.state_root`.
 
-### 3.5 Fixing State Bloat, WOTS Stranding, & Era-24 Fee Sniping
-1. **Refundable State-Deposit Bonds (`StateBond`):** Creating a new `HashedTrie` account or contract locks a fixed refundable `Ki` deposit per committed state cell (held inside the entry itself, **not** paid to the miner). Deleting an account/contract refunds 100% of its `StateBond`, bounding global RAM/SSD state size economically without permanent burn or fixed gas-to-byte exchange rates.
+### 3.5 Fixing State Bloat (Dynamic Leasing + Stateless Hibernation), WOTS Stranding, & Fee Sniping
+1. **Dynamic Utilization-Targeted Leases + Zero-Confiscation Hibernation (Replacing Static Deposits):**
+   * A fixed refundable `StateBond` alone cannot enforce a hard physical validator RAM bound $R_{\max}$: a $50\times$ token rally prices out new accounts, a $95\%$ crash cheapens RAM DoS, deflationary appreciation makes real holding cost negative (turning validator RAM into a free piggybank), and cells whose deposit falls below deletion gas become uncollectible zombie dust.
+   * Instead, each live `HashedTrie` entry carries an optional refundable `lease_escrow` paying a dynamic `fake_exponential` lease rate $r_e$ targeting $0.5 R_{\max}$ (`R_live <= R_max` strictly). When a dormant entry's escrow drains to `0`, it is **never confiscated**: it sweeps deterministically into epoch $e$'s frozen **leaf-counted `50 B` `TurboSHAKE256` Hibernation Tree** (`hib_mmr_root`) tracked by a **1-bit-per-leaf resurrection bitmap** (`125 MiB` per billion hibernated cells!). Epoch-scoped contract IDs `(e_birth, slotKey)` + out-of-order additive `coin` resurrection avoid the historical *Non-Existence Paradox* (`0` $O(\text{chain age})$ non-existence proofs on new writes; `O(log N_e)` resurrection at any future epoch).
 2. **Domain-Separated `HashedTrie` (`slotKey = TurboSHAKE256(0x4B, addr)`):** Uniform `O(log N)` path depth; kills `Gap 21` zero-coin prefix deepening.
 3. **1-Time Rotating `FORS-128` / `XMSS-micro` + Detached `FeeBump`:** Replaces 4,080-step untweaked WOTS with tweaked 8-leaf `XMSS-micro` (for standalone L1 signatures, supporting 0-leak RBF retries *and* third-party `FeeBump` sponsorship even on max-balance sweeps!) or 160-permutation rotating `FORS-128` inside recursive `TurboShake12` batch proofs (`51×` fewer permutations per signature).
-4. **Tail-Emission Floor + Fee Smoothing:** Replaces era-24's hard `0` subsidy cliff with a small perpetual tail emission + exponentially smoothed block fee reservoir (Mina/Monero style), removing the incentive to fork/undercut high-fee 1-second PoW blocks, paired with canonical lowest-hash tie-breaking (`D4`).
+4. **Tail-Emission Floor + Fee Smoothing:** Replaces era-24's hard `0` subsidy cliff with a small perpetual tail emission + exponentially smoothed block fee reservoir (Mina/Monero style), removing the incentive to fork/undercut high-fee PoW blocks, paired with canonical lowest-hash tie-breaking (`D4`).
 
 ---
 
