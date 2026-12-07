@@ -16,6 +16,11 @@ difficulty, and the 51-year halving curve—`kindliad` preserves it verbatim. Wh
 protocol exposed consensus-splitting ambiguities, compiler-representation leaks, OTS/trie griefing
 hazards, or stale circa-2021 scaling assumptions, `kindliad` documents and resolves them under
 explicit `SpecMode::{Kindliad, KindeliaC, Rollup}`:
+- **[`SELF_DEFEATING.md`](SELF_DEFEATING.md)** analyzes how Kindelia's thirteen stated principles
+  (`SPEC.md` §1) form destructive feedback loops—*"no Merkle trees"* forcing stateful-OTS wallets
+  onto trusted RPCs, CPFP (`next`) deadlocking max-balance transfers and `> 15,256 B` deploys,
+  *"V1 for ever"* freezing 2026 CPU cache-miss tables that still take `2.59 s` on Ryzen, immortal
+  zero-rent state enabling Gap-21 griefing, and token-count caps deleting specs and crashing nodes.
 - **[`PAIN.md`](PAIN.md)** dissects what is architecturally wrongheaded in Kindelia-as-received
   (*"ZKP can't fit in `< 10k` LOC"*, *"no Merkle trees—just trust an RPC like MetaMask"*, *"breaking
   Kindelia = P=NP"*, text-only `~6.0 KiB`/block calldata, no `clmul`) against the actual **late-2026
@@ -32,6 +37,11 @@ explicit `SpecMode::{Kindliad, KindeliaC, Rollup}`:
   and raw-C crash cliffs uncovered during verification, with standalone reproducers.
 - **[`DIVERGENCE.md`](DIVERGENCE.md)** documents every consensus divergence (`D1`–`D7`), node/wallet
   hardening (`H1`–`H5`), and scope boundary side-by-side against `SPEC.md` and `clang/`.
+- **[`SUCCINCT.md`](SUCCINCT.md)** specifies **Succinct Kindlia**: a Mina-style zero-replay
+  post-quantum L1 combining a pipelined Scan-State merge tree, off-chain proof-carrying contract
+  transitions (*zkApps*), ephemeral state-diff availability, refundable state bonds, and single-field
+  `dsig-spine` self-recursion (`(GF(2^64) ⊂ GF(2^320), TurboShake12)` + `BinExtMulCo`) with zero
+  historical block replay.
 
 ---
 
@@ -92,6 +102,8 @@ explicit `SpecMode::{Kindliad, KindeliaC, Rollup}`:
 
 ```text
 Kindliad.lean                  Root umbrella module importing the entire Lean 4.36 development
+SELF_DEFEATING.md              How Kindelia's 13 principles (`SPEC.md` §1) defeat each other
+SUCCINCT.md                    Mina-style zero-replay PQ L1 design (`(GF(2^320), TurboShake12)` IVC)
 PAIN.md                        Architectural critique vs. late-2026 PQ ZK, OTS & FV state of knowledge
 CONFUSIONS.md                  Educational CS/cryptography guide through 10 public Kindelia misconceptions
 CONCERNS.md                    Protocol, metering, OTS, consensus & C-client vulnerability analysis
